@@ -1,0 +1,13 @@
+[package]
+name = "headless-input-devices"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Not part of the app's workspace: this is a Linux-only test aid.
+[workspace]
+
+[dependencies]
+wayland-client = "0.31"
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
