@@ -79,6 +79,43 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX sections_track ON sections(track_id);
     ",
+    // 2: results of the automatic analysis
+    "
+    ALTER TABLE sections ADD COLUMN auto INTEGER NOT NULL DEFAULT 0;
+
+    CREATE TABLE analysis (
+        track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+        analyzed_at INTEGER NOT NULL DEFAULT (unixepoch()),
+        key TEXT NOT NULL DEFAULT '',
+        key_confidence REAL NOT NULL DEFAULT 0,
+        tuning_cents REAL NOT NULL DEFAULT 0,
+        loudness_lufs REAL,
+        peak_db REAL NOT NULL DEFAULT 0,
+        bpm REAL
+    );
+    CREATE TABLE beats (
+        track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+        time_s REAL NOT NULL,
+        downbeat INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX beats_track ON beats(track_id, time_s);
+    CREATE TABLE chords (
+        id INTEGER PRIMARY KEY,
+        track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+        start_s REAL NOT NULL,
+        end_s REAL NOT NULL,
+        label TEXT NOT NULL
+    );
+    CREATE INDEX chords_track ON chords(track_id, start_s);
+    CREATE TABLE stem_activity (
+        id INTEGER PRIMARY KEY,
+        track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+        stem TEXT NOT NULL,
+        start_s REAL NOT NULL,
+        end_s REAL NOT NULL
+    );
+    CREATE INDEX stem_activity_track ON stem_activity(track_id);
+    ",
 ];
 
 #[derive(Clone, Debug, Default)]
@@ -135,6 +172,47 @@ pub struct Section {
     /// Index into the UI's section palette.
     pub color: u32,
 }
+
+/// Song-level results of the automatic analysis.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Analysis {
+    /// E.g. "A minor"; empty if no key was found.
+    pub key: String,
+    /// How clearly the key stood out from the runner-up (about 0 to 0.5).
+    pub key_confidence: f64,
+    /// Deviation from A = 440 Hz in cents.
+    pub tuning_cents: f64,
+    /// Integrated loudness (EBU R 128); `None` for silence.
+    pub loudness_lufs: Option<f64>,
+    /// Sample peak in dBFS.
+    pub peak_db: f64,
+    /// Main tempo; `None` if no beats were detected.
+    pub bpm: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chord {
+    pub start_s: f64,
+    pub end_s: f64,
+    pub label: String,
+}
+
+/// A stretch of time in which a stem plays.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StemActivity {
+    pub stem: String,
+    pub start_s: f64,
+    pub end_s: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Beat {
+    pub time_s: f64,
+    pub downbeat: bool,
+}
+
+/// A detected section: `(name, start_s, end_s, color)`.
+pub type AutoSection = (String, f64, f64, u32);
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -408,9 +486,11 @@ impl Store {
         Ok(Section { id: conn.last_insert_rowid(), track_id, name: name.to_string(), start_s, end_s, color })
     }
 
+    /// Saves an edited section. A detected section becomes the user's own by this, so a later
+    /// analysis leaves it alone.
     pub fn update_section(&self, s: &Section) -> Result<()> {
         self.conn.lock().execute(
-            "UPDATE sections SET name = ?2, start_s = ?3, end_s = ?4, color = ?5 WHERE id = ?1",
+            "UPDATE sections SET name = ?2, start_s = ?3, end_s = ?4, color = ?5, auto = 0 WHERE id = ?1",
             params![s.id, s.name, s.start_s, s.end_s, s.color],
         )?;
         Ok(())
@@ -419,6 +499,126 @@ impl Store {
     pub fn delete_section(&self, id: i64) -> Result<()> {
         self.conn.lock().execute("DELETE FROM sections WHERE id = ?1", [id])?;
         Ok(())
+    }
+
+    /// Replaces the detected sections of a track. Sections the user made or edited are kept;
+    /// if there are any, nothing is added (returns `false`), so the two never overlap.
+    pub fn replace_auto_sections(&self, track_id: i64, sections: &[AutoSection]) -> Result<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM sections WHERE track_id = ?1 AND auto = 1", [track_id])?;
+        let manual: i64 = tx.query_row("SELECT count(*) FROM sections WHERE track_id = ?1", [track_id], |r| r.get(0))?;
+        if manual == 0 {
+            for (name, start_s, end_s, color) in sections {
+                tx.execute(
+                    "INSERT INTO sections (track_id, name, start_s, end_s, color, auto) VALUES (?1, ?2, ?3, ?4, ?5, 1)",
+                    params![track_id, name, start_s, end_s, color],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(manual == 0)
+    }
+
+    // ---- analysis -------------------------------------------------------------------------
+
+    /// True once a tempo map was saved for the track, by the user or by the analysis.
+    pub fn has_tempo_map(&self, track_id: i64) -> Result<bool> {
+        let conn = self.conn.lock();
+        Ok(conn.query_row("SELECT EXISTS (SELECT 1 FROM grid_anchor WHERE track_id = ?1)", [track_id], |r| r.get(0))?)
+    }
+
+    /// Stores the results of an analysis run, replacing those of an earlier run.
+    pub fn save_analysis(
+        &self,
+        track_id: i64,
+        analysis: &Analysis,
+        beats: &[Beat],
+        chords: &[Chord],
+        activity: &[StemActivity],
+    ) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO analysis (track_id, key, key_confidence, tuning_cents, loudness_lufs, peak_db, bpm)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                track_id,
+                analysis.key,
+                analysis.key_confidence,
+                analysis.tuning_cents,
+                analysis.loudness_lufs,
+                analysis.peak_db,
+                analysis.bpm
+            ],
+        )?;
+        tx.execute("DELETE FROM beats WHERE track_id = ?1", [track_id])?;
+        tx.execute("DELETE FROM chords WHERE track_id = ?1", [track_id])?;
+        tx.execute("DELETE FROM stem_activity WHERE track_id = ?1", [track_id])?;
+        {
+            let mut stmt = tx.prepare("INSERT INTO beats (track_id, time_s, downbeat) VALUES (?1, ?2, ?3)")?;
+            for b in beats {
+                stmt.execute(params![track_id, b.time_s, b.downbeat])?;
+            }
+            let mut stmt = tx.prepare("INSERT INTO chords (track_id, start_s, end_s, label) VALUES (?1, ?2, ?3, ?4)")?;
+            for c in chords {
+                stmt.execute(params![track_id, c.start_s, c.end_s, c.label])?;
+            }
+            let mut stmt = tx.prepare("INSERT INTO stem_activity (track_id, stem, start_s, end_s) VALUES (?1, ?2, ?3, ?4)")?;
+            for a in activity {
+                stmt.execute(params![track_id, a.stem, a.start_s, a.end_s])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn analysis(&self, track_id: i64) -> Result<Option<Analysis>> {
+        let conn = self.conn.lock();
+        Ok(conn
+            .query_row(
+                "SELECT key, key_confidence, tuning_cents, loudness_lufs, peak_db, bpm FROM analysis WHERE track_id = ?1",
+                [track_id],
+                |r| {
+                    Ok(Analysis {
+                        key: r.get(0)?,
+                        key_confidence: r.get(1)?,
+                        tuning_cents: r.get(2)?,
+                        loudness_lufs: r.get(3)?,
+                        peak_db: r.get(4)?,
+                        bpm: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn beats(&self, track_id: i64) -> Result<Vec<Beat>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT time_s, downbeat FROM beats WHERE track_id = ?1 ORDER BY time_s")?;
+        let rows = stmt
+            .query_map([track_id], |r| Ok(Beat { time_s: r.get(0)?, downbeat: r.get(1)? }))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn chords(&self, track_id: i64) -> Result<Vec<Chord>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT start_s, end_s, label FROM chords WHERE track_id = ?1 ORDER BY start_s")?;
+        let rows = stmt
+            .query_map([track_id], |r| Ok(Chord { start_s: r.get(0)?, end_s: r.get(1)?, label: r.get(2)? }))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn stem_activity(&self, track_id: i64) -> Result<Vec<StemActivity>> {
+        let conn = self.conn.lock();
+        let mut stmt =
+            conn.prepare("SELECT stem, start_s, end_s FROM stem_activity WHERE track_id = ?1 ORDER BY stem, start_s")?;
+        let rows = stmt
+            .query_map([track_id], |r| Ok(StemActivity { stem: r.get(0)?, start_s: r.get(1)?, end_s: r.get(2)? }))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 }
 
@@ -498,5 +698,54 @@ mod tests {
         assert_eq!(list.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Intro", "Verse 1"]);
         s.delete_section(sec.id).unwrap();
         assert_eq!(s.sections(id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn analysis_roundtrip_and_replacement() {
+        let s = Store::open_in_memory().unwrap();
+        let id = s.upsert_track(&track("/m/a.mp3", "A", "")).unwrap();
+        assert!(s.analysis(id).unwrap().is_none());
+        assert!(!s.has_tempo_map(id).unwrap());
+        s.save_tempo_map(id, &TempoMap::default()).unwrap();
+        assert!(s.has_tempo_map(id).unwrap());
+
+        let analysis = Analysis {
+            key: "A minor".into(),
+            key_confidence: 0.2,
+            tuning_cents: -12.0,
+            loudness_lufs: Some(-9.5),
+            peak_db: -0.1,
+            bpm: Some(128.0),
+        };
+        let beats = [Beat { time_s: 0.5, downbeat: true }, Beat { time_s: 1.0, downbeat: false }];
+        let chords = [Chord { start_s: 0.5, end_s: 2.5, label: "Am".into() }];
+        let activity = [StemActivity { stem: "vocals".into(), start_s: 10.0, end_s: 20.0 }];
+        s.save_analysis(id, &analysis, &beats, &chords, &activity).unwrap();
+        s.save_analysis(id, &Analysis { loudness_lufs: None, bpm: None, ..analysis.clone() }, &beats, &chords, &activity).unwrap();
+        let got = s.analysis(id).unwrap().unwrap();
+        assert_eq!((got.key.as_str(), got.loudness_lufs, got.bpm), ("A minor", None, None));
+        assert_eq!(s.beats(id).unwrap(), beats);
+        assert_eq!(s.chords(id).unwrap(), chords);
+        assert_eq!(s.stem_activity(id).unwrap(), activity);
+    }
+
+    #[test]
+    fn detected_sections_never_replace_the_users() {
+        let s = Store::open_in_memory().unwrap();
+        let id = s.upsert_track(&track("/m/a.mp3", "A", "")).unwrap();
+        let auto = |names: &[&str]| -> Vec<AutoSection> {
+            names.iter().enumerate().map(|(i, n)| (n.to_string(), i as f64 * 10.0, (i + 1) as f64 * 10.0, i as u32)).collect()
+        };
+        assert!(s.replace_auto_sections(id, &auto(&["A", "B", "A"])).unwrap());
+        assert!(s.replace_auto_sections(id, &auto(&["A", "B"])).unwrap()); // a re-run replaces
+        assert_eq!(s.sections(id).unwrap().len(), 2);
+
+        // Renaming one makes it the user's: the next run removes the other and adds nothing.
+        let mut first = s.sections(id).unwrap()[0].clone();
+        first.name = "Intro".into();
+        s.update_section(&first).unwrap();
+        assert!(!s.replace_auto_sections(id, &auto(&["A", "B", "C"])).unwrap());
+        let names: Vec<String> = s.sections(id).unwrap().into_iter().map(|x| x.name).collect();
+        assert_eq!(names, ["Intro"]);
     }
 }

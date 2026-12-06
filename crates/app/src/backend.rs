@@ -77,6 +77,29 @@ impl Backend {
         });
     }
 
+    pub fn analysis_key(track_id: i64) -> String {
+        format!("analyze:{track_id}")
+    }
+
+    /// Detects tempo, key, chords and sections of a track in the background. With `overwrite`
+    /// the detected tempo map replaces the existing one.
+    pub fn analyze(&self, track_id: i64, title: &str, overwrite: bool) {
+        let key = Self::analysis_key(track_id);
+        if self.jobs.find(&key).is_some_and(|j| j.is_active()) {
+            return;
+        }
+        let store = self.store.clone();
+        let settings = self.settings.borrow().clone();
+        // Not in the separation lane: a song being opened should not wait for a batch of separations.
+        self.jobs.submit(Lane::Io, key, format!("Analysing {title}"), move |job| {
+            let report = stemsep_analysis::analyze_track(&store, &settings, track_id, overwrite, job)?;
+            for w in &report.warnings {
+                eprintln!("analysis of track {track_id}: {w}");
+            }
+            Ok(())
+        });
+    }
+
     pub fn housekeeping(&self) {
         if let Some(engine) = &self.engine {
             engine.collect_garbage();

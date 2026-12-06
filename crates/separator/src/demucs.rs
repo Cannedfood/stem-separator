@@ -19,11 +19,22 @@ pub struct Demucs {
 }
 
 /// ONNX Runtime allows one environment per process; it is created on first use and shared.
-fn environment() -> Result<&'static ort::environment::Environment> {
+pub fn environment() -> Result<&'static ort::environment::Environment> {
     static ENV: std::sync::OnceLock<std::result::Result<ort::environment::Environment, String>> = std::sync::OnceLock::new();
     ENV.get_or_init(|| ort::init().build().map_err(|e| e.to_string()))
         .as_ref()
         .map_err(|e| anyhow!("onnxruntime init: {e}"))
+}
+
+/// Opens an inference session for one `.onnx` file, using all CPU cores.
+pub fn load_session(path: &Path) -> Result<Session> {
+    let env = environment()?;
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    Session::builder(env)
+        .and_then(|b| b.with_optimization_level(GraphOptimizationLevel::Level3).map_err(Into::into))
+        .and_then(|b| b.with_intra_threads(threads).map_err(Into::into))
+        .and_then(|mut b| b.commit_from_file(path))
+        .map_err(|e| anyhow!("loading {}: {e}", path.display()))
 }
 
 impl Demucs {
@@ -32,16 +43,9 @@ impl Demucs {
         if manifest.channels != 2 {
             bail!("only stereo models are supported");
         }
-        let env = environment()?;
-        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
         let mut sessions = Vec::new();
         for path in manifest.file_paths(models_dir) {
-            let session = Session::builder(env)
-                .and_then(|b| b.with_optimization_level(GraphOptimizationLevel::Level3).map_err(Into::into))
-                .and_then(|b| b.with_intra_threads(threads).map_err(Into::into))
-                .and_then(|mut b| b.commit_from_file(&path))
-                .map_err(|e| anyhow!("loading {}: {e}", path.display()))?;
-            sessions.push(session);
+            sessions.push(load_session(&path)?);
         }
         let stft = Stft::new(manifest.nfft, manifest.hop);
         Ok(Self { manifest, sessions, stft })

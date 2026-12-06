@@ -46,9 +46,9 @@ fn parity(models_dir: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn open() -> Result<(Settings, Store)> {
+fn open() -> Result<(Settings, Arc<Store>)> {
     let settings = Settings::load(&Settings::default_path())?;
-    let store = Store::open(&settings.db_path())?;
+    let store = Arc::new(Store::open(&settings.db_path())?);
     Ok((settings, store))
 }
 
@@ -130,6 +130,53 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        ["analyze", id, rest @ ..] => {
+            let (settings, store) = open()?;
+            let id: i64 = id.parse()?;
+            let overwrite = rest.contains(&"--overwrite");
+            let t = Instant::now();
+            let s = store.clone();
+            let report = with_progress(move |job| stemsep_analysis::analyze_track(&s, &settings, id, overwrite, job))?;
+            let a = &report.analysis;
+            println!("analysed in {:.1}s", t.elapsed().as_secs_f64());
+            println!("  key       {} (confidence {:.2}), tuning {:+.0} cents", if a.key.is_empty() { "unknown" } else { &a.key }, a.key_confidence, a.tuning_cents);
+            match a.loudness_lufs {
+                Some(l) => println!("  loudness  {l:.1} LUFS, peak {:.1} dBFS", a.peak_db),
+                None => println!("  loudness  silent"),
+            }
+            println!("  beats     {} ({} downbeats)", report.beats, report.downbeats);
+            let map = store.load_tempo_map(id)?;
+            println!(
+                "  tempo     {}{}",
+                a.bpm.map(|b| format!("{b} BPM, {} tempo event(s)", report.tempo_events)).unwrap_or_else(|| "not detected".into()),
+                if report.tempo_written { "" } else { " (tempo map left as it was)" }
+            );
+            for e in map.tempos().iter().take(12) {
+                let sig = map.signature_at_bar(e.bar as i64);
+                println!("            bar {:>4}  {:>7.2} BPM  {}/{}  at {:.2}s", e.bar + 1, e.bpm, sig.numerator, sig.denominator, map.time_of_bar(e.bar as f64));
+            }
+            println!("  sections  {}{}", report.sections, if report.sections_written { "" } else { " (not stored)" });
+            for sec in store.sections(id)? {
+                println!("            {:>7.2}s – {:>7.2}s  {}", sec.start_s, sec.end_s, sec.name);
+            }
+            let chords = store.chords(id)?;
+            println!("  chords    {}", report.chords);
+            for line in chords.chunks(12).take(6) {
+                println!("            {}", line.iter().map(|c| c.label.as_str()).collect::<Vec<_>>().join(" "));
+            }
+            let activity = store.stem_activity(id)?;
+            let mut stems: Vec<&str> = activity.iter().map(|a| a.stem.as_str()).collect();
+            stems.dedup();
+            for stem in stems {
+                let regions: Vec<_> = activity.iter().filter(|a| a.stem == stem).collect();
+                let total: f64 = regions.iter().map(|r| r.end_s - r.start_s).sum();
+                println!("  {stem:<9} plays {total:.0}s in {} region(s)", regions.len());
+            }
+            for w in &report.warnings {
+                println!("  warning: {w}");
+            }
+            Ok(())
+        }
         ["play", id, rest @ ..] => {
             let (_, store) = open()?;
             let engine = Engine::new()?;
@@ -151,7 +198,7 @@ fn main() -> Result<()> {
             eprintln!(
                 "usage:\n  stemsep-cli parity <models_dir> <model>\n  stemsep-cli install-model <export_dir> <model>\n  \
                  stemsep-cli scan <folder>\n  stemsep-cli list [query]\n  stemsep-cli separate <track_id>\n  \
-                 stemsep-cli play <track_id> [loop_start_s loop_end_s]"
+                 stemsep-cli analyze <track_id> [--overwrite]\n  stemsep-cli play <track_id> [loop_start_s loop_end_s]"
             );
             Ok(())
         }

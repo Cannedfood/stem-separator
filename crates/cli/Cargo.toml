@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 anyhow = "1.0.105"
+stemsep-analysis = { version = "0.1.0", path = "../analysis" }
 stemsep-audio = { version = "0.1.0", path = "../audio" }
 stemsep-core = { version = "0.1.0", path = "../core" }
 stemsep-separator = { version = "0.1.0", path = "../separator" }
