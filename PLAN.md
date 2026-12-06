@@ -432,8 +432,17 @@ Things outside the brief that the app will feel incomplete without, roughly by v
     loop next/previous section.
 14. **Section presets/colours and automatic section detection.**
 15. **Cover art and richer metadata** in the library; sorting and grouping by artist/album.
-16. **GPU acceleration polish** — detection, fallback to CPU on failure, benchmark hint in
-    the wizard ("~40 s per song on this machine").
+16. **GPU acceleration for separation** — deferred on 2026-12-06; separation stays on the CPU
+    (about 22 s for a 3:18 song on the dev machine). Only the UI uses the GPU today. Needs:
+    * an ONNX Runtime build that contains the execution provider (`ort` Cargo feature per
+      provider; prebuilt for CUDA/DirectML, own build + `load-dynamic` for AMD's
+      MIGraphX/ROCm, which is what the dev machine's RX 9070 would need);
+    * registering the provider where the environment is created in
+      `crates/separator/src/demucs.rs`, driven by the so far unused `separation.device` setting;
+    * detection, fallback to CPU on failure, and saying in the UI which device is in use;
+    * re-running the parity check on the GPU (unsupported operations fall back to CPU silently);
+    * shipping or downloading the vendor libraries (the wizard's optional "GPU runtime" step);
+    * a benchmark hint in the wizard ("~40 s per song on this machine").
 17. **Windows and macOS builds**, signing/notarisation, auto-update.
 18. **Licences/attribution screen** (Demucs MIT, model weights, ONNX Runtime, etc.).
 19. **Other separation models** (e.g. MDX / Roformer families) behind the same `Separator`
