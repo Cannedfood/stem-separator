@@ -1,16 +1,37 @@
 # Principles
 
-What this project is for, and what it should stay true to. When a decision is unclear, decide
-it by these; when two of them pull in different directions, say so in the change.
-
 ## Main goal
 
 Enable as many people as possible to easily separate stems for learning, DJ-ing and play-along practice.
 
+## Goals not yet met
+
+Some of the goals described later are not yet met:
+
+* macOS and Windows are prepared in the code, but the app has never been built or run there.
+* GPU separation has only been run on an AMD card. The GPU runtime the app builds on exists
+  for 64-bit Windows, 64-bit Linux and Apple Silicon only.
+* There is no app bundle of any kind yet; the app is run from the source tree.
+* Setting it up needs technical knowledge: there is no download location for the models, so
+  they have to be exported and installed by hand.
+* Nothing is MIDI-controllable.
+* "Instant" has never been measured.
+* Separating and analysing cannot be cancelled from the main window.
+* Only the detected key shows when it is unsure; tempo, chords and sections do not. Key and
+  chords cannot be corrected by hand.
+* Chords too narrow to name are shown as a strip of colour only.
+* Nothing has been done or checked for screen readers or other assistive technology.
+* The models are credited on the website, but nowhere in the app.
+* The layout of the song database is not documented for other programs.
+
 ## Freedom and privacy
 
 The software should be free and for the public good.
-It should not be used to extract money, or collect data; It should be free to share and to modify.
+It should not be used to extract money or data; it should be free to share and to modify.
+
+The app is mostly a wrapper around other people's work. Making money with it, from work they
+gave away for free, would be inappropriate. Donations may be taken in the future to fund
+further development.
 
 * **Free, open source, local and private.**
   * Songs never leave the machine. No account.
@@ -20,12 +41,16 @@ It should not be used to extract money, or collect data; It should be free to sh
 * **Models free for any use by default.**
   * What the app does out of the box uses models that may be used for anything.
   * Where the use of a model is restricted, it is very obvious that it is, and how.
-* **Transparent analytics.**
+* **Transparent analytics.** Data is given, not taken.
   * All analytics must have the goal of improving the software for all users.
   * Whenever they are collected, the user is shown the specific goal they serve and example
     data that is as close as possible to what will be sent.
   * No dark patterns that nudge users one way or the other in consenting or refusing.
-  * Analytics never run in the background.
+  * Nothing is sent silently, or later on its own: data only goes out at a moment the user
+    can see, right after they approved it.
+* **Honest about uncertainty.** Detected values (key, tempo, chords, sections) show when they
+  are unsure and can always be corrected by hand. A manual edit is never overwritten by a
+  later automatic run.
 
 ## Easy to run and fast everywhere
 
@@ -34,36 +59,34 @@ You should not need technical knowledge to set it up.
 
 * **Cross-platform and cross-vendor.**
   * Support macOS, Windows and Linux.
-  * Support as many GPU vendors as possible (including none)
-* **Use the simplest possible app bundle** which is notably, never docker.
+  * Support all GPU vendors (including none).
+* **Use the simplest possible app bundle** which is, notably, never Docker.
 
 ## The user's files
 
 * **Non-destructive.** The user's music files are never modified.
-* **Open formats.** As much data as possible should be readable without the app. Audio should be stored as plain audio files, and metadata in a standard format like JSON, TOML or a easy to work with database format like SQLite.
+* **Open formats.** As much data as possible should be readable without the app. Audio should be stored as plain audio files, and metadata in a standard format like JSON, TOML or an easy to work with database format like SQLite.
 * **Longevity.** Stems and song data stay usable if the app is no longer developed, or no
   longer runs: nothing needs the app, a server or a licence to be read.
 
-## Accesibility and usability
+## Accessibility and usability
 
 The interface should not be in your way: It should not make you wait, it should not make your hands leave the keyboard, and people with vision or physical impairments should be able to use it.
 
 * **Ergonomics and performance.**
-  * The UI should feel not just snappy, but *instant*.
+  * The UI should feel not just snappy, but *instant*: it responds in the next possible
+    frame (assuming 60 Hz).
   * Keyboard shortcuts should be available where possible.
   * Essential features should be MIDI-controllable.
 * **Never block the musician.** Long work (separating, analysing, loading) runs in the
   background with progress and can be cancelled; the song stays playable meanwhile.
 * **Sensible defaults, few questions.** Ask once, up front, and never interrupt afterwards.
   Every setting has a default a newcomer can leave alone.
-* **Honest about uncertainty.** Detected values (key, tempo, chords, sections) show when they
-  are unsure and can always be corrected by hand. A manual edit is never overwritten by a
-  later automatic run.
 * **Colour and icons cannot replace a descriptive name.** People may have vision impairments, like blurry vision or colour blindness. The UI should never rely on colour or icons alone to convey information.
 
 ## Credit
 
-This app is nothing more than a vibe-coded wrapper around other peoples amazing work. It is important to give credit where it is due, and to make sure that the user knows what they are using.
+This app is nothing more than a vibe-coded wrapper around other people's amazing work. It is important to give credit where it is due, and to make sure that the user knows what they are using.
 
 * **Prominent attribution.** Core third-party pieces receive prominent attribution, whether
   they require it or not; ideally this would happen in the UI at every place where they can be selected. This is weighed
