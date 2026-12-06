@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
@@ -321,6 +322,8 @@ pub struct DawView {
     separated_models: Vec<String>,
     /// A re-separation was started from this view: reload when it finishes.
     reload_on_done: bool,
+    /// Choice in the song data dialog: a manual analysis overwrites the tempo map.
+    replace_tempo: bool,
     /// Set while the stems of the open song are still being decoded.
     loading: Option<Arc<loader::SongLoad>>,
     load_generation: u64,
@@ -377,6 +380,7 @@ impl DawView {
             model: String::new(),
             separated_models: Vec::new(),
             reload_on_done: false,
+            replace_tempo: false,
             loading: None,
             load_generation: 0,
             _subscriptions: subs,
@@ -601,7 +605,8 @@ impl DawView {
     /// this session). An existing tempo map is kept.
     fn analyze_if_new(&mut self) {
         let Some(track) = &self.track else { return };
-        if self.analysis.is_none() && self.backend.jobs.find(&Backend::analysis_key(track.id)).is_none() {
+        let auto = self.backend.settings.borrow().analysis.auto;
+        if auto && self.analysis.is_none() && self.backend.jobs.find(&Backend::analysis_key(track.id)).is_none() {
             self.backend.analyze(track.id, &track.title, false);
         }
     }
@@ -660,7 +665,7 @@ impl DawView {
     /// or replaces derived data for a song belongs here rather than in the transport bar.
     pub fn open_stems_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(track) = &self.track else { return };
-        let title = format!("Stems · {}", track.title);
+        let title = format!("Song data · {}", track.title);
         let view = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _, cx| {
             let body = view.upgrade().map(|v| v.read(cx).stems_dialog_body(view.clone(), cx));
@@ -738,15 +743,91 @@ impl DawView {
             );
         }
 
-        div()
+        // ---- analysis ----
+        let analysis_job = self.track.as_ref().and_then(|t| self.backend.jobs.find(&Backend::analysis_key(t.id)));
+        let analysing = analysis_job.as_ref().is_some_and(|j| j.is_active());
+        let facts = self.analysis_facts();
+        let (analysis_status, analysis_color) = match &analysis_job {
+            Some(j) if analysing => {
+                (format!("Analysing…{}", j.fraction().map(|f| format!(" {:.0}%", f * 100.0)).unwrap_or_default()), muted_fg)
+            }
+            Some(j) if j.status == JobStatus::Failed => ("The last analysis failed".to_string(), danger),
+            _ if self.analysis.is_some() => ("Analysed".to_string(), muted_fg),
+            _ => ("Not analysed yet".to_string(), muted_fg),
+        };
+        let replace_tempo = self.replace_tempo;
+        let has_stems = !self.separated_models.is_empty();
+        let analysis = div()
             .v_flex()
             .gap_2()
-            .child(div().text_sm().child("Separation model"))
+            .child(div().text_sm().child("Analysis"))
             .child(div().text_xs().text_color(muted_fg).child(
-                "Each model keeps its own stems, so you can switch between them. \
-                 Separating again replaces that model's stems.",
+                "Detects tempo and bars, key, chords, sections, loudness and where each stem plays. \
+                 Sections you made or edited yourself are kept.",
             ))
-            .child(rows)
+            .when(!facts.is_empty(), |d| {
+                d.child(div().h_flex().flex_wrap().gap_x_6().gap_y_1().px_3().py_2().rounded_md().border_1().border_color(border).children(
+                    facts.into_iter().map(|(label, value)| {
+                        div().v_flex().child(div().text_xs().text_color(muted_fg).child(label)).child(div().text_sm().child(value))
+                    }),
+                ))
+            })
+            .child(
+                div()
+                    .h_flex()
+                    .gap_3()
+                    .child({
+                        let view = view.clone();
+                        div().flex_1().min_w_0().child(
+                            Checkbox::new("replace-tempo")
+                                .label("Replace the tempo map with the detected one")
+                                .checked(replace_tempo)
+                                .disabled(analysing)
+                                .on_click(move |on: &bool, _, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.replace_tempo = *on;
+                                        cx.notify();
+                                    })
+                                    .ok();
+                                }),
+                        )
+                    })
+                    .child(div().text_xs().text_color(analysis_color).child(analysis_status))
+                    .child({
+                        let view = view.clone();
+                        let b = Button::new("analyse")
+                            .small()
+                            .label(if self.analysis.is_some() { "Analyse again" } else { "Analyse" })
+                            .disabled(analysing || !has_stems)
+                            .on_click(move |_, _, cx| {
+                                view.update(cx, |this, cx| {
+                                    if let Some(track) = &this.track {
+                                        this.backend.analyze(track.id, &track.title, this.replace_tempo);
+                                    }
+                                    cx.notify();
+                                })
+                                .ok();
+                            });
+                        if self.analysis.is_some() { b } else { b.primary() }
+                    }),
+            )
+            .when(!has_stems, |d| d.child(div().text_xs().text_color(muted_fg).child("Separate the song first; the analysis works on its stems.")));
+
+        div()
+            .v_flex()
+            .gap_6()
+            .child(
+                div()
+                    .v_flex()
+                    .gap_2()
+                    .child(div().text_sm().child("Stems"))
+                    .child(div().text_xs().text_color(muted_fg).child(
+                        "Each model keeps its own stems, so you can switch between them. \
+                         Separating again replaces that model's stems.",
+                    ))
+                    .child(rows),
+            )
+            .child(analysis)
             .into_any_element()
     }
 
@@ -1343,6 +1424,13 @@ impl DawView {
                     return None;
                 }
                 let color = chord_color(&c.label);
+                // Zoomed out, chords are too narrow to name: a quiet strip of colour instead of
+                // a row of tiny boxes.
+                if x1 - x0 < MIN_CHORD_LABEL_PX {
+                    return Some(
+                        div().absolute().left(px(x0)).bottom(px(4.0)).w(px(x1 - x0)).h(px(4.0)).bg(color.opacity(0.45)),
+                    );
+                }
                 let block = div()
                     .absolute()
                     .left(px(x0))
@@ -1356,7 +1444,7 @@ impl DawView {
                     .text_color(fg)
                     .h_flex()
                     .px_1();
-                Some(if x1 - x0 >= MIN_CHORD_LABEL_PX { block.child(c.label.clone()) } else { block })
+                Some(block.child(c.label.clone()))
             })
             .collect();
         let p = paint.clone();
@@ -1378,24 +1466,28 @@ impl DawView {
             )
     }
 
-    /// Key, tempo and loudness of the open song, as far as they were detected.
-    fn analysis_summary(&self) -> Option<String> {
-        let a = self.analysis.as_ref()?;
-        let mut parts = Vec::new();
+    /// What the analysis found about the open song, as label and value.
+    fn analysis_facts(&self) -> Vec<(&'static str, String)> {
+        let Some(a) = &self.analysis else { return Vec::new() };
+        let mut out = Vec::new();
         if !a.key.is_empty() {
             // A weak lead over the runner-up is shown as a guess.
-            parts.push(if a.key_confidence < 0.1 { format!("{}?", a.key) } else { a.key.clone() });
+            out.push(("Key", if a.key_confidence < 0.1 { format!("{}?", a.key) } else { a.key.clone() }));
         }
         if a.tuning_cents.abs() >= 10.0 {
-            parts.push(format!("{:+.0} cents", a.tuning_cents));
+            out.push(("Tuning", format!("{:+.0} cents", a.tuning_cents)));
         }
         if let Some(bpm) = a.bpm {
-            parts.push(if bpm.fract() == 0.0 { format!("{bpm:.0} BPM") } else { format!("{bpm:.1} BPM") });
+            out.push(("Detected tempo", if bpm.fract() == 0.0 { format!("{bpm:.0} BPM") } else { format!("{bpm:.1} BPM") }));
         }
         if let Some(lufs) = a.loudness_lufs {
-            parts.push(format!("{lufs:.1} LUFS"));
+            out.push(("Loudness", format!("{lufs:.1} LUFS")));
+            out.push(("Peak", format!("{:.1} dBFS", a.peak_db)));
         }
-        (!parts.is_empty()).then(|| parts.join(" · "))
+        if !self.chords.is_empty() {
+            out.push(("Chords", format!("{} changes", self.chords.len())));
+        }
+        out
     }
 
     fn render_track(&self, i: usize, paint: &LanePaint, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1548,6 +1640,12 @@ impl DawView {
             .as_ref()
             .map(|t| if t.artist.is_empty() { t.title.clone() } else { format!("{} — {}", t.title, t.artist) })
             .unwrap_or_default();
+        // The detected key rides along with the title; the rest is in the song data dialog
+        // (the tempo is in the tempo lane, where it can differ from the detected one).
+        let title = match self.analysis_facts().into_iter().find(|f| f.0 == "Key") {
+            Some((_, key)) => format!("{title}  ·  {key}"),
+            None => title,
+        };
 
         let mut bar = div()
             .h_flex()
@@ -1599,57 +1697,32 @@ impl DawView {
             );
         }
         bar = bar.child(div().flex_1().min_w_0().truncate().text_sm().text_color(muted_fg).child(title));
-        if let Some(summary) = self.analysis_summary() {
-            bar = bar.child(div().flex_shrink_0().text_xs().text_color(muted_fg).child(summary));
-        }
-        if let Some(track) = self.track.clone() {
-            let job = self.backend.jobs.find(&Backend::analysis_key(track.id));
-            let running = job.as_ref().is_some_and(|j| j.is_active());
-            let label = match &job {
-                Some(j) if running => match j.fraction() {
-                    Some(f) => format!("Analysing… {:.0}%", f * 100.0),
-                    None => "Analysing…".to_string(),
-                },
-                Some(j) if j.status == JobStatus::Failed => "Analysis failed – retry".to_string(),
-                _ => "Analyse".to_string(),
-            };
-            bar = bar.child(
-                Button::new("analyze")
-                    .small()
-                    .label(label)
-                    .tooltip("Detect tempo, key, chords and sections. Replaces the tempo map.")
-                    .disabled(!ready || running)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.backend.analyze(track.id, &track.title, true);
-                        cx.notify();
-                    })),
-            );
-        }
-
-        // Stems: which separation is shown, with a dialog for everything else.
+        // One slot for what is going on in the background, then the door to everything that
+        // is derived from the song (stems, analysis), which lives in a dialog.
         if let Some(track) = &self.track {
-            let job = self.backend.jobs.find(&Backend::separation_key(track.id));
-            bar = bar.children(job.and_then(|j| match j.status {
-                JobStatus::Queued => Some(div().text_xs().text_color(muted_fg).child("Separation queued")),
-                JobStatus::Running => Some(
-                    div()
-                        .text_xs()
-                        .text_color(muted_fg)
-                        .child(format!("Separating… {:.0}%", j.fraction().unwrap_or(0.0) * 100.0)),
-                ),
-                JobStatus::Failed if !self.reload_on_done => {
-                    Some(div().text_xs().text_color(theme.danger).child("Separation failed"))
+            let separation = self.backend.jobs.find(&Backend::separation_key(track.id));
+            let analysis = self.backend.jobs.find(&Backend::analysis_key(track.id));
+            let percent = |j: &stemsep_core::jobs::JobSnapshot| j.fraction().map(|f| format!(" {:.0}%", f * 100.0)).unwrap_or_default();
+            let status = if let Some(l) = &self.loading {
+                Some((format!("Loading stems… {:.0}%", l.fraction() * 100.0), muted_fg))
+            } else {
+                match (&separation, &analysis) {
+                    (Some(j), _) if j.status == JobStatus::Queued => Some(("Separation queued".to_string(), muted_fg)),
+                    (Some(j), _) if j.status == JobStatus::Running => Some((format!("Separating…{}", percent(j)), muted_fg)),
+                    (_, Some(j)) if j.is_active() => Some((format!("Analysing…{}", percent(j)), muted_fg)),
+                    (Some(j), _) if j.status == JobStatus::Failed && !self.reload_on_done => {
+                        Some(("Separation failed".to_string(), theme.danger))
+                    }
+                    (_, Some(j)) if j.status == JobStatus::Failed => Some(("Analysis failed".to_string(), theme.danger)),
+                    _ => None,
                 }
-                _ => None,
-            }));
-            bar = bar.children(self.loading.as_ref().map(|l| {
-                div().text_xs().text_color(muted_fg).child(format!("Loading stems… {:.0}%", l.fraction() * 100.0))
-            }));
+            };
+            bar = bar.children(status.map(|(text, color)| div().flex_shrink_0().text_xs().text_color(color).child(text)));
             bar = bar.child(
                 Button::new("stems-dialog")
                     .small()
-                    .label(format!("Stems: {}", self.model))
-                    .tooltip("Choose the model, switch between separations, separate again (Ctrl+R)")
+                    .label("Song data")
+                    .tooltip("Stems and analysis: switch model, separate, analyse (Ctrl+R)")
                     .on_click(cx.listener(|this, _, window, cx| this.open_stems_dialog(window, cx))),
             );
         }

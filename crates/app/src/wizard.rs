@@ -16,7 +16,7 @@ use gpui_kit::*;
 use stemsep_core::jobs::format_eta;
 use stemsep_core::settings::free_space;
 use stemsep_core::{Settings, scanner};
-use stemsep_separator::models::{CATALOG, ModelManifest, is_url};
+use stemsep_separator::models::{ANALYSIS_MODELS, ModelManifest, all_models, is_url};
 use stemsep_separator::setup::{self, RunState, SetupPlan, SetupRun, StepStatus};
 
 pub struct SetupFinished;
@@ -91,6 +91,8 @@ impl Wizard {
         cx.observe(&source, |_, _, cx| cx.notify()).detach();
         let mut models_now = BTreeSet::new();
         models_now.insert(base.separation.default_model.clone());
+        // The analysis runs by default, and its model is small.
+        models_now.extend(ANALYSIS_MODELS.iter().map(|m| m.name.to_string()));
         let mut this = Self {
             settings_path,
             folders: Vec::new(),
@@ -185,7 +187,7 @@ impl Wizard {
 
     /// Bytes to download / copy for the models selected for "now".
     fn model_bytes(&self) -> u64 {
-        CATALOG.iter().filter(|m| self.models_now.contains(m.name) && !self.is_installed(m.name)).map(|m| m.approx_size).sum()
+        all_models().filter(|m| self.models_now.contains(m.name) && !self.is_installed(m.name)).map(|m| m.approx_size).sum()
     }
 
     fn stems_bytes(&self) -> u64 {
@@ -252,7 +254,7 @@ impl Wizard {
         let source = self.source_text(cx);
         settings.separation.models_base_url = (!source.is_empty()).then_some(source);
         settings.separation.download_models =
-            if self.models_now.len() == CATALOG.len() { "upfront".into() } else { "on_demand".into() };
+            if self.models_now.len() == all_models().count() { "upfront".into() } else { "on_demand".into() };
         SetupPlan {
             settings,
             settings_path: self.settings_path.clone(),
@@ -401,8 +403,7 @@ impl Wizard {
         let theme = cx.theme();
         let (border, muted_fg) = (theme.border, theme.muted_foreground);
         let default_model = self.base.separation.default_model.clone();
-        let rows: Vec<_> = CATALOG
-            .iter()
+        let rows: Vec<_> = all_models()
             .map(|m| {
                 let installed = self.is_installed(m.name);
                 let name = m.name;
@@ -545,6 +546,25 @@ impl Wizard {
                 ),
                 cx,
             ))
+            .child(
+                div()
+                    .v_flex()
+                    .gap_1()
+                    .pt_2()
+                    .child(
+                        Checkbox::new("auto-analysis")
+                            .label("Analyse songs when they are first opened")
+                            .checked(self.base.analysis.auto)
+                            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                this.base.analysis.auto = *on;
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().text_xs().text_color(muted_fg).child(
+                        "Detects tempo and bars, key, chords and sections, a few seconds per song. \
+                         It can also be started by hand for each song.",
+                    )),
+            )
     }
 
     fn page_summary(&self, cx: &mut Context<Self>) -> Div {

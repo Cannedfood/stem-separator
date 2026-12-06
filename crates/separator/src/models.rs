@@ -114,6 +114,19 @@ pub const CATALOG: &[CatalogEntry] = &[
     CatalogEntry { name: "htdemucs_6s", description: "Adds guitar and piano stems (piano quality is limited).", approx_size: 115_000_000 },
 ];
 
+/// Models the song analysis uses; installed like the separation models but never chosen
+/// as one.
+pub const ANALYSIS_MODELS: &[CatalogEntry] = &[CatalogEntry {
+    name: "beat_this",
+    description: "Beat tracking, for the detected tempo map. Used by the song analysis.",
+    approx_size: 85_000_000,
+}];
+
+/// Every model the app can install.
+pub fn all_models() -> impl Iterator<Item = &'static CatalogEntry> {
+    CATALOG.iter().chain(ANALYSIS_MODELS)
+}
+
 /// True if `source` is an http(s) URL rather than a local folder.
 pub fn is_url(source: &str) -> bool {
     source.starts_with("http://") || source.starts_with("https://")

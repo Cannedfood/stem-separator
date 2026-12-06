@@ -18,7 +18,21 @@ pub struct Settings {
     pub library_folders: Vec<PathBuf>,
     pub setup_completed: bool,
     pub separation: SeparationSettings,
+    pub analysis: AnalysisSettings,
     pub audio: AudioSettings,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnalysisSettings {
+    /// Detect tempo, key, chords and sections the first time a song is opened with stems.
+    pub auto: bool,
+}
+
+impl Default for AnalysisSettings {
+    fn default() -> Self {
+        Self { auto: true }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -47,6 +61,7 @@ impl Default for Settings {
             library_folders: Vec::new(),
             setup_completed: false,
             separation: SeparationSettings::default(),
+            analysis: AnalysisSettings::default(),
             audio: AudioSettings::default(),
         }
     }

@@ -441,9 +441,18 @@ then a hand-written `settings.toml` is enough for development.
 Only beat tracking uses a model; the rest is signal processing. Without stems the analysis
 runs on the mix (chords are then worse, there is no stem activity).
 
-* The app analyses a song the first time it is opened with stems. "Analyse" in the transport
-  bar runs it again.
-* The detected tempo map is written if the song has none; "Analyse" and `--overwrite` replace it.
+* The app analyses a song the first time it is opened with stems (setting
+  `analysis.auto`, in the wizard and in Settings). "Analyse again" in the song data dialog
+  runs it by hand.
+* The detected tempo map is written if the song has none. A manual run replaces an existing
+  one only with "Replace the tempo map" ticked (CLI: `--overwrite`).
+* UI: the transport bar has one "Song data" button (Ctrl+R) that opens a dialog with the
+  stems (models, separate) and the analysis (results, analyse); new detection or separation
+  features get a section there. The bar itself only shows the detected key after the title
+  and one status note (loading / separating / analysing). Chords are a lane under the
+  sections; chords too narrow to name are drawn as a thin strip of colour.
+* The beat model is listed with the separation models in the wizard and is installed by
+  default.
 * Detected sections are marked `auto`. Editing one makes it the user's. A re-run replaces the
   `auto` ones and adds none while the user has sections of their own.
 * The beat model is exported with `cd tools/export && uv run export_beat_this.py --reference`

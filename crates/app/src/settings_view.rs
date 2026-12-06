@@ -9,7 +9,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use stemsep_core::Settings;
 use stemsep_core::settings::free_space;
-use stemsep_separator::models::{CATALOG, ModelManifest, is_url};
+use gpui_kit::component::checkbox::Checkbox;
+use stemsep_separator::models::{ANALYSIS_MODELS, CATALOG, ModelManifest, is_url};
 
 use crate::wizard::{DEVICES, can_create_in, device_choice, format_size};
 
@@ -23,7 +24,7 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 /// The sections of the screen, in order; also the entries of the table of contents.
-const SECTIONS: [&str; 4] = ["Library folders", "Storage", "Models", "Performance"];
+const SECTIONS: [&str; 5] = ["Library folders", "Storage", "Models", "Analysis", "Performance"];
 
 pub enum SettingsClosed {
     Saved,
@@ -38,6 +39,7 @@ pub struct SettingsView {
     stems_dir: Option<PathBuf>,
     default_model: String,
     device: String,
+    auto_analysis: bool,
     source: Entity<InputState>,
     error: Option<String>,
     focus: FocusHandle,
@@ -66,6 +68,7 @@ impl SettingsView {
             stems_dir: settings.stems_dir.clone(),
             default_model: settings.separation.default_model.clone(),
             device: device_choice(&settings.separation.device).0.to_string(),
+            auto_analysis: settings.analysis.auto,
             source,
             error: None,
             original: settings,
@@ -86,6 +89,7 @@ impl SettingsView {
         s.data_dir = self.data_dir.clone();
         s.stems_dir = self.stems_dir.clone();
         s.separation.default_model = self.default_model.clone();
+        s.analysis.auto = self.auto_analysis;
         // Leave an untouched setting as it was written, so "no change" is recognised.
         if device_choice(&s.separation.device).0 != self.device {
             s.separation.device = self.device.clone();
@@ -365,6 +369,53 @@ impl Render for SettingsView {
                             )
                             .child(div().text_xs().text_color(muted_fg).child("A web address or a local folder that holds the exported model files.")),
                     ),
+            )
+            .child(
+                div()
+                    .v_flex()
+                    .flex_shrink_0()
+                    .gap_3()
+                    .child(Self::section(
+                        "Analysis",
+                        Some("Detects tempo and bars, key, chords, sections and loudness of a song.".into()),
+                        cx,
+                    ))
+                    .child(
+                        Checkbox::new("auto-analysis")
+                            .label("Analyse songs when they are first opened")
+                            .checked(self.auto_analysis)
+                            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                this.auto_analysis = *on;
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().text_xs().text_color(muted_fg).child(
+                        "When off, use \"Analyse\" in a song's data dialog. A tempo map you made yourself is never replaced automatically.",
+                    ))
+                    .children(ANALYSIS_MODELS.iter().map(|m| {
+                        let installed = ModelManifest::is_installed(&models_dir, m.name);
+                        div()
+                            .h_flex()
+                            .gap_3()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(border)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .v_flex()
+                                    .child(div().text_sm().child(m.name))
+                                    .child(div().text_xs().text_color(muted_fg).child(m.description)),
+                            )
+                            .child(div().text_xs().text_color(muted_fg).child(if installed {
+                                "Installed".to_string()
+                            } else {
+                                format!("Fetched when first used · about {}", format_size(m.approx_size))
+                            }))
+                    })),
             )
             .child(
                 div()
