@@ -41,6 +41,7 @@ Allow musicians and artists to easily separate stems for DJ samples, learning an
   * Whenever they are collected, the user is shown the specific goal they serve and example
     data that is as close as possible to what will be sent.
   * No dark patterns that nudge users one way or the other in consenting or refusing.
+  * Analytics never run in the background.
 * **Colour and icons cannot replace a descriptive name.**
 * **Prominent attribution.** Core third-party pieces receive prominent attribution, whether
   they require it or not; ideally at every place where they can be selected. This is weighed
