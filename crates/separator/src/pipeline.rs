@@ -6,7 +6,7 @@ use stemsep_core::jobs::JobHandle;
 use stemsep_core::store::Separation;
 use stemsep_core::{Settings, Store};
 
-use crate::demucs::Demucs;
+use crate::demucs::{Demucs, Device};
 use crate::download::download_model;
 use crate::models::ModelManifest;
 
@@ -32,7 +32,7 @@ pub fn separate_track(store: &Store, settings: &Settings, track_id: i64, model: 
 
     job.set_total(0);
     job.set_message("Loading model");
-    let mut demucs = Demucs::load(&settings.models_dir(), model)?;
+    let mut demucs = Demucs::load(&settings.models_dir(), model, Device::from_setting(&settings.separation.device))?;
 
     job.set_message("Decoding audio");
     let audio = decode::decode_file(&track.path).with_context(|| format!("decoding {}", track.path.display()))?;
@@ -41,7 +41,7 @@ pub fn separate_track(store: &Store, settings: &Settings, track_id: i64, model: 
         bail!("cancelled");
     }
 
-    job.set_message("Separating");
+    job.set_message(format!("Separating on the {}", demucs.device().label()));
     job.set_fraction(0.0);
     let stems = demucs.separate(&audio, |f| {
         job.set_fraction(f * 0.97);

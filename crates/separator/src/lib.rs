@@ -7,5 +7,5 @@ pub mod setup;
 pub mod models;
 pub mod stft;
 
-pub use demucs::Demucs;
+pub use demucs::{Demucs, Device};
 pub use models::ModelManifest;
