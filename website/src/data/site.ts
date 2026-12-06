@@ -10,30 +10,25 @@ export const site = {
   license: 'GPL-3.0-or-later',
 };
 
-// TODO: none of these files exist yet. Point `href` at the release files once there are builds.
-const release = '/download';
+// The files `tools/bundle.sh` puts into `download/` next to the page (relative, so the site
+// works from any folder). A file without `href` has not been built yet: it is shown as such.
+const release = 'download';
 
 export const downloads = [
   {
     os: 'Linux',
     needs: 'x86-64, any recent distribution',
-    files: [
-      { label: 'AppImage (portable)', href: `${release}/stem-separator-x86_64.AppImage` },
-      { label: 'Flatpak', href: `${release}/stem-separator.flatpak` },
-    ],
+    files: [{ label: 'App (.tar.gz)', href: `${release}/stem-separator-linux-x86_64.tar.gz` }],
   },
   {
     os: 'Windows',
     needs: 'Windows 10 or 11, 64-bit',
-    files: [
-      { label: 'Installer (.exe)', href: `${release}/stem-separator-setup-x64.exe` },
-      { label: 'Portable (.zip)', href: `${release}/stem-separator-x64.zip` },
-    ],
+    files: [{ label: 'App (.zip)', href: undefined as string | undefined }],
   },
   {
     os: 'macOS',
     needs: 'Apple Silicon, macOS 13 or later',
-    files: [{ label: 'Disk image (.dmg)', href: `${release}/stem-separator-arm64.dmg` }],
+    files: [{ label: 'App (.tar.gz)', href: undefined as string | undefined }],
   },
 ];
 

@@ -3,3 +3,4 @@
 /tools/export/.venv
 __pycache__
 /test
+/dist

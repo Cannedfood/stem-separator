@@ -303,3 +303,12 @@ footer {
     display: none;
   }
 }
+
+.btn.off {
+  color: var(--dim);
+  cursor: default;
+}
+
+.btn.off:hover {
+  opacity: 1;
+}

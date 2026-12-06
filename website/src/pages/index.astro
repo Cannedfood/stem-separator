@@ -125,8 +125,7 @@ const principles = [
   <section class="wrap head" id="download">
     <h2>Download</h2>
     <p class="lead">
-      Install it, or use a portable build that runs from any folder. The separation models are
-      fetched on first start (80 MB for the default).
+      The download is the app alone: unpack it and run <code>stem-separator</code>. The models are fetched in the app on first start.
     </p>
     <ul class="grid os">
       {
@@ -135,9 +134,13 @@ const principles = [
             <h3>{os}</h3>
             <p>{needs}</p>
             {files.map(({ label, href }, i) => (
-              <a class:list={['btn', { ghost: i > 0 }]} href={href} download>
-                {label}
-              </a>
+              href ? (
+                <a class:list={['btn', { ghost: i > 0 }]} href={href} download>
+                  {label}
+                </a>
+              ) : (
+                <span class="btn ghost off">{label}: not built yet</span>
+              )
             ))}
           </li>
         ))
