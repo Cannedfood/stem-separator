@@ -12,6 +12,17 @@ use stemsep_core::{Settings, Store, scanner};
 use crate::models::ModelManifest;
 use crate::pipeline;
 
+/// Analyses one song and returns the warnings of the run. Passed in by the caller because
+/// the analysis lives in a crate that builds on this one.
+#[derive(Clone)]
+pub struct Analyzer(pub Arc<dyn Fn(&Store, &Settings, i64, &JobHandle) -> anyhow::Result<Vec<String>> + Send + Sync>);
+
+impl std::fmt::Debug for Analyzer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Analyzer")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SetupPlan {
     /// The settings to end up with (folders, storage locations, model source…).
@@ -20,6 +31,8 @@ pub struct SetupPlan {
     /// Models to install during setup; the rest are fetched when first needed.
     pub models_now: Vec<String>,
     pub separate_library: bool,
+    /// With `separate_library`: also analyse every song that has stems afterwards.
+    pub analyze: Option<Analyzer>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,6 +118,7 @@ const STEP_PREPARE: usize = 0;
 const STEP_SCAN: usize = 1;
 const STEP_MODELS: usize = 2;
 const STEP_SEPARATE: usize = 3;
+const STEP_ANALYSE: usize = 4;
 
 /// Starts the run on a background thread and returns its shared state for display.
 pub fn start(plan: SetupPlan) -> Arc<SetupRun> {
@@ -121,6 +135,7 @@ pub fn start(plan: SetupPlan) -> Arc<SetupRun> {
             step("Scan library folders"),
             step("Install models"),
             step("Separate library"),
+            step("Analyse songs"),
         ]),
         state: Mutex::new(RunState::Running),
         cancel: std::sync::atomic::AtomicBool::new(false),
@@ -166,7 +181,7 @@ fn execute(plan: &SetupPlan, run: &SetupRun) {
     }
     run.finish(STEP_PREPARE);
     let Some(store) = store else {
-        for i in [STEP_SCAN, STEP_MODELS, STEP_SEPARATE] {
+        for i in [STEP_SCAN, STEP_MODELS, STEP_SEPARATE, STEP_ANALYSE] {
             run.skip(i);
         }
         return;
@@ -255,6 +270,49 @@ fn execute(plan: &SetupPlan, run: &SetupRun) {
         run.finish(STEP_SEPARATE);
     }
 
+    // 5. Analyse what has stems now (tempo, key, chords, sections), if asked.
+    if run.cancelled() {
+        return;
+    }
+    let todo: Vec<_> = match &plan.analyze {
+        Some(_) if plan.separate_library => store
+            .search_tracks("")
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| t.separated && !matches!(store.analysis(t.id), Ok(Some(_))))
+            .collect(),
+        _ => Vec::new(),
+    };
+    if let (Some(analyzer), false) = (&plan.analyze, todo.is_empty()) {
+        run.begin(STEP_ANALYSE);
+        let job = run.job(STEP_ANALYSE);
+        job.set_total(todo.len() as u64);
+        job.set_done(0);
+        let mut failed = 0;
+        for (i, track) in todo.iter().enumerate() {
+            if run.cancelled() {
+                return;
+            }
+            job.set_message(format!("Song {} of {}: {}", i + 1, todo.len(), track.title));
+            let item = JobHandle::detached();
+            run.steps.lock()[STEP_ANALYSE].item = Some(item.clone());
+            match (analyzer.0)(&store, settings, track.id, &item) {
+                // Parts of an analysis can be skipped (no beat model, say); report them too.
+                Ok(warnings) => warnings.into_iter().for_each(|w| run.warn(STEP_ANALYSE, format!("{}: {w}", track.title))),
+                Err(_) if run.cancelled() => {}
+                Err(e) => {
+                    failed += 1;
+                    run.warn(STEP_ANALYSE, format!("{}: {e:#}", track.title));
+                }
+            }
+            job.set_done(i as u64 + 1);
+        }
+        job.set_message(format!("{} of {} songs analysed", todo.len() - failed, todo.len()));
+        run.finish(STEP_ANALYSE);
+    } else {
+        run.skip(STEP_ANALYSE);
+    }
+
     if run.cancelled() {
         return;
     }
@@ -287,6 +345,7 @@ mod tests {
             settings_path: settings_path.clone(),
             models_now: vec!["htdemucs".into()], // no source configured: must warn, not stop
             separate_library: true,
+            analyze: Some(Analyzer(Arc::new(|_, _, _, _| Ok(Vec::new())))),
         });
         let deadline = Instant::now() + Duration::from_secs(20);
         while run.state() == RunState::Running && Instant::now() < deadline {
@@ -296,7 +355,7 @@ mod tests {
         let statuses: Vec<_> = run.steps.lock().iter().map(|s| s.status).collect();
         assert_eq!(
             statuses,
-            [StepStatus::Done, StepStatus::DoneWithWarnings, StepStatus::DoneWithWarnings, StepStatus::Skipped]
+            [StepStatus::Done, StepStatus::DoneWithWarnings, StepStatus::DoneWithWarnings, StepStatus::Skipped, StepStatus::Skipped]
         );
         assert_eq!(run.warning_count(), 2);
         let saved = Settings::load(&settings_path).unwrap();

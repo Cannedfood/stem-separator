@@ -17,7 +17,7 @@ use stemsep_core::jobs::format_eta;
 use stemsep_core::settings::free_space;
 use stemsep_core::{Settings, scanner};
 use stemsep_separator::models::{ANALYSIS_MODELS, ModelManifest, all_models, is_url};
-use stemsep_separator::setup::{self, RunState, SetupPlan, SetupRun, StepStatus};
+use stemsep_separator::setup::{self, Analyzer, RunState, SetupPlan, SetupRun, StepStatus};
 
 pub struct SetupFinished;
 
@@ -260,6 +260,12 @@ impl Wizard {
             settings_path: self.settings_path.clone(),
             models_now: self.models_now.iter().cloned().collect(),
             separate_library: self.separate_library,
+            // Songs separated during setup are analysed there too, unless analysis is off.
+            analyze: (self.separate_library && self.base.analysis.auto).then(|| {
+                Analyzer(Arc::new(|store, settings, track_id, job| {
+                    stemsep_analysis::analyze_track(store, settings, track_id, false, job).map(|report| report.warnings)
+                }))
+            }),
         }
     }
 
@@ -541,7 +547,8 @@ impl Wizard {
                 self.separate_library,
                 "The whole library now",
                 format!(
-                    "Setup separates all {songs} songs before it finishes. Needs about {} for stems and can take a long time.",
+                    "Setup separates all {songs} songs{} before it finishes. Needs about {} for stems and can take a long time.",
+                    if self.base.analysis.auto { " and analyses them" } else { "" },
                     format_size(songs as u64 * STEMS_PER_SONG)
                 ),
                 cx,
@@ -553,7 +560,7 @@ impl Wizard {
                     .pt_2()
                     .child(
                         Checkbox::new("auto-analysis")
-                            .label("Analyse songs when they are first opened")
+                            .label("Analyse songs automatically")
                             .checked(self.base.analysis.auto)
                             .on_click(cx.listener(|this, on: &bool, _, cx| {
                                 this.base.analysis.auto = *on;
@@ -562,7 +569,8 @@ impl Wizard {
                     )
                     .child(div().text_xs().text_color(muted_fg).child(
                         "Detects tempo and bars, key, chords and sections, a few seconds per song. \
-                         It can also be started by hand for each song.",
+                         During setup for songs separated now, otherwise when a song is first opened; \
+                         it can also be started by hand for each song.",
                     )),
             )
     }
@@ -587,7 +595,12 @@ impl Wizard {
                 format!("{} (about {})", to_install.join(", "), format_size(self.model_bytes()))
             }),
             ("Separation".to_string(), if self.separate_library {
-                format!("All {} songs during setup (about {} of stems)", self.song_count(), format_size(self.stems_bytes()))
+                format!(
+                    "All {} songs during setup (about {} of stems){}",
+                    self.song_count(),
+                    format_size(self.stems_bytes()),
+                    if self.base.analysis.auto { ", then analysed" } else { "" }
+                )
             } else {
                 "When a song is opened".to_string()
             }),

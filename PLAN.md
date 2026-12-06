@@ -453,6 +453,8 @@ runs on the mix (chords are then worse, there is no stem activity).
   sections; chords too narrow to name are drawn as a thin strip of colour.
 * The beat model is listed with the separation models in the wizard and is installed by
   default.
+* The wizard's "whole library now" option analyses every song after separating it (step
+  "Analyse songs"), unless automatic analysis is switched off.
 * Detected sections are marked `auto`. Editing one makes it the user's. A re-run replaces the
   `auto` ones and adds none while the user has sections of their own.
 * The beat model is exported with `cd tools/export && uv run export_beat_this.py --reference`
