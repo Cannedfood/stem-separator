@@ -23,6 +23,9 @@ M0–M7 are implemented; M8 (polish, packaging) is not started.
 | M5 DAW view | built | in the headless session: play/pause, mute, solo, volume slider, wheel zoom, section click |
 | M6 tempo map + sections | built | in the headless session: dragging a selection sets the loop, clicking a section selects it (and seeks while playing). Creating/resizing/renaming sections and editing tempo events not tried |
 | Song analysis (§8) | built | unit tests incl. parity with PyTorch for the beat model; CLI `analyze` on two real songs; results seen in the app |
+| Notes, drum hits, MIDI export (§8) | built | unit tests; CLI `analyze` and `midi` on two real songs; in the headless session: notes and hits view with note names, the Notes/Wave and M/S button groups clicked. The notes were not compared with a transcription by hand, the MIDI file was not opened in another program, and "Export MIDI…" in the dialog was not clicked |
+| Key changes, section names, quality checks (§8) | built | unit tests; CLI `analyze` on two real songs (section names seen in the app; neither song changes key, so key markers were never seen; the only finding was clipped vocals) |
+| Lyrics (§8) | built | unit tests for the pieces around the model; CLI `lyrics` on one real song (German, 4:14: 419 words in about a minute on the CPU, text largely right, some wrong words); in the headless session: "Transcribe" in the dialog run to the end, the words seen under the vocal track. Word times were not checked by ear; other languages, the language field and a song without vocals were not tried |
 | M7 setup wizard | built | unattended run tested end to end in a sandbox (scan, model install from a folder, whole-library separation and analysis, warnings report); question pages by screenshot, their buttons and pickers not clicked |
 | Settings screen | built | screenshot only; Save, Cancel, folder pickers, Remove, the table of contents, Esc and Ctrl+S not tried |
 | Song data dialog (models, "Separate again", analysis) | built | all three models exported and separated through the CLI; the dialog opens with Ctrl+R and closes with Esc; its Show / Separate / Analyse buttons not clicked |
@@ -68,7 +71,7 @@ a given state (table in the run-headless skill).
 | `crates/core` | Data model, SQLite store, settings, tempo map maths, scanner, job system | no |
 | `crates/audio` | Decoding, resampling, stem file I/O, peaks, playback engine | no |
 | `crates/separator` | Model management, download, Demucs inference | no |
-| `crates/analysis` | Beat tracking, tempo-map fitting, key, chords, sections, loudness, stem activity | no |
+| `crates/analysis` | Beat tracking, tempo-map fitting, key and key changes, chords, sections, loudness, stem activity, notes, drum hits, quality checks, lyrics, MIDI export | no |
 | `crates/cli` | `stemsep-cli`: scan, separate, play, analyze, install-model, parity, bench | no |
 | `crates/app` | gpui UI: wizard, library panel, DAW view, settings | yes |
 
@@ -87,6 +90,8 @@ playback) unit-testable and usable from a small CLI for debugging.
 | Stem encoding | FLAC: `flacenc`; WAV: own writer; MP3: `mp3lame-encoder` (LAME, LGPL); Ogg Vorbis: `vorbis_rs`. The last two compile bundled C code. FLAC files are padded with up to 4095 frames of silence, because symphonia rejects flacenc files that end in a short block |
 | Audio output | `cpal` |
 | Tags | `lofty` |
+| Lyrics | `whisper-rs` (whisper.cpp; a C++ build with cmake), feature `vulkan`, on macOS `metal` |
+| MIDI files | `midly` |
 | Database | `rusqlite` (bundled SQLite, FTS5) |
 | Settings | `serde` + `toml` |
 | Downloads | `reqwest` (streaming, range requests), `sha2` |
@@ -209,6 +214,14 @@ sections(id, track_id, name, start_s, end_s, color)
 -- migration 2, song analysis (§8)
 analysis(track_id, …)                            -- key, tuning, loudness, peak, confidence
 beats(track_id, …)   chords(track_id, …)   stem_activity(track_id, …)
+
+-- migration 3, notes, key changes, checks, lyrics (§8)
+notes(track_id, stem, start_s, end_s, pitch, velocity)   -- drums: General MIDI drum numbers
+key_changes(track_id, start_s, key)
+checks(track_id, stem, kind, message)            -- kind: clipping | silent | bleed
+lyrics(track_id, start_s, end_s, text, line_start)
+lyrics_info(track_id, language, model)
+stems: + view (wave | notes), show_lyrics        -- what the track shows, per stem
 ```
 
 Migrations via `PRAGMA user_version`, SQL embedded in `core::store`.
@@ -312,7 +325,9 @@ the current zoom and draws the next coarser levels with stronger lines. Because 
 depends on local tempo, the level is chosen per visible tempo region. Ruler labels (bar
 numbers) follow the same logic with a larger minimum spacing.
 
-**Tempo / signature lane.** Markers at bar positions showing e.g. `120` and `4/4`.
+**Tempo / signature lane.** Markers at bar positions showing e.g. `120` and `4/4`. In a
+song that changes key, the keys are named here too (read-only; on a tempo marker's bar in
+that marker, otherwise in one of their own).
 Double-click on the lane adds an event at the nearest bar; clicking a marker selects it and
 its values are edited in the transport bar, where it can also be deleted. Markers cannot be
 dragged (delete and re-add). The first event (bar 1) always exists. "Set bar 1 here" puts
@@ -330,7 +345,18 @@ playhead and clears the selection.
 
 **Tracks.** One row per stem:
 
-* Header: name, volume slider with a typed dB field (double-click on the slider resets to 0 dB), **M**ute, **S**olo.
+* Header: name, volume slider with a typed dB field (double-click on the slider resets to 0 dB),
+  and two button groups: **M**ute | **S**olo (each on or off by itself) and the view,
+  **Notes | Wave** (one at a time; "Hits" on the drums). More kinds of view join the second
+  group. The vocal track also has a **Lyrics** button. A finding of the quality checks is
+  named in a word ("Clipped", "Bleed?") with the full text as tooltip.
+* Notes view: a piano roll over the dimmed waveform, each note with its name where there is
+  room; the range follows the stem's own notes. Drums: three rows (hi-hat, snare, kick).
+  A piano roll is not what a bassist or singer reads; it is what there is for now (see
+  "Tabs and notation" under Next steps).
+* Lyrics: a lane right under the vocal track, each word at its time, the word at the
+  playhead highlighted. Zoomed out, the first word of each line is kept.
+* A stem the checks found nearly silent is folded to a thin row with a "Show" button.
 * Solo logic: if any track is soloed, only soloed tracks are audible; mute wins over solo.
 * Waveform: custom gpui element drawing one min/max column per pixel from the peak
   pyramid, grid lines behind, selection and playhead on top. Muted/non-soloed tracks are
@@ -344,8 +370,10 @@ is decoded.
 
 **Song data dialog** (one button in the transport bar, Ctrl+R). Stems: the separations of
 this song per model, "Show" to switch between them, "Separate (again)". Analysis: the
-detected values, "Analyse (again)", and whether a new run may replace the tempo map. New
-detection or separation features get a section here instead of more buttons in the bar.
+detected values, "Analyse (again)", and whether a new run may replace the tempo map. Notes:
+how many per stem, "Export MIDI…". Lyrics: state, language, "Transcribe (again)". Checks:
+what the quality checks found. New detection or separation features get a section here
+instead of more buttons in the bar.
 
 **Settings screen** ("Settings" in the title bar, Ctrl+,). Library folders, data and stems
 folders, models (default model, model source, device), analysis, with a table of contents on
@@ -353,7 +381,7 @@ the side. Saving rebuilds the workspace. Changing a folder does not move existin
 
 **Keyboard shortcuts** (main window, not while typing in a text field): Space play/pause,
 Home rewind, Left/Right seek 5 s, `+`/`-` zoom, F fit, Esc clear selection, 1–9 mute stem,
-Alt+1–9 solo stem, Ctrl+R song data dialog, Ctrl+F search, Ctrl+, settings, Ctrl+Q quit.
+Alt+1–9 solo stem, N notes or waveform on all tracks, L lyrics, Ctrl+R song data dialog, Ctrl+F search, Ctrl+, settings, Ctrl+Q quit.
 Settings: Esc cancel, Ctrl+S save. On macOS, Cmd takes the place of Ctrl.
 
 ### Playback engine (`audio::engine`)
@@ -432,7 +460,7 @@ then a hand-written `settings.toml` is enough for development.
 
 ## 8. Song analysis
 
-`crates/analysis` detects, per song, and stores in the database (migration 2):
+`crates/analysis` detects, per song, and stores in the database (migrations 2 and 3):
 
 | Data | How | Where it shows |
 |---|---|---|
@@ -443,8 +471,20 @@ then a hand-written `settings.toml` is enough for development.
 | Sections | self-similarity of bars (harmony + stem levels), checkerboard novelty, repeats grouped as "Part A/B/…" | sections lane |
 | Loudness, peak | EBU R 128 integrated loudness, sample peak | transport bar |
 | Stem activity | level threshold per stem | strip along the top of each track |
+| Key changes | key per bar from a window of bars, best path with a price for every change; relative major/minor is not a change, stretches under 8 bars are absorbed | tempo lane; the key in the transport bar is the one at the playhead |
+| Section names | guessed from where the vocals are, which parts repeat and how loud they are (intro, verse, chorus, bridge, instrumental, break, outro); "Part A/B" where that says nothing | sections lane |
+| Notes of bass and vocals | **SwiftF0** (Lars Nieradzik, MIT) through ONNX Runtime, then pitch curve to notes; the bass an octave up, because its lowest notes are under the model's range | Notes view of the track |
+| Notes of the other pitched stems | **Basic Pitch** (Spotify, Apache-2.0) through ONNX Runtime; note building as in the reference, without pitch bends | Notes view of the track |
+| Drum hits | no model: onsets in the drum stem, sorted into kick, snare and hi-hat by where in the spectrum they rise | Hits view of the drum track |
+| Quality checks | clipping (runs of full-scale samples) in the song and each stem, nearly silent stems, bleed (a stem's quiet passages follow another stem's level) | song data dialog, track header, silent stems folded |
+| Lyrics with word times | **Whisper** (OpenAI, MIT) on the vocal stem through whisper.cpp (`whisper-rs`); only the passages in which the vocals play | lane under the vocal track |
 
-Only beat tracking uses a model; the rest is signal processing. Without stems the analysis
+Beat tracking, the notes and the lyrics use models; the rest is signal processing. SwiftF0
+and Basic Pitch are small enough (135 kB and 230 kB) to be compiled into the program
+(`crates/analysis/models/`), so notes need no download. Whisper is a separate model
+("whisper", about 575 MB: large-v3-turbo, 5-bit) that is offered in the wizard and in
+Settings but not ticked, and the lyrics are their own step ("Transcribe" in the song data
+dialog, with a language field), not part of "Analyse". Without stems the analysis
 runs on the mix (chords are then worse, there is no stem activity).
 
 * The app analyses a song the first time it is opened with stems (setting
@@ -467,34 +507,50 @@ runs on the mix (chords are then worse, there is no stem activity).
   and installed like a separation model: `cargo run -p stemsep-cli -- install-model models beat_this`
   (or automatically from the configured model source). Without it everything else still runs,
   and sections fall back to the existing tempo map.
-* CLI: `stemsep-cli analyze <track_id> [--overwrite]`.
+* The Whisper file is fetched with `cd tools/export && uv run fetch_whisper.py` (it is
+  whisper.cpp's own format, published by that project; nothing is converted) and installed
+  with `install-model models whisper`.
+* MIDI export ("Export MIDI…" in the song data dialog): one file with a track per stem, the
+  drums on the General MIDI drum channel, tempo map and time signatures in front. Tick 0 is
+  the start of the audio.
+* CLI: `stemsep-cli analyze <track_id> [--overwrite]`, `midi <track_id> <file.mid>`,
+  `lyrics <track_id> [language]`.
 
-Known limits: chords are triads only (a seventh is reported as its triad); sections are
-letters, not "verse"/"chorus"; key detection is weak on modal songs (the confidence is stored
-and a low one is shown with a question mark); the peak is a sample peak, not a true peak;
-songs under 30 s are zero-padded for the beat model, which the reference implementation
-does not do.
+Known limits: chords are triads only (a seventh is reported as its triad); section names are
+guesses and can be plainly wrong (a closing part named "Verse 3"); key detection is weak on
+modal songs (the confidence is stored and a low one is shown with a question mark); the peak
+is a sample peak, not a true peak; songs under 30 s are zero-padded for the beat model, which
+the reference implementation does not do. Notes: a voice that slides and wobbles is cut into
+more notes than were sung; Basic Pitch on the "other" stem reports many notes that are
+overtones; toms land with the kick or the snare, and a hi-hat on a snare hit is not
+reported. Key markers, notes and lyrics cannot be edited by hand yet, which the principle
+"honest about uncertainty" asks for. Lyrics: word times are whisper.cpp's estimate and can
+be off by a few tenths of a second on sung words. Passages of the vocal stem more than 15 dB
+quieter than its loudest one are not transcribed, because Whisper makes up text for what
+leaked in there ("Musik", subtitle credits); a whispered passage would be lost with them.
+whisper.cpp runs on the graphics card through Vulkan (Metal on macOS) and follows the
+`separation.device` setting; without a usable card it runs on the CPU. On the dev machine
+(RX 9070 XT) the 4:14 test song takes about 4 s instead of about a minute. The price: the
+program now links the system's Vulkan loader (`libvulkan.so.1`, `vulkan-1.dll`) and does not
+start where that is missing, and building needs the Vulkan headers and `glslc` (on Windows
+the Vulkan SDK). The Metal build has never been compiled.
 
-### Candidates for further analysis (researched 2026-12-06, nothing built or tried)
+### Candidates for further analysis
 
-Licences are those of the code repositories; weight licences and ONNX exports are only
-confirmed where stated. None of the models was downloaded, converted or run.
+What was shortlisted on 2026-12-06 and is now built is in the table above. Still open:
 
 | Feature | Candidate | Licence | Notes |
 |---|---|---|---|
-| Bass / vocal melody as notes | **SwiftF0** (`lars76/swift-f0`) | MIT | ~96k parameters, runs on ONNX, reported ~42x faster than CREPE on the CPU. Both stems are monophonic. Without a model: `pyin` crate (MIT). Others: CREPE (MIT), RMVPE (Apache-2.0), PESTO (LGPL-3.0). |
-| Lyrics with word timing | **Whisper** on the vocal stem | MIT | Separating the vocals first is the published state of the art for open lyrics transcription. Word timing is the open part: Whisper gives segment times only. Either read word times from its attention (as `whisper-timestamped` does; that code is AGPL-3.0, so reimplement) or add an alignment model (WhisperX style). Parakeet v3 has word timestamps and a Rust crate (`parakeet-rs`, MIT), but is trained on speech and its weight licence is stated inconsistently. |
-| Drum transcription | **ADTOF** | CC BY-NC-SA 4.0 | The one feature without a cleanly licensed model (see below). Alternatives: YourMT3 (GPL-3.0, multi-instrument, large), Magenta OaF Drums (TensorFlow, weight licence unconfirmed), or no model: onsets on DrumSep's kick/snare/cymbal stems. |
-| Polyphonic notes to MIDI | **Basic Pitch** (Spotify) | Apache-2.0 | Ships an official ONNX file; best on one instrument at a time, which the stems provide. `midly` writes the MIDI file. Piano only: Transkun (MIT), MT3 (Apache-2.0), no ONNX export confirmed. |
-| Key and time-signature changes | no model | | Key analysis per window; signature from Beat This! downbeats (partly there in `tempo_fit`). |
-| Section names, repeats | no model | | Refine the existing self-similarity. `all-in-one` (MIT) needs madmom (non-commercial models); SongFormer pulls in two large foundation models with unclear weight licences. Neither is worth it. |
-| Finer drum separation | **DrumSep** (`inagoy/drumsep`, 4 stems) | MIT | Separation rather than analysis; an ONNX conversion exists. The better 5–6 stem MDX23C DrumSep weights are community-trained with unclear terms. |
-| Quality checks | no model | | Clipping, bleed between stems, hiding near-silent stems (stem activity covers part of it). |
+| Better drum transcription | **ADTOF** | CC BY-NC-SA 4.0 | No cleanly licensed model (see the licence rule below). Alternatives: YourMT3 (GPL-3.0, multi-instrument, large), Magenta OaF Drums (TensorFlow, weight licence unconfirmed), or onsets on DrumSep's kick/snare/cymbal stems instead of on the one drum stem. |
+| Finer drum separation | **DrumSep** (`inagoy/drumsep`, 4 stems) | MIT | Separation rather than analysis; an ONNX conversion exists. The better 5–6 stem MDX23C DrumSep weights are community-trained with unclear terms. Needs a design for sub-stems of the drum track. |
+| Better word times | an alignment model (WhisperX style), or word times from Whisper's attention | | whisper.cpp can compute attention-based times for some models; not tried. |
+| Piano notes | Transkun (MIT), MT3 (Apache-2.0) | | No ONNX export confirmed; Basic Pitch covers the piano stem for now. |
+| Section names from a model | none worth it | | `all-in-one` (MIT) needs madmom (non-commercial models); SongFormer pulls in two large foundation models with unclear weight licences. Repeated lyrics would be a cheap, strong hint for the chorus. |
+| Chord progressions and musical concepts | no model | | See "Next steps". |
 
-Suggested order: SwiftF0 (small, clean licence, no open question), then Basic Pitch, then
-lyrics once the word-timing route is chosen. Not researched: lead/backing vocal separation.
-Left out on purpose: tags/similarity (CLAP; helps browsing, not working on a song) and song
-identification (Chromaprint with an online lookup breaks "runs locally").
+Not researched: lead/backing vocal separation. Left out on purpose: tags/similarity (CLAP;
+helps browsing, not working on a song) and song identification (Chromaprint with an online
+lookup breaks "runs locally").
 
 **Licence rule for models** (the project is GPL-3.0-or-later): share-alike alone is fine (CC BY-SA
 4.0 is one-way compatible with GPLv3). Non-commercial licences (CC BY-NC-SA: ADTOF, madmom's
@@ -529,10 +585,23 @@ Not built. Roughly by value; the first group is what the app feels incomplete wi
 11. **Per-track pan and a master meter/limiter** — summed stems can clip when boosted.
 12. **Snap settings and keyboard navigation** — jump by bar/section, nudge selection,
     loop next/previous section.
-13. **Section names and colours** — detected sections are "Part A/B/…", not
-    "verse"/"chorus"; presets for naming them by hand.
-14. **More analysis** — notes for bass and vocals, MIDI export, lyrics, drum hits; see
-    "Candidates for further analysis" in §8.
+13. **Section names and colours** — presets for naming sections by hand; the detected names
+    are guesses (§8).
+14. **More analysis and ways to read it**:
+    * **Tabs and notation.** The notes are shown as a piano roll, which is not what a
+      bassist or a singer reads. Add tablature for bass (and guitar: string and fret chosen
+      for playability, tuning as a setting) and regular notation (staff with clef, key
+      signature from the detected key, note values quantised to the tempo map) as further
+      entries of the track's view group next to Notes and Wave. Export as MusicXML, so
+      notation programs can open it (open formats).
+    * **Common chord progressions and musical concepts.** From the chords and the key:
+      Roman-numeral analysis per section, naming progressions that are known by name
+      (I–V–vi–IV, ii–V–I, 12-bar blues, Andalusian cadence, circle of fifths), cadences,
+      borrowed chords and modulations, the scale or mode a melody uses. Shown on the chords
+      lane and as a summary in the song data dialog. Needs sevenths and other chord types
+      first; triads alone hide most of what makes a progression recognisable.
+    * Editing notes, lyrics and key markers by hand; a manual edit survives a new run.
+    * Better drum hits, word times and the rest of "Candidates for further analysis" in §8.
 15. **Cover art and richer metadata** in the library; sorting and grouping by artist/album.
 16. **GPU, remaining**:
     * picking the adapter on machines with several GPUs (Dawn chooses; it took the discrete
@@ -541,7 +610,8 @@ Not built. Roughly by value; the first group is what the app feels incomplete wi
       device lost) — today that fails the job;
     * a benchmark hint in the wizard ("~40 s per song on this machine");
     * vendor providers (CUDA/TensorRT, MIGraphX) if WebGPU turns out too slow somewhere.
-17. **Packaging** (M8) — Linux package; `libwebgpu_dawn.so` must ship next to the executable
+17. **Packaging** (M8) — Linux package; the Vulkan loader must be a dependency of the
+    package (ship `vulkan-1.dll` on Windows), or the app does not start without it (§8, lyrics); `libwebgpu_dawn.so` must ship next to the executable
     (the build puts it in `target/`, binaries look in their own directory via rpath).
 18. **Windows and macOS** — build and run there, signing/notarisation, auto-update.
     Prepared but untested: library search path for the GPU provider on macOS

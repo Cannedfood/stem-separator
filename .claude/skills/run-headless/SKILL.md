@@ -120,6 +120,9 @@ motion while a button is held, so drags do nothing.
   or `input.log` in that folder and tell the user what it says.
 - A click does nothing: check the coordinates against a fresh screenshot first. A dialog or
   the settings screen may be covering what you aimed at.
+- The app panics in `wayland/client.rs` at `keymap_state … unwrap()` right after `run`: gpui
+  got a modifier event before a keymap, which happens when the app is restarted in a session
+  in which `key` was used before. `stop`, `start` and `run` again.
 - The screenshot is black or empty: the app is not up yet (wait longer) or it crashed
   (`$H log`).
 - Audio still plays through the user's speakers when you press Play. Keep playback short, or

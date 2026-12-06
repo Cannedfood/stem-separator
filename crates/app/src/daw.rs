@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::progress::Progress;
@@ -13,11 +13,14 @@ use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use stemsep_analysis::midi::{drum_name, note_name};
 use stemsep_audio::engine::effective_gains;
 use stemsep_audio::loader;
 use stemsep_audio::peaks::Peaks;
 use stemsep_core::jobs::{JobStatus, format_eta};
-use stemsep_core::store::{Analysis, Chord, Section, Track};
+use stemsep_core::store::{
+    Analysis, Check, Chord, DRUM_HAT, DRUM_KICK, DRUM_SNARE, KeyChange, Section, Track, Word,
+};
 use stemsep_core::tempo::{GridKind, GridLine, TempoMap};
 use stemsep_separator::models::CATALOG;
 
@@ -35,6 +38,8 @@ actions!(
         ZoomOut,
         ZoomFit,
         OpenStems,
+        ToggleNotes,
+        ToggleLyrics,
         Mute1,
         Mute2,
         Mute3,
@@ -72,6 +77,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("-", ZoomOut, ctx),
         KeyBinding::new("f", ZoomFit, ctx),
         KeyBinding::new(primary!("r"), OpenStems, ctx),
+        KeyBinding::new("n", ToggleNotes, ctx),
+        KeyBinding::new("l", ToggleLyrics, ctx),
     ]);
     macro_rules! stem_keys {
         ($($n:literal $mute:ident $solo:ident),*) => {
@@ -134,6 +141,8 @@ pub fn bind_shortcuts(mut el: Div, daw: &Entity<DawView>) -> Div {
         cx.notify();
     });
     el = on::<OpenStems>(el, daw, |d, window, cx| d.open_stems_dialog(window, cx));
+    el = on::<ToggleNotes>(el, daw, |d, _, cx| d.toggle_all_notes(cx));
+    el = on::<ToggleLyrics>(el, daw, |d, _, cx| d.toggle_lyrics(cx));
     macro_rules! stem_keys {
         ($($i:literal $mute:ident $solo:ident),*) => {$(
             el = on::<$mute>(el, daw, |d, _, cx| d.toggle_stem($i, false, cx));
@@ -150,6 +159,12 @@ const RULER_H: f32 = 26.0;
 const TEMPO_H: f32 = 24.0;
 const SECTION_H: f32 = 28.0;
 const CHORD_H: f32 = 24.0;
+const LYRICS_H: f32 = 24.0;
+/// Height of a stem that is nearly silent and shown folded up.
+const FOLDED_H: f32 = 26.0;
+/// Notes narrower than this are drawn without their name: zoomed out that far, the names
+/// would cover the notes.
+const MIN_NOTE_LABEL_PX: f32 = 6.0;
 /// Chords narrower than this are drawn without their name.
 const MIN_CHORD_LABEL_PX: f32 = 20.0;
 /// Minimum distance between grid lines before the grid switches to a coarser level.
@@ -217,6 +232,30 @@ struct StemUi {
     color: Hsla,
     /// Detected time ranges in which the stem plays.
     active: Rc<Vec<(f64, f64)>>,
+    /// Detected notes (drums: hits), ordered by start.
+    notes: Rc<Vec<StemNote>>,
+    /// The track shows its notes instead of the waveform.
+    view_notes: bool,
+    /// Vocals: the lyrics lane under the track is shown.
+    show_lyrics: bool,
+    /// What the quality checks found about this stem.
+    findings: Vec<Check>,
+    /// A nearly silent stem is folded up until the user opens it.
+    unfolded: bool,
+}
+
+#[derive(Clone, Copy)]
+struct StemNote {
+    start_s: f64,
+    end_s: f64,
+    pitch: u8,
+    velocity: f32,
+}
+
+impl StemUi {
+    fn silent(&self) -> bool {
+        self.findings.iter().any(|c| c.kind == "silent")
+    }
 }
 
 enum LoadState {
@@ -330,8 +369,20 @@ pub struct DawView {
     sections: Vec<Section>,
     analysis: Option<Analysis>,
     chords: Vec<Chord>,
+    /// Stretches in different keys; empty if the song stays in one.
+    key_changes: Vec<KeyChange>,
+    lyrics: Rc<Vec<Word>>,
+    /// `(language, model)` of the stored lyrics.
+    lyrics_info: Option<(String, String)>,
+    /// Findings of the quality checks, for all stems and the song.
+    checks: Vec<Check>,
     /// The analysis job whose results are already on screen.
     shown_analysis_job: Option<u64>,
+    shown_lyrics_job: Option<u64>,
+    /// Language for the next transcription; empty means the model decides.
+    language_input: Entity<InputState>,
+    /// What the last MIDI export did, and whether that was an error.
+    midi_status: Option<(String, bool)>,
 
     /// Zoom: pixels per second.
     pps: f64,
@@ -369,6 +420,7 @@ impl DawView {
         let bpm_input = cx.new(|cx| InputState::new(window, cx).placeholder("BPM"));
         let signature_input = cx.new(|cx| InputState::new(window, cx).placeholder("4/4"));
         let section_input = cx.new(|cx| InputState::new(window, cx).placeholder("Section name"));
+        let language_input = cx.new(|cx| InputState::new(window, cx).placeholder("auto"));
         let commit =
             |event: &InputEvent| matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur);
         let subs = vec![
@@ -411,7 +463,14 @@ impl DawView {
             sections: Vec::new(),
             analysis: None,
             chords: Vec::new(),
+            key_changes: Vec::new(),
+            lyrics: Rc::new(Vec::new()),
+            lyrics_info: None,
+            checks: Vec::new(),
             shown_analysis_job: None,
+            shown_lyrics_job: None,
+            language_input,
+            midi_status: None,
             pps: 20.0,
             scroll_s: 0.0,
             fit_pending: false,
@@ -467,6 +526,11 @@ impl DawView {
 
         self.analysis = None;
         self.chords.clear();
+        self.key_changes.clear();
+        self.lyrics = Rc::new(Vec::new());
+        self.lyrics_info = None;
+        self.checks.clear();
+        self.midi_status = None;
 
         let store = self.backend.store.clone();
         self.track = store.track(track_id).ok().flatten();
@@ -638,6 +702,11 @@ impl DawView {
                     gain_input,
                     color: stem_color(&stem.name, i),
                     active: Rc::new(Vec::new()),
+                    notes: Rc::new(Vec::new()),
+                    view_notes: stem.view == "notes",
+                    show_lyrics: stem.show_lyrics,
+                    findings: Vec::new(),
+                    unfolded: false,
                 }
             })
             .collect();
@@ -670,7 +739,12 @@ impl DawView {
         self.sections = store.sections(track.id).unwrap_or_default();
         self.analysis = store.analysis(track.id).ok().flatten();
         self.chords = store.chords(track.id).unwrap_or_default();
+        self.key_changes = store.key_changes(track.id).unwrap_or_default();
+        self.checks = store.checks(track.id).unwrap_or_default();
+        self.lyrics = Rc::new(store.lyrics(track.id).unwrap_or_default());
+        self.lyrics_info = store.lyrics_info(track.id).ok().flatten();
         let activity = store.stem_activity(track.id).unwrap_or_default();
+        let notes = store.notes(track.id).unwrap_or_default();
         for stem in &mut self.stems {
             stem.active = Rc::new(
                 activity
@@ -679,7 +753,113 @@ impl DawView {
                     .map(|a| (a.start_s, a.end_s))
                     .collect(),
             );
+            stem.notes = Rc::new(
+                notes
+                    .iter()
+                    .filter(|n| n.stem == stem.name)
+                    .map(|n| StemNote {
+                        start_s: n.start_s,
+                        end_s: n.end_s,
+                        pitch: n.pitch,
+                        velocity: n.velocity as f32,
+                    })
+                    .collect(),
+            );
+            stem.findings = self
+                .checks
+                .iter()
+                .filter(|c| c.stem == stem.name)
+                .cloned()
+                .collect();
         }
+    }
+
+    /// The key at a time: the stretch it falls into, or the key of the whole song. A weak
+    /// song key is shown as a guess.
+    fn key_at(&self, time_s: f64) -> Option<String> {
+        if let Some(k) = self.key_changes.iter().rev().find(|k| k.start_s <= time_s) {
+            return Some(k.key.clone());
+        }
+        let a = self.analysis.as_ref().filter(|a| !a.key.is_empty())?;
+        Some(if a.key_confidence < 0.1 {
+            format!("{}?", a.key)
+        } else {
+            a.key.clone()
+        })
+    }
+
+    fn save_stem_view(&self, i: usize) {
+        if let Some(stem) = self.stems.get(i)
+            && let Err(e) = self.backend.store.update_stem_view(
+                stem.id,
+                if stem.view_notes { "notes" } else { "wave" },
+                stem.show_lyrics,
+            )
+        {
+            eprintln!("could not save the track view: {e:#}");
+        }
+    }
+
+    fn set_stem_view(&mut self, i: usize, notes: bool, cx: &mut Context<Self>) {
+        if let Some(stem) = self.stems.get_mut(i) {
+            stem.view_notes = notes;
+        }
+        self.save_stem_view(i);
+        cx.notify();
+    }
+
+    /// Switches every track that has notes between notes and waveform: to notes unless all
+    /// of them show notes already.
+    fn toggle_all_notes(&mut self, cx: &mut Context<Self>) {
+        let with_notes: Vec<usize> = (0..self.stems.len())
+            .filter(|i| !self.stems[*i].notes.is_empty())
+            .collect();
+        let all = with_notes.iter().all(|i| self.stems[*i].view_notes);
+        for i in with_notes {
+            self.stems[i].view_notes = !all;
+            self.save_stem_view(i);
+        }
+        cx.notify();
+    }
+
+    /// Shows or hides the lyrics under the vocal track.
+    fn toggle_lyrics(&mut self, cx: &mut Context<Self>) {
+        if let Some(i) = self.stems.iter().position(|s| s.name == "vocals") {
+            self.stems[i].show_lyrics = !self.stems[i].show_lyrics;
+            self.save_stem_view(i);
+            cx.notify();
+        }
+    }
+
+    /// Asks where to save and writes the detected notes of all stems as a MIDI file.
+    fn export_midi(&mut self, cx: &mut Context<Self>) {
+        let Some(track) = self.track.clone() else {
+            return;
+        };
+        let folder = track
+            .path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_default();
+        let rx = cx.prompt_for_new_path(&folder, Some(&format!("{}.mid", track.title)));
+        let store = self.backend.store.clone();
+        let (map, duration_s) = (self.tempo.clone(), self.duration_s);
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = rx.await else { return };
+            let result = store.notes(track.id).and_then(|notes| {
+                stemsep_analysis::midi::write_midi(&path, &map, duration_s, &notes)
+                    .map(|_| notes.len())
+            });
+            this.update(cx, |this, cx| {
+                this.midi_status = Some(match result {
+                    Ok(n) => (format!("{n} notes saved to {}", path.display()), false),
+                    Err(e) => (format!("Could not save the MIDI file: {e:#}"), true),
+                });
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Starts the analysis of a song that has stems but was never analysed (and not tried in
@@ -712,6 +892,14 @@ impl DawView {
             if self.selected_section.take().is_some() {
                 self.set_selection(None);
             }
+            self.load_annotations();
+        }
+        let Some(track) = &self.track else { return };
+        if let Some(job) = self.backend.jobs.find(&Backend::lyrics_key(track.id))
+            && job.status == JobStatus::Done
+            && self.shown_lyrics_job != Some(job.id)
+        {
+            self.shown_lyrics_job = Some(job.id);
             self.load_annotations();
         }
         let Some(track) = &self.track else { return };
@@ -895,8 +1083,9 @@ impl DawView {
             .gap_2()
             .child(div().text_sm().child("Analysis"))
             .child(div().text_xs().text_color(muted_fg).child(
-                "Detects tempo and bars, key, chords, sections, loudness and where each stem plays. \
-                 Sections you made or edited yourself are kept.",
+                "Detects tempo and bars, key and key changes, chords, sections, loudness, the notes \
+                 of each stem and drum hits, and checks the stems. Sections you made or edited \
+                 yourself are kept.",
             ))
             .when(!facts.is_empty(), |d| {
                 d.child(div().h_flex().flex_wrap().gap_x_6().gap_y_1().px_3().py_2().rounded_md().border_1().border_color(border).children(
@@ -946,6 +1135,187 @@ impl DawView {
             )
             .when(!has_stems, |d| d.child(div().text_xs().text_color(muted_fg).child("Separate the song first; the analysis works on its stems.")));
 
+        // ---- notes ----
+        let mut note_counts: Vec<String> = Vec::new();
+        for stem in &self.stems {
+            if !stem.notes.is_empty() {
+                note_counts.push(format!("{} {}", capitalize(&stem.name), stem.notes.len()));
+            }
+        }
+        let has_notes = !note_counts.is_empty();
+        let notes = div()
+            .v_flex()
+            .gap_2()
+            .child(div().text_sm().child("Notes"))
+            .child(div().text_xs().text_color(muted_fg).child(
+                "Bass and vocals are followed with SwiftF0, the other pitched stems with Basic \
+                 Pitch; drum hits are sorted into kick, snare and hi-hat by their sound. Each \
+                 track shows them with Notes. They are estimates, the drums most of all.",
+            ))
+            .child(
+                div()
+                    .h_flex()
+                    .gap_3()
+                    .child(div().flex_1().min_w_0().text_sm().child(if has_notes {
+                        note_counts.join("  ·  ")
+                    } else {
+                        "No notes yet: analyse the song.".to_string()
+                    }))
+                    .child({
+                        let view = view.clone();
+                        Button::new("export-midi")
+                            .small()
+                            .label("Export MIDI…")
+                            .tooltip("One file with a track per stem and the tempo map")
+                            .disabled(!has_notes)
+                            .on_click(move |_, _, cx| {
+                                view.update(cx, |this, cx| this.export_midi(cx)).ok();
+                            })
+                    }),
+            )
+            .children(self.midi_status.as_ref().map(|(text, failed)| {
+                div()
+                    .text_xs()
+                    .text_color(if *failed { danger } else { muted_fg })
+                    .child(text.clone())
+            }));
+
+        // ---- lyrics ----
+        let lyrics_job = self
+            .track
+            .as_ref()
+            .and_then(|t| self.backend.jobs.find(&Backend::lyrics_key(t.id)));
+        let transcribing = lyrics_job.as_ref().is_some_and(|j| j.is_active());
+        let has_vocals = self.stems.iter().any(|s| s.name == "vocals");
+        let (lyrics_status, lyrics_color) = match &lyrics_job {
+            Some(j) if transcribing => (
+                format!(
+                    "{}{}",
+                    if j.message.is_empty() {
+                        "Transcribing…"
+                    } else {
+                        &j.message
+                    },
+                    j.fraction()
+                        .map(|f| format!(" {:.0}%", f * 100.0))
+                        .unwrap_or_default()
+                ),
+                muted_fg,
+            ),
+            Some(j) if j.status == JobStatus::Failed => (
+                format!(
+                    "Transcription failed: {}",
+                    j.error.clone().unwrap_or_default()
+                ),
+                danger,
+            ),
+            _ => match &self.lyrics_info {
+                Some((language, _)) if self.lyrics.is_empty() => {
+                    (format!("No words found (language: {language})"), muted_fg)
+                }
+                Some((language, _)) => (
+                    format!("{} words · language: {language}", self.lyrics.len()),
+                    muted_fg,
+                ),
+                None => ("Not transcribed yet".to_string(), muted_fg),
+            },
+        };
+        let lyrics = div()
+            .v_flex()
+            .gap_2()
+            .child(div().text_sm().child("Lyrics"))
+            .child(div().text_xs().text_color(muted_fg).child(
+                "Words with their times, read from the vocal stem with Whisper. This needs the \
+                 lyrics model (\"whisper\", about 575 MB) and takes a minute or more. Expect \
+                 wrong words, and times that are off by a few tenths of a second.",
+            ))
+            .child(
+                div()
+                    .h_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(lyrics_color)
+                            .child(lyrics_status),
+                    )
+                    .child(div().text_xs().text_color(muted_fg).child("Language"))
+                    .child(
+                        div()
+                            .w(px(72.0))
+                            .child(Input::new(&self.language_input).small()),
+                    )
+                    .child({
+                        let view = view.clone();
+                        let b = Button::new("transcribe")
+                            .small()
+                            .label(if self.lyrics_info.is_some() {
+                                "Transcribe again"
+                            } else {
+                                "Transcribe"
+                            })
+                            .tooltip(
+                                "Language: a code such as en or de; empty lets the model decide",
+                            )
+                            .disabled(transcribing || !has_vocals)
+                            .on_click(move |_, _, cx| {
+                                view.update(cx, |this, cx| {
+                                    if let Some(track) = &this.track {
+                                        let language =
+                                            this.language_input.read(cx).value().to_string();
+                                        this.backend.transcribe(track.id, &track.title, &language);
+                                    }
+                                    cx.notify();
+                                })
+                                .ok();
+                            });
+                        if self.lyrics_info.is_some() {
+                            b
+                        } else {
+                            b.primary()
+                        }
+                    }),
+            )
+            .when(!has_vocals, |d| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(muted_fg)
+                        .child("Lyrics are read from the vocal stem; this song has none loaded."),
+                )
+            });
+
+        // ---- checks ----
+        let checks = self.analysis.is_some().then(|| {
+            div()
+                .v_flex()
+                .gap_2()
+                .child(div().text_sm().child("Checks"))
+                .child(if self.checks.is_empty() {
+                    div()
+                        .text_xs()
+                        .text_color(muted_fg)
+                        .child("No clipping, no silent stems and no sign of bleed found.")
+                } else {
+                    div().v_flex().gap_1().children(self.checks.iter().map(|c| {
+                        div()
+                            .h_flex()
+                            .gap_3()
+                            .text_sm()
+                            .child(div().w(px(72.0)).text_color(muted_fg).child(
+                                if c.stem.is_empty() {
+                                    "Song".to_string()
+                                } else {
+                                    capitalize(&c.stem)
+                                },
+                            ))
+                            .child(div().flex_1().min_w_0().child(c.message.clone()))
+                    }))
+                })
+        });
+
         div()
             .v_flex()
             .gap_6()
@@ -961,6 +1331,9 @@ impl DawView {
                     .child(rows),
             )
             .child(analysis)
+            .child(notes)
+            .child(lyrics)
+            .children(checks)
             .into_any_element()
     }
 
@@ -1543,10 +1916,42 @@ impl DawView {
             theme.primary_foreground,
         );
         let width = self.lane_width();
-        let markers: Vec<_> = self
-            .tempo
-            .event_bars()
-            .into_iter()
+        // Key changes sit on bar lines. One that falls on a tempo or signature marker is
+        // named there; the others get a marker of their own, which cannot be edited.
+        let keys: Vec<(u32, &KeyChange)> = self
+            .key_changes
+            .iter()
+            .map(|k| (self.tempo.nearest_bar(k.start_s), k))
+            .collect();
+        let event_bars = self.tempo.event_bars();
+        let key_markers: Vec<_> = keys
+            .iter()
+            .filter(|(bar, _)| !event_bars.contains(bar))
+            .filter_map(|(bar, k)| {
+                let x = paint.x(self.tempo.time_of_bar(*bar as f64));
+                if x < -120.0 || x > width {
+                    return None;
+                }
+                Some(
+                    div()
+                        .absolute()
+                        .left(px(x))
+                        .top(px(3.0))
+                        .h(px(TEMPO_H - 7.0))
+                        .px_1p5()
+                        .h_flex()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(border)
+                        .text_xs()
+                        .text_color(fg)
+                        .child(k.key.clone()),
+                )
+            })
+            .collect();
+        let markers: Vec<_> = event_bars
+            .iter()
+            .copied()
             .filter_map(|bar| {
                 let x = paint.x(self.tempo.time_of_bar(bar as f64));
                 if x < -120.0 || x > width {
@@ -1562,6 +1967,9 @@ impl DawView {
                 }
                 if let Some(e) = self.tempo.signatures().iter().find(|e| e.bar == bar) {
                     parts.push(format!("{}/{}", e.numerator, e.denominator));
+                }
+                if let Some((_, k)) = keys.iter().find(|(b, _)| *b == bar) {
+                    parts.push(k.key.clone());
                 }
                 let selected = self.selected_event_bar == Some(bar);
                 Some(
@@ -1592,7 +2000,15 @@ impl DawView {
         let p = paint.clone();
         div()
             .h_flex()
-            .child(self.header_cell("Tempo · Time signature", TEMPO_H, cx))
+            .child(self.header_cell(
+                if self.key_changes.is_empty() {
+                    "Tempo · Time signature"
+                } else {
+                    "Tempo · Signature · Key"
+                },
+                TEMPO_H,
+                cx,
+            ))
             .child(
                 div()
                     .id("tempo-lane")
@@ -1622,6 +2038,7 @@ impl DawView {
                         .absolute()
                         .size_full(),
                     )
+                    .children(key_markers)
                     .children(markers),
             )
     }
@@ -1814,6 +2231,139 @@ impl DawView {
         out
     }
 
+    /// A nearly silent stem, folded up to one thin row.
+    fn render_folded_track(&self, i: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (border, muted_fg) = (theme.border, theme.muted_foreground);
+        let stem = &self.stems[i];
+        div()
+            .h_flex()
+            .h(px(FOLDED_H))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .w(px(HEADER_W))
+                    .h_full()
+                    .flex_shrink_0()
+                    .h_flex()
+                    .gap_2()
+                    .px_3()
+                    .border_r_1()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        div()
+                            .size(px(10.0))
+                            .rounded_full()
+                            .bg(stem.color.opacity(0.4)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .child(format!("{} · nearly silent", capitalize(&stem.name))),
+                    )
+                    .child(
+                        Button::new(("unfold", i))
+                            .xsmall()
+                            .label("Show")
+                            .tooltip("Show this track in full")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(s) = this.stems.get_mut(i) {
+                                    s.unfolded = true;
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(div().flex_1().h_full().border_b_1().border_color(border))
+    }
+
+    /// The sung words under the vocal track, each at its time.
+    fn render_lyrics_lane(&self, paint: &LanePaint, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (border, fg, muted_fg, primary) = (
+            theme.border,
+            theme.foreground,
+            theme.muted_foreground,
+            theme.primary,
+        );
+        let width = self.lane_width();
+        let playhead = paint.playhead_s;
+        // Zoomed out, not every word fits: the first word of each line gets its place first,
+        // the others fill what is left.
+        let mut taken: Vec<(f32, f32)> = Vec::new();
+        let mut shown: Vec<(f32, &Word)> = Vec::new();
+        for first_pass in [true, false] {
+            for w in self.lyrics.iter().filter(|w| w.line_start == first_pass) {
+                let x = paint.x(w.start_s);
+                let w_px = w.text.chars().count() as f32 * 6.5 + 6.0;
+                if x + w_px < 0.0 || x > width {
+                    continue;
+                }
+                if taken.iter().any(|(a, b)| x < *b && x + w_px > *a) {
+                    continue;
+                }
+                taken.push((x, x + w_px));
+                shown.push((x, w));
+            }
+        }
+        let words: Vec<_> = shown
+            .into_iter()
+            .map(|(x, w)| {
+                let current = playhead >= w.start_s && playhead < w.end_s;
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(3.0))
+                    .h(px(LYRICS_H - 7.0))
+                    .h_flex()
+                    .text_xs()
+                    .text_color(if current {
+                        primary
+                    } else if w.line_start {
+                        fg
+                    } else {
+                        muted_fg
+                    })
+                    .child(w.text.clone())
+            })
+            .collect();
+        let p = paint.clone();
+        div()
+            .h_flex()
+            .flex_shrink_0()
+            .child(self.header_cell("Lyrics", LYRICS_H, cx))
+            .child(
+                div()
+                    .id("lyrics-lane")
+                    .relative()
+                    .flex_1()
+                    .h(px(LYRICS_H))
+                    .overflow_hidden()
+                    .border_b_1()
+                    .border_color(border)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, e: &MouseDownEvent, w, cx| {
+                            this.begin_range_drag(e, false, w, cx)
+                        }),
+                    )
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| p.paint(bounds, window, false, false),
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                    .children(words),
+            )
+    }
+
     fn render_track(
         &self,
         i: usize,
@@ -1821,7 +2371,12 @@ impl DawView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
-        let (border, muted_fg, bg) = (theme.border, theme.muted_foreground, theme.background);
+        let (border, muted_fg, bg, warning) = (
+            theme.border,
+            theme.muted_foreground,
+            theme.background,
+            theme.warning,
+        );
         let stem = &self.stems[i];
         let audible = self.is_audible(i);
         let color = if audible {
@@ -1841,13 +2396,135 @@ impl DawView {
         let active = stem.active.clone();
         let p = paint.clone();
 
+        let is_drums = stem.name == "drums";
+        let is_vocals = stem.name == "vocals";
+        let has_notes = !stem.notes.is_empty();
+        let view_notes = stem.view_notes && has_notes;
+        let has_lyrics = !self.lyrics.is_empty();
+
+        // What the checks found, named in a word; the full text is in the tooltip.
+        let findings: Vec<&Check> = stem
+            .findings
+            .iter()
+            .filter(|c| c.kind != "silent")
+            .collect();
+        let finding_mark = (!findings.is_empty()).then(|| {
+            let word = match findings[0].kind.as_str() {
+                "clipping" => "Clipped",
+                "bleed" => "Bleed?",
+                _ => "Check",
+            };
+            let text = findings
+                .iter()
+                .map(|c| c.message.clone())
+                .collect::<Vec<_>>()
+                .join("\n");
+            div()
+                .id(("finding", i))
+                .flex_shrink_0()
+                .text_xs()
+                .text_color(warning)
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(text.clone()).build(window, cx)
+                })
+                .child(word)
+        });
+
+        let mix_group = ButtonGroup::new(("mix", i))
+            .xsmall()
+            .multiple(true)
+            .child({
+                let b = Button::new("mute")
+                    .label("M")
+                    .tooltip(format!("Mute ({})", i + 1))
+                    .selected(stem.muted);
+                if stem.muted { b.warning() } else { b }
+            })
+            .child({
+                let b = Button::new("solo")
+                    .label("S")
+                    .tooltip(format!("Solo (Alt+{})", i + 1))
+                    .selected(stem.soloed);
+                if stem.soloed { b.primary() } else { b }
+            })
+            .on_click(cx.listener(move |this, on: &Vec<usize>, _, cx| {
+                if let Some(s) = this.stems.get_mut(i) {
+                    s.muted = on.contains(&0);
+                    s.soloed = on.contains(&1);
+                }
+                this.apply_mix(Some(i));
+                cx.notify();
+            }));
+
+        // What the lane shows. One of these at a time; more kinds of view can join the group.
+        let view_group = ButtonGroup::new(("view", i))
+            .xsmall()
+            .child({
+                let b = Button::new("notes")
+                    .label(if is_drums { "Hits" } else { "Notes" })
+                    .tooltip(if has_notes {
+                        "Show the detected notes (N switches all tracks)"
+                    } else {
+                        "No notes detected yet: analyse the song in Song data"
+                    })
+                    .disabled(!has_notes)
+                    .selected(view_notes);
+                if view_notes { b.primary() } else { b }
+            })
+            .child({
+                let b = Button::new("wave")
+                    .label("Wave")
+                    .tooltip("Show the waveform")
+                    .selected(!view_notes);
+                if view_notes { b } else { b.primary() }
+            })
+            .on_click(cx.listener(move |this, clicked: &Vec<usize>, _, cx| {
+                this.set_stem_view(i, clicked.contains(&0), cx);
+            }));
+
+        let lyrics_button = is_vocals.then(|| {
+            let b = Button::new(("lyrics", i));
+            let b = if has_lyrics && stem.show_lyrics {
+                b.primary()
+            } else {
+                b
+            };
+            b.xsmall()
+                .label("Lyrics")
+                .tooltip(if has_lyrics {
+                    "Show or hide the lyrics under this track (L)"
+                } else {
+                    "No lyrics yet: transcribe them in Song data"
+                })
+                .selected(has_lyrics && stem.show_lyrics)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if this.lyrics.is_empty() {
+                        this.open_stems_dialog(window, cx);
+                    } else {
+                        this.toggle_lyrics(cx);
+                    }
+                }))
+        });
+        let fold_button = stem.silent().then(|| {
+            Button::new(("fold", i))
+                .xsmall()
+                .label("Fold")
+                .tooltip("This stem is nearly silent: fold it up again")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(s) = this.stems.get_mut(i) {
+                        s.unfolded = false;
+                    }
+                    cx.notify();
+                }))
+        });
+
         let header = div()
             .w(px(HEADER_W))
             .h_full()
             .flex_shrink_0()
             .v_flex()
             .justify_center()
-            .gap_2()
+            .gap_1p5()
             .px_3()
             .border_r_1()
             .border_b_1()
@@ -1865,36 +2542,8 @@ impl DawView {
                             .text_sm()
                             .child(capitalize(&stem.name)),
                     )
-                    .child({
-                        let b = Button::new(("mute", i))
-                            .xsmall()
-                            .label("M")
-                            .tooltip(format!("Mute ({})", i + 1));
-                        (if stem.muted { b.warning() } else { b }).on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                if let Some(s) = this.stems.get_mut(i) {
-                                    s.muted = !s.muted;
-                                }
-                                this.apply_mix(Some(i));
-                                cx.notify();
-                            },
-                        ))
-                    })
-                    .child({
-                        let b = Button::new(("solo", i))
-                            .xsmall()
-                            .label("S")
-                            .tooltip(format!("Solo (Alt+{})", i + 1));
-                        (if stem.soloed { b.primary() } else { b }).on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                if let Some(s) = this.stems.get_mut(i) {
-                                    s.soloed = !s.soloed;
-                                }
-                                this.apply_mix(Some(i));
-                                cx.notify();
-                            },
-                        ))
-                    }),
+                    .children(finding_mark)
+                    .child(mix_group),
             )
             .child(
                 div()
@@ -1927,7 +2576,97 @@ impl DawView {
                             .child(Input::new(&stem.gain_input).small()),
                     )
                     .child(div().text_xs().text_color(muted_fg).child("dB")),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .gap_2()
+                    .child(view_group)
+                    .children(lyrics_button)
+                    .child(div().flex_1())
+                    .children(fold_button),
             );
+
+        // Pitch range of the piano roll: the stem's own notes with a little room, at least
+        // an octave.
+        let notes = stem.notes.clone();
+        // A few stray notes far from the rest would squeeze the others into a strip: the range
+        // covers the middle 96 % and the strays are drawn at its edge.
+        let mut pitches: Vec<u8> = notes.iter().map(|n| n.pitch).collect();
+        pitches.sort_unstable();
+        let (mut low, mut high) = match pitches.len() {
+            0 => (48, 60),
+            n => (pitches[n / 50], pitches[n - 1 - n / 50]),
+        };
+        while high - low < 12 {
+            low = low.saturating_sub(1);
+            high = (high + 1).min(127);
+        }
+        let (low, high) = (low.saturating_sub(1), (high + 1).min(127));
+        let rows = (high - low + 1) as f32;
+        // Where a pitch sits in the lane, as a share of its height (centre of its row).
+        let pitch_y =
+            move |pitch: u8| (high.saturating_sub(pitch.clamp(low, high)) as f32 + 0.5) / rows;
+        let drum_row = |pitch: u8| match pitch {
+            DRUM_HAT => 0.0,
+            DRUM_SNARE => 1.0,
+            _ => 2.0,
+        };
+
+        // Names: every note that is wide enough, the three drums once at the left.
+        let width = self.lane_width();
+        let mut labels: Vec<Div> = Vec::new();
+        if view_notes && is_drums {
+            for (row, pitch) in [DRUM_HAT, DRUM_SNARE, DRUM_KICK].into_iter().enumerate() {
+                labels.push(
+                    div()
+                        .absolute()
+                        .left(px(4.0))
+                        .top(relative(row as f32 / 3.0))
+                        .mt(px(2.0))
+                        .text_size(px(10.0))
+                        .text_color(muted_fg)
+                        .child(drum_name(pitch)),
+                );
+            }
+        } else if view_notes {
+            // The lane's height is not known here; rows are told apart as in a lane of
+            // middling height.
+            let row_px = 130.0 / rows;
+            let mut placed: Vec<(f32, f32, f32)> = Vec::new();
+            for n in notes.iter() {
+                let (x0, x1) = (paint.x(n.start_s), paint.x(n.end_s));
+                if x1 < 0.0 || x0 > width || x1 - x0 < MIN_NOTE_LABEL_PX {
+                    continue;
+                }
+                // Every note is named, unless its name would run into one already placed.
+                let name = note_name(n.pitch);
+                let (xa, xb) = (x0.max(0.0), x0.max(0.0) + name.len() as f32 * 6.0 + 3.0);
+                let row = (high.saturating_sub(n.pitch.clamp(low, high))) as f32 * row_px;
+                if placed
+                    .iter()
+                    .rev()
+                    .take(24)
+                    .any(|(a, b, r)| xa < *b && xb > *a && (row - r).abs() < 11.0)
+                {
+                    continue;
+                }
+                placed.push((xa, xb, row));
+                labels.push(
+                    div()
+                        .absolute()
+                        .left(px(x0.max(0.0)))
+                        .top(relative(pitch_y(n.pitch)))
+                        .mt(px(-16.0))
+                        .text_size(px(10.0))
+                        .text_color(muted_fg)
+                        .child(name),
+                );
+                if labels.len() >= 400 {
+                    break;
+                }
+            }
+        }
 
         let lane = div()
             .id(("track-lane", i))
@@ -1968,6 +2707,12 @@ impl DawView {
                                 ));
                             }
                         }
+                        // Behind notes the waveform stays as a faint backdrop.
+                        let wave_color = if view_notes {
+                            color.opacity(0.16)
+                        } else {
+                            color
+                        };
                         let mut x = 0.0f32;
                         while x < w {
                             let f0 = (p.scroll_s + x as f64 / p.pps) * rate;
@@ -1982,10 +2727,52 @@ impl DawView {
                                         point(bounds.origin.x + px(x), mid + px(top)),
                                         size(px(1.0), px(height)),
                                     ),
-                                    color,
+                                    wave_color,
                                 ));
                             }
                             x += 1.0;
+                        }
+                        if view_notes && is_drums {
+                            // Three rows: hi-hat, snare, kick; a louder hit is a taller mark.
+                            let row_h = h / 3.0;
+                            for n in notes.iter() {
+                                let x = p.x(n.start_s);
+                                if x < -3.0 || x > w {
+                                    continue;
+                                }
+                                let mark = (row_h - 8.0).max(4.0) * (0.35 + 0.65 * n.velocity);
+                                let bottom = (drum_row(n.pitch) + 1.0) * row_h - 3.0;
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(
+                                            bounds.origin.x + px(x),
+                                            bounds.origin.y + px(bottom - mark),
+                                        ),
+                                        size(px(1.5), px(mark)),
+                                    ),
+                                    color,
+                                ));
+                            }
+                        } else if view_notes {
+                            let bar_h = (h / rows).clamp(2.0, 7.0);
+                            for n in notes.iter() {
+                                let (xa, xb) = (p.x(n.start_s), p.x(n.end_s));
+                                if xb < 0.0 || xa > w {
+                                    continue;
+                                }
+                                let (xa, xb) = (xa.max(0.0), xb.min(w));
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(
+                                            bounds.origin.x + px(xa),
+                                            bounds.origin.y
+                                                + px(pitch_y(n.pitch) * h - bar_h / 2.0),
+                                        ),
+                                        size(px((xb - xa - 1.0).max(1.5)), px(bar_h)),
+                                    ),
+                                    color.opacity(0.45 + 0.55 * n.velocity),
+                                ));
+                            }
                         }
                         // Veil over the part that cannot be heard yet.
                         if let Some(loaded_s) = loaded_s {
@@ -2004,13 +2791,14 @@ impl DawView {
                 )
                 .absolute()
                 .size_full(),
-            );
+            )
+            .children(labels);
 
         div()
             .h_flex()
             .flex_1()
-            .min_h(px(56.0))
-            .max_h(px(180.0))
+            .min_h(px(86.0))
+            .max_h(px(200.0))
             .child(header)
             .child(lane)
     }
@@ -2035,8 +2823,9 @@ impl DawView {
             .unwrap_or_default();
         // The detected key rides along with the title; the rest is in the song data dialog
         // (the tempo is in the tempo lane, where it can differ from the detected one).
-        let title = match self.analysis_facts().into_iter().find(|f| f.0 == "Key") {
-            Some((_, key)) => format!("{title}  ·  {key}"),
+        // In a song that changes key, this is the key at the playhead.
+        let title = match self.key_at(pos) {
+            Some(key) => format!("{title}  ·  {key}"),
             None => title,
         };
 
@@ -2376,7 +3165,16 @@ impl Render for DawView {
         }
         if ready {
             for i in 0..self.stems.len() {
+                let stem = &self.stems[i];
+                if stem.silent() && !stem.unfolded {
+                    timeline = timeline.child(self.render_folded_track(i, cx));
+                    continue;
+                }
                 timeline = timeline.child(self.render_track(i, &paint, cx));
+                // The lyrics belong to the voice: they sit right under the vocal track.
+                if stem.name == "vocals" && stem.show_lyrics && !self.lyrics.is_empty() {
+                    timeline = timeline.child(self.render_lyrics_lane(&paint, cx));
+                }
             }
         } else {
             timeline = timeline.child(self.render_placeholder(cx));

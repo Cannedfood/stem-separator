@@ -143,7 +143,14 @@ impl Wizard {
         let mut models_now = BTreeSet::new();
         models_now.insert(base.separation.default_model.clone());
         // The analysis runs by default, and its model is small.
-        models_now.extend(ANALYSIS_MODELS.iter().map(|m| m.name.to_string()));
+        // The beat model is small and every analysis uses it; the lyrics model is large
+        // and only wanted by some, so it is offered but not ticked.
+        models_now.extend(
+            ANALYSIS_MODELS
+                .iter()
+                .filter(|m| m.name != "whisper")
+                .map(|m| m.name.to_string()),
+        );
         let mut this = Self {
             settings_path,
             folders: Vec::new(),

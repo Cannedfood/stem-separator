@@ -1,14 +1,24 @@
-//! Automatic analysis of a song: beats and tempo map, key and tuning, chords, sections,
-//! loudness and where each stem plays. No UI dependencies.
+//! Automatic analysis of a song: beats and tempo map, key (and key changes) and tuning,
+//! chords, sections, loudness, where each stem plays, the notes of each stem, drum hits and
+//! quality checks; separately, the lyrics. No UI dependencies.
 //!
-//! Only beat tracking uses a model (Beat This!, through ONNX Runtime); everything else is
-//! signal processing on the mix and, where a separation exists, on the stems.
+//! Three steps use a model through ONNX Runtime: beat tracking (Beat This!, installed like a
+//! separation model) and the notes (SwiftF0 for bass and vocals, Basic Pitch for the other
+//! pitched stems; both are small enough to be built into the app). The lyrics use Whisper
+//! through whisper.cpp. Everything else is signal processing on the mix and, where a
+//! separation exists, on the stems.
 
 pub mod activity;
+pub mod basic_pitch;
 pub mod beats;
+pub mod checks;
 pub mod chords;
+pub mod drums;
 pub mod key;
 pub mod loudness;
+pub mod lyrics;
+pub mod midi;
+pub mod pitch;
 pub mod sections;
 pub mod spectral;
 pub mod tempo_fit;
@@ -16,7 +26,9 @@ pub mod tempo_fit;
 use anyhow::{Context, Result, anyhow, bail};
 use stemsep_audio::{AudioBuffer, decode, resample};
 use stemsep_core::jobs::JobHandle;
-use stemsep_core::store::{Analysis, AutoSection, Beat, Chord, StemActivity};
+use stemsep_core::store::{
+    Analysis, AutoSection, Beat, Check, Chord, KeyChange, Note, StemActivity,
+};
 use stemsep_core::tempo::TempoMap;
 use stemsep_core::{Settings, Store};
 use stemsep_separator::pipeline::ensure_model;
@@ -42,6 +54,12 @@ pub struct Report {
     pub sections: usize,
     /// False if the user's own sections were kept instead.
     pub sections_written: bool,
+    /// Detected notes and drum hits, over all stems.
+    pub notes: usize,
+    /// Stretches in different keys; 0 if the song stays in one key.
+    pub key_changes: usize,
+    /// Findings of the quality checks.
+    pub checks: usize,
     /// Steps that were skipped, with the reason.
     pub warnings: Vec<String>,
 }
@@ -183,6 +201,8 @@ pub fn analyze_track(
         bail!("the file is too short to analyse");
     }
     let loudness = loudness::measure(&mix);
+    let mut found: Vec<Check> = Vec::new();
+    found.extend(checks::clipping_check(&mix, ""));
     let mix_mono = to_analysis_rate(mono(&mix), mix.sample_rate);
     drop(mix);
     check_cancelled()?;
@@ -197,7 +217,7 @@ pub fn analyze_track(
         Ok(mut tracker) => {
             job.set_message("Detecting beats");
             tracker.track(&mix_mono, |f| {
-                job.set_fraction(0.1 + 0.5 * f);
+                job.set_fraction(0.1 + 0.4 * f);
                 !job.is_cancelled()
             })?
         }
@@ -222,12 +242,13 @@ pub fn analyze_track(
 
     // ---- stems ----
     job.set_message("Reading stems");
-    job.set_fraction(0.62);
+    job.set_fraction(0.5);
     let mut stems: Vec<StemSignal> = Vec::new();
     if let Some(separation) = store.separation_for_track(track_id)? {
         for stem in &separation.stems {
             match decode::decode_file(&stem.path) {
                 Ok(audio) => {
+                    found.extend(checks::clipping_check(&audio, &stem.name));
                     let samples = to_analysis_rate(mono(&audio), audio.sample_rate);
                     stems.push(StemSignal {
                         name: stem.name.clone(),
@@ -253,9 +274,33 @@ pub fn analyze_track(
         })
         .collect();
 
+    let silent: Vec<&str> = stems
+        .iter()
+        .filter(|s| {
+            let regions: Vec<(f64, f64)> = activity
+                .iter()
+                .filter(|a| a.stem == s.name)
+                .map(|a| (a.start_s, a.end_s))
+                .collect();
+            match checks::silence_check(&s.name, &regions) {
+                Some(check) => {
+                    found.push(check);
+                    true
+                }
+                None => false,
+            }
+        })
+        .map(|s| s.name.as_str())
+        .collect();
+    let envelopes: Vec<(&str, &[f32])> = stems
+        .iter()
+        .map(|s| (s.name.as_str(), &s.envelope[..]))
+        .collect();
+    found.extend(checks::bleed_checks(&envelopes, ENVELOPE_HOP_S));
+
     // ---- harmony: key, tuning, chords ----
     job.set_message("Detecting key and chords");
-    job.set_fraction(0.72);
+    job.set_fraction(0.56);
     // Drums only add noise to the pitch content; leave them out when there are stems.
     let pitched: Vec<&StemSignal> = stems.iter().filter(|s| s.name != "drums").collect();
     let harmony_signal: Vec<f32> = if pitched.is_empty() {
@@ -289,10 +334,59 @@ pub fn analyze_track(
         })
         .collect();
 
-    // ---- sections ----
+    // ---- notes and drum hits ----
+    job.set_message("Detecting notes");
+    job.set_fraction(0.6);
+    let mut notes: Vec<Note> = Vec::new();
+    let playing: Vec<&StemSignal> = stems
+        .iter()
+        .filter(|s| !silent.contains(&s.name.as_str()))
+        .collect();
+    for (k, stem) in playing.iter().enumerate() {
+        let (from, share) = (
+            0.6 + 0.3 * k as f32 / playing.len() as f32,
+            0.3 / playing.len() as f32,
+        );
+        let progress = |f: f32| {
+            job.set_fraction(from + share * f);
+            !job.is_cancelled()
+        };
+        let at_rate = |rate: u32| {
+            resample::resample(
+                AudioBuffer::new(ANALYSIS_RATE, 1, stem.samples.clone()),
+                rate,
+            )
+            .samples
+        };
+        let result: Result<Vec<Note>> = match stem.name.as_str() {
+            "drums" => Ok(drums::detect_hits(&stem.samples, ANALYSIS_RATE, &stem.name)),
+            // One voice at a time: follow its pitch. The bass is tracked an octave up,
+            // because its lowest notes are below the range of the model.
+            "bass" => pitch::PitchTracker::new().and_then(|mut t| {
+                let track = t.track_octave_down(&at_rate(pitch::SAMPLE_RATE / 2), progress)?;
+                Ok(pitch::notes_from_pitch(&track, tuning_cents, &stem.name))
+            }),
+            "vocals" => pitch::PitchTracker::new().and_then(|mut t| {
+                let track = t.track(&at_rate(pitch::SAMPLE_RATE), progress)?;
+                Ok(pitch::notes_from_pitch(&track, tuning_cents, &stem.name))
+            }),
+            // Several notes at once.
+            _ => basic_pitch::BasicPitch::new().and_then(|mut m| {
+                m.notes(&at_rate(basic_pitch::SAMPLE_RATE), &stem.name, progress)
+            }),
+        };
+        check_cancelled()?;
+        match result {
+            Ok(found) => notes.extend(found),
+            Err(e) => warnings.push(format!("notes of '{}' skipped: {e:#}", stem.name)),
+        }
+    }
+
+    // ---- sections and key changes ----
     job.set_message("Detecting sections");
     job.set_fraction(0.92);
     let mix_envelope = envelope(&mix_mono);
+    let mut key_changes: Vec<KeyChange> = Vec::new();
     let mut auto_sections: Vec<AutoSection> = Vec::new();
     match &grid {
         Some(map) => {
@@ -303,20 +397,55 @@ pub fn analyze_track(
                 stems.iter().map(|s| &s.envelope[..]).collect()
             };
             let features = bar_features(&lines, duration_s, &harmony, &envelopes);
-            for s in sections::detect_sections(&features) {
-                let start_s = if s.start_bar == 0 {
-                    0.0
-                } else {
-                    lines[s.start_bar]
-                };
-                let end_s = lines.get(s.end_bar).copied().unwrap_or(duration_s);
-                auto_sections.push((
-                    format!("Part {}", sections::group_name(s.group)),
-                    start_s,
-                    end_s,
-                    s.group as u32,
-                ));
+            let spans = sections::detect_sections(&features);
+            let times: Vec<(f64, f64)> = spans
+                .iter()
+                .map(|s| {
+                    let start_s = if s.start_bar == 0 {
+                        0.0
+                    } else {
+                        lines[s.start_bar]
+                    };
+                    (start_s, lines.get(s.end_bar).copied().unwrap_or(duration_s))
+                })
+                .collect();
+            // Where the vocals are heard decides most of the names.
+            let has_vocals = stems.iter().any(|s| s.name == "vocals");
+            let facts: Vec<sections::SectionFacts> = spans
+                .iter()
+                .zip(&times)
+                .map(|(s, (start_s, end_s))| sections::SectionFacts {
+                    group: s.group,
+                    bars: s.end_bar - s.start_bar,
+                    level_db: level_db(&mix_envelope, *start_s, *end_s),
+                    vocals: has_vocals.then(|| {
+                        let sung: f64 = activity
+                            .iter()
+                            .filter(|a| a.stem == "vocals")
+                            .map(|a| (a.end_s.min(*end_s) - a.start_s.max(*start_s)).max(0.0))
+                            .sum();
+                        (sung / (end_s - start_s).max(1e-6)) as f32
+                    }),
+                })
+                .collect();
+            for ((s, (start_s, end_s)), name) in spans
+                .iter()
+                .zip(&times)
+                .zip(sections::name_sections(&facts))
+            {
+                auto_sections.push((name, *start_s, *end_s, s.group as u32));
             }
+
+            let bars: Vec<[f32; 12]> = (0..lines.len())
+                .map(|i| harmony.sum(lines[i], lines.get(i + 1).copied().unwrap_or(duration_s)))
+                .collect();
+            key_changes = key::detect_key_changes(&bars, detected_key)
+                .into_iter()
+                .map(|(bar, k)| KeyChange {
+                    start_s: if bar == 0 { 0.0 } else { lines[bar] },
+                    key: k.name(),
+                })
+                .collect();
         }
         None => warnings.push("sections skipped: the song has no bar grid".to_string()),
     }
@@ -341,6 +470,7 @@ pub fn analyze_track(
         })
         .collect();
     store.save_analysis(track_id, &analysis, &beat_rows, &chords, &activity)?;
+    store.save_analysis_details(track_id, &notes, &key_changes, &found)?;
     if tempo_written && let Some(f) = &fit {
         store.save_tempo_map(track_id, &f.map)?;
     }
@@ -363,6 +493,9 @@ pub fn analyze_track(
         chords: chords.len(),
         sections: auto_sections.len(),
         sections_written,
+        notes: notes.len(),
+        key_changes: key_changes.len(),
+        checks: found.len(),
         warnings,
     })
 }

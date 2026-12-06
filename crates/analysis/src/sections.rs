@@ -143,9 +143,154 @@ pub fn group_name(group: usize) -> String {
     std::iter::repeat_n(letter, group / 26 + 1).collect()
 }
 
+/// What is known about a detected section, for naming it.
+#[derive(Clone, Debug)]
+pub struct SectionFacts {
+    pub group: usize,
+    pub bars: usize,
+    /// Mean level of the whole mix in the section.
+    pub level_db: f32,
+    /// Share of the section in which the vocals are heard; `None` without a vocal stem.
+    pub vocals: Option<f32>,
+}
+
+/// A section counts as sung from this share of vocals on.
+const SUNG: f32 = 0.3;
+/// A part without vocals this far below the loudest part is a break rather than an instrumental.
+const BREAK_DB: f32 = 8.0;
+
+/// Names for detected sections, guessed from where the vocals are, which parts repeat and
+/// how loud they are: the loudest sung part that repeats is the chorus, other sung parts are
+/// verses (or a bridge, if one appears once late in the song), parts without vocals are
+/// intro, outro, instrumental or break.
+///
+/// These are guesses. Without a vocal stem, or in a song without a repeating sung part,
+/// sung parts keep the letters ("Part A").
+pub fn name_sections(sections: &[SectionFacts]) -> Vec<String> {
+    let letters = |s: &SectionFacts| format!("Part {}", group_name(s.group));
+    let n = sections.len();
+    if n == 0 || sections.iter().any(|s| s.vocals.is_none()) {
+        return sections.iter().map(letters).collect();
+    }
+    let sung = |s: &SectionFacts| s.vocals.unwrap_or(0.0) >= SUNG;
+    let groups = sections.iter().map(|s| s.group).max().unwrap_or(0) + 1;
+    let of_group = |g: usize| sections.iter().filter(move |s| s.group == g);
+    let occurrences = |g: usize| of_group(g).count();
+    let group_sung = |g: usize| {
+        let bars: usize = of_group(g).map(|s| s.bars).sum();
+        let sung_bars: usize = of_group(g).filter(|s| sung(s)).map(|s| s.bars).sum();
+        sung_bars * 2 > bars
+    };
+    let group_level = |g: usize| {
+        let bars: usize = of_group(g).map(|s| s.bars).sum();
+        of_group(g).map(|s| s.level_db * s.bars as f32).sum::<f32>() / bars.max(1) as f32
+    };
+    let chorus = (0..groups)
+        .filter(|g| occurrences(*g) >= 2 && group_sung(*g))
+        .max_by(|a, b| group_level(*a).total_cmp(&group_level(*b)));
+    let loudest = sections
+        .iter()
+        .map(|s| s.level_db)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let first_chorus = chorus.and_then(|c| sections.iter().position(|s| s.group == c));
+    // Sung parts that appear once after the first chorus; a single one is the bridge.
+    let late_singles: Vec<usize> = (0..n)
+        .filter(|i| {
+            let s = &sections[*i];
+            sung(s)
+                && Some(s.group) != chorus
+                && occurrences(s.group) == 1
+                && first_chorus.is_some_and(|c| *i > c)
+                && *i + 1 < n
+        })
+        .collect();
+
+    let mut names: Vec<String> = Vec::with_capacity(n);
+    for (i, s) in sections.iter().enumerate() {
+        let name = if !sung(s) {
+            if i == 0 {
+                "Intro"
+            } else if i + 1 == n {
+                "Outro"
+            } else if s.level_db < loudest - BREAK_DB {
+                "Break"
+            } else {
+                "Instrumental"
+            }
+            .to_string()
+        } else if chorus.is_none() {
+            letters(s)
+        } else if Some(s.group) == chorus {
+            "Chorus".to_string()
+        } else if late_singles.len() == 1 && late_singles[0] == i {
+            "Bridge".to_string()
+        } else {
+            "Verse".to_string()
+        };
+        names.push(name);
+    }
+    // Number the verses if there are several.
+    if names.iter().filter(|x| *x == "Verse").count() > 1 {
+        let mut k = 0;
+        for name in names.iter_mut().filter(|x| *x == "Verse") {
+            k += 1;
+            *name = format!("Verse {k}");
+        }
+    }
+    names
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_from_vocals_repeats_and_level() {
+        let s = |group: usize, bars: usize, level_db: f32, vocals: f32| SectionFacts {
+            group,
+            bars,
+            level_db,
+            vocals: Some(vocals),
+        };
+        let song = [
+            s(0, 4, -20.0, 0.0),  // intro
+            s(1, 16, -16.0, 0.8), // verse
+            s(2, 8, -11.0, 0.9),  // chorus
+            s(1, 16, -16.0, 0.8), // verse
+            s(2, 8, -11.0, 0.9),  // chorus
+            s(3, 8, -14.0, 0.7),  // sung once, late: bridge
+            s(4, 8, -12.0, 0.05), // solo
+            s(5, 4, -24.0, 0.0),  // quiet break
+            s(2, 16, -10.0, 0.9), // chorus
+            s(6, 6, -22.0, 0.1),  // outro
+        ];
+        assert_eq!(
+            name_sections(&song),
+            [
+                "Intro",
+                "Verse 1",
+                "Chorus",
+                "Verse 2",
+                "Chorus",
+                "Bridge",
+                "Instrumental",
+                "Break",
+                "Chorus",
+                "Outro"
+            ]
+        );
+        // Nothing sung repeats: no guess about verse and chorus.
+        let song = [
+            s(0, 8, -20.0, 0.0),
+            s(1, 16, -15.0, 0.9),
+            s(2, 16, -12.0, 0.8),
+        ];
+        assert_eq!(name_sections(&song), ["Intro", "Part B", "Part C"]);
+        // No vocal stem: letters only.
+        let mut song = song.to_vec();
+        song.iter_mut().for_each(|x| x.vocals = None);
+        assert_eq!(name_sections(&song), ["Part A", "Part B", "Part C"]);
+    }
 
     #[test]
     fn finds_boundaries_and_repeats() {

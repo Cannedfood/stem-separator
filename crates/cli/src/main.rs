@@ -282,8 +282,99 @@ fn main() -> Result<()> {
                     regions.len()
                 );
             }
+            let notes = store.notes(id)?;
+            let mut stems: Vec<&str> = notes.iter().map(|n| n.stem.as_str()).collect();
+            stems.dedup();
+            for stem in stems {
+                let of_stem: Vec<_> = notes.iter().filter(|n| n.stem == stem).collect();
+                let first: Vec<String> = of_stem
+                    .iter()
+                    .take(16)
+                    .map(|n| {
+                        if stem == "drums" {
+                            stemsep_analysis::midi::drum_name(n.pitch).to_string()
+                        } else {
+                            stemsep_analysis::midi::note_name(n.pitch)
+                        }
+                    })
+                    .collect();
+                let (lo, hi) = of_stem.iter().fold((127u8, 0u8), |(lo, hi), n| {
+                    (lo.min(n.pitch), hi.max(n.pitch))
+                });
+                println!(
+                    "  notes     {stem:<7} {:>5}, {} to {}: {} …",
+                    of_stem.len(),
+                    stemsep_analysis::midi::note_name(lo),
+                    stemsep_analysis::midi::note_name(hi),
+                    first.join(" ")
+                );
+            }
+            for k in store.key_changes(id)? {
+                println!("  key       {} from {:.1}s", k.key, k.start_s);
+            }
+            for c in store.checks(id)? {
+                println!(
+                    "  check     {}: {}",
+                    if c.stem.is_empty() { "song" } else { &c.stem },
+                    c.message
+                );
+            }
             for w in &report.warnings {
                 println!("  warning: {w}");
+            }
+            Ok(())
+        }
+        ["midi", id, path] => {
+            let (_, store) = open()?;
+            let id: i64 = id.parse()?;
+            let track = store.track(id)?.ok_or_else(|| anyhow!("track not found"))?;
+            let notes = store.notes(id)?;
+            if notes.is_empty() {
+                bail!("track {id} has no detected notes; run `analyze` first");
+            }
+            let map = store.load_tempo_map(id)?;
+            stemsep_analysis::midi::write_midi(Path::new(path), &map, track.duration_s, &notes)?;
+            println!("wrote {} notes to {path}", notes.len());
+            Ok(())
+        }
+        ["lyrics", id, rest @ ..] => {
+            let (settings, store) = open()?;
+            let id: i64 = id.parse()?;
+            let language = rest.first().map(|l| l.to_string());
+            let t = Instant::now();
+            let report = {
+                let store = store.clone();
+                with_progress(move |job| {
+                    stemsep_analysis::lyrics::transcribe_track(
+                        &store,
+                        &settings,
+                        id,
+                        language.as_deref(),
+                        job,
+                    )
+                })?
+            };
+            println!(
+                "{} words in {} lines, language {}, in {:.1}s",
+                report.words,
+                report.lines,
+                report.language,
+                t.elapsed().as_secs_f64()
+            );
+            let mut line = String::new();
+            for w in store.lyrics(id)? {
+                if w.line_start && !line.is_empty() {
+                    println!("{line}");
+                    line.clear();
+                }
+                if line.is_empty() {
+                    line = format!("  {:>6.1}s ", w.start_s);
+                }
+                line.push(' ');
+                line.push_str(&w.text);
+            }
+            if !line.is_empty() {
+                println!("{line}");
             }
             Ok(())
         }
@@ -309,7 +400,8 @@ fn main() -> Result<()> {
                 "usage:\n  stemsep-cli parity <models_dir> <model> [auto|cpu|gpu]\n  stemsep-cli bench <models_dir> <model> [auto|cpu|gpu] [seconds]\n  \
                  stemsep-cli install-model <export_dir> <model>\n  \
                  stemsep-cli scan <folder>\n  stemsep-cli list [query]\n  stemsep-cli separate <track_id> [model]\n  \
-                 stemsep-cli analyze <track_id> [--overwrite]\n  stemsep-cli play <track_id> [loop_start_s loop_end_s]"
+                 stemsep-cli analyze <track_id> [--overwrite]\n  stemsep-cli midi <track_id> <file.mid>\n  \
+                 stemsep-cli lyrics <track_id> [language]\n  stemsep-cli play <track_id> [loop_start_s loop_end_s]"
             );
             Ok(())
         }

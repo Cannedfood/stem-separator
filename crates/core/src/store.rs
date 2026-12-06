@@ -116,6 +116,47 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX stem_activity_track ON stem_activity(track_id);
     ",
+    // 3: notes, key changes, lyrics, quality checks; how each stem is shown
+    "
+    ALTER TABLE stems ADD COLUMN view TEXT NOT NULL DEFAULT 'wave';
+    ALTER TABLE stems ADD COLUMN show_lyrics INTEGER NOT NULL DEFAULT 1;
+
+    CREATE TABLE notes (
+        track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+        stem TEXT NOT NULL,
+        start_s REAL NOT NULL,
+        end_s REAL NOT NULL,
+        pitch INTEGER NOT NULL,
+        velocity REAL NOT NULL DEFAULT 0.8
+    );
+    CREATE INDEX notes_track ON notes(track_id, stem, start_s);
+    CREATE TABLE key_changes (
+        track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+        start_s REAL NOT NULL,
+        key TEXT NOT NULL
+    );
+    CREATE INDEX key_changes_track ON key_changes(track_id, start_s);
+    CREATE TABLE checks (
+        track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+        stem TEXT NOT NULL DEFAULT '',
+        kind TEXT NOT NULL,
+        message TEXT NOT NULL
+    );
+    CREATE INDEX checks_track ON checks(track_id);
+    CREATE TABLE lyrics (
+        track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+        start_s REAL NOT NULL,
+        end_s REAL NOT NULL,
+        text TEXT NOT NULL,
+        line_start INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX lyrics_track ON lyrics(track_id, start_s);
+    CREATE TABLE lyrics_info (
+        track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+        language TEXT NOT NULL DEFAULT '',
+        model TEXT NOT NULL DEFAULT ''
+    );
+    ",
 ];
 
 #[derive(Clone, Debug, Default)]
@@ -152,6 +193,10 @@ pub struct Stem {
     pub gain_db: f64,
     pub muted: bool,
     pub soloed: bool,
+    /// What the track shows: `wave` or `notes`.
+    pub view: String,
+    /// Vocals only: whether the lyrics are shown next to the track.
+    pub show_lyrics: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -209,6 +254,49 @@ pub struct StemActivity {
 pub struct Beat {
     pub time_s: f64,
     pub downbeat: bool,
+}
+
+/// A detected note of one stem. For the drums, `pitch` is the General MIDI drum number
+/// ([`DRUM_KICK`], [`DRUM_SNARE`], [`DRUM_HAT`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Note {
+    pub stem: String,
+    pub start_s: f64,
+    pub end_s: f64,
+    /// MIDI note number; 60 is middle C.
+    pub pitch: u8,
+    /// Loudness from 0 to 1.
+    pub velocity: f64,
+}
+
+pub const DRUM_KICK: u8 = 36;
+pub const DRUM_SNARE: u8 = 38;
+pub const DRUM_HAT: u8 = 42;
+
+/// From `start_s` on (until the next change) the song is in `key`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeyChange {
+    pub start_s: f64,
+    pub key: String,
+}
+
+/// Something a quality check found. `stem` is empty for a finding about the whole song.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Check {
+    pub stem: String,
+    /// `clipping`, `silent` or `bleed`.
+    pub kind: String,
+    pub message: String,
+}
+
+/// One sung word.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Word {
+    pub start_s: f64,
+    pub end_s: f64,
+    pub text: String,
+    /// True for the first word of a line.
+    pub line_start: bool,
 }
 
 /// A detected section: `(name, start_s, end_s, color)`.
@@ -463,7 +551,7 @@ impl Store {
             return Ok(None);
         };
         let mut stmt = conn.prepare(
-            "SELECT id, name, path, gain_db, muted, soloed FROM stems WHERE separation_id = ?1 ORDER BY sort_order",
+            "SELECT id, name, path, gain_db, muted, soloed, view, show_lyrics FROM stems WHERE separation_id = ?1 ORDER BY sort_order",
         )?;
         let stems = stmt
             .query_map([id], |r| {
@@ -474,6 +562,8 @@ impl Store {
                     gain_db: r.get(3)?,
                     muted: r.get(4)?,
                     soloed: r.get(5)?,
+                    view: r.get(6)?,
+                    show_lyrics: r.get(7)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -495,6 +585,15 @@ impl Store {
         self.conn.lock().execute(
             "UPDATE stems SET gain_db = ?2, muted = ?3, soloed = ?4 WHERE id = ?1",
             params![stem_id, gain_db, muted, soloed],
+        )?;
+        Ok(())
+    }
+
+    /// Saves what a track shows (`wave` or `notes`) and whether its lyrics are visible.
+    pub fn update_stem_view(&self, stem_id: i64, view: &str, show_lyrics: bool) -> Result<()> {
+        self.conn.lock().execute(
+            "UPDATE stems SET view = ?2, show_lyrics = ?3 WHERE id = ?1",
+            params![stem_id, view, show_lyrics],
         )?;
         Ok(())
     }
@@ -763,6 +862,153 @@ impl Store {
         Ok(rows)
     }
 
+    /// Stores the detected notes, key changes and check findings of an analysis run, replacing
+    /// those of an earlier run.
+    pub fn save_analysis_details(
+        &self,
+        track_id: i64,
+        notes: &[Note],
+        key_changes: &[KeyChange],
+        checks: &[Check],
+    ) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM notes WHERE track_id = ?1", [track_id])?;
+        tx.execute("DELETE FROM key_changes WHERE track_id = ?1", [track_id])?;
+        tx.execute("DELETE FROM checks WHERE track_id = ?1", [track_id])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO notes (track_id, stem, start_s, end_s, pitch, velocity) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for n in notes {
+                stmt.execute(params![
+                    track_id, n.stem, n.start_s, n.end_s, n.pitch, n.velocity
+                ])?;
+            }
+            let mut stmt =
+                tx.prepare("INSERT INTO key_changes (track_id, start_s, key) VALUES (?1, ?2, ?3)")?;
+            for k in key_changes {
+                stmt.execute(params![track_id, k.start_s, k.key])?;
+            }
+            let mut stmt = tx.prepare(
+                "INSERT INTO checks (track_id, stem, kind, message) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for c in checks {
+                stmt.execute(params![track_id, c.stem, c.kind, c.message])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// All notes of a track, ordered by stem and start.
+    pub fn notes(&self, track_id: i64) -> Result<Vec<Note>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT stem, start_s, end_s, pitch, velocity FROM notes WHERE track_id = ?1 ORDER BY stem, start_s, pitch",
+        )?;
+        let rows = stmt
+            .query_map([track_id], |r| {
+                Ok(Note {
+                    stem: r.get(0)?,
+                    start_s: r.get(1)?,
+                    end_s: r.get(2)?,
+                    pitch: r.get(3)?,
+                    velocity: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn key_changes(&self, track_id: i64) -> Result<Vec<KeyChange>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare("SELECT start_s, key FROM key_changes WHERE track_id = ?1 ORDER BY start_s")?;
+        let rows = stmt
+            .query_map([track_id], |r| {
+                Ok(KeyChange {
+                    start_s: r.get(0)?,
+                    key: r.get(1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn checks(&self, track_id: i64) -> Result<Vec<Check>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare("SELECT stem, kind, message FROM checks WHERE track_id = ?1 ORDER BY rowid")?;
+        let rows = stmt
+            .query_map([track_id], |r| {
+                Ok(Check {
+                    stem: r.get(0)?,
+                    kind: r.get(1)?,
+                    message: r.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Stores the transcribed lyrics of a track, replacing earlier ones.
+    pub fn save_lyrics(
+        &self,
+        track_id: i64,
+        language: &str,
+        model: &str,
+        words: &[Word],
+    ) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM lyrics WHERE track_id = ?1", [track_id])?;
+        tx.execute(
+            "INSERT OR REPLACE INTO lyrics_info (track_id, language, model) VALUES (?1, ?2, ?3)",
+            params![track_id, language, model],
+        )?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO lyrics (track_id, start_s, end_s, text, line_start) VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for w in words {
+                stmt.execute(params![track_id, w.start_s, w.end_s, w.text, w.line_start])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn lyrics(&self, track_id: i64) -> Result<Vec<Word>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT start_s, end_s, text, line_start FROM lyrics WHERE track_id = ?1 ORDER BY start_s",
+        )?;
+        let rows = stmt
+            .query_map([track_id], |r| {
+                Ok(Word {
+                    start_s: r.get(0)?,
+                    end_s: r.get(1)?,
+                    text: r.get(2)?,
+                    line_start: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// `(language, model)` of the stored lyrics; `None` if the song was never transcribed.
+    pub fn lyrics_info(&self, track_id: i64) -> Result<Option<(String, String)>> {
+        let conn = self.conn.lock();
+        Ok(conn
+            .query_row(
+                "SELECT language, model FROM lyrics_info WHERE track_id = ?1",
+                [track_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
     pub fn stem_activity(&self, track_id: i64) -> Result<Vec<StemActivity>> {
         let conn = self.conn.lock();
         let mut stmt =
@@ -969,6 +1215,79 @@ mod tests {
         assert_eq!(s.beats(id).unwrap(), beats);
         assert_eq!(s.chords(id).unwrap(), chords);
         assert_eq!(s.stem_activity(id).unwrap(), activity);
+    }
+
+    #[test]
+    fn details_lyrics_and_stem_view_roundtrip() {
+        let s = Store::open_in_memory().unwrap();
+        let id = s.upsert_track(&track("/m/a.mp3", "A", "")).unwrap();
+        let notes = [
+            Note {
+                stem: "bass".into(),
+                start_s: 1.0,
+                end_s: 1.5,
+                pitch: 40,
+                velocity: 0.7,
+            },
+            Note {
+                stem: "drums".into(),
+                start_s: 0.5,
+                end_s: 0.55,
+                pitch: DRUM_KICK,
+                velocity: 1.0,
+            },
+        ];
+        let keys = [
+            KeyChange {
+                start_s: 0.0,
+                key: "A minor".into(),
+            },
+            KeyChange {
+                start_s: 90.0,
+                key: "B minor".into(),
+            },
+        ];
+        let checks = [Check {
+            stem: "piano".into(),
+            kind: "silent".into(),
+            message: "Nearly silent".into(),
+        }];
+        s.save_analysis_details(id, &notes, &keys, &checks).unwrap();
+        s.save_analysis_details(id, &notes, &keys, &checks).unwrap(); // replaces
+        assert_eq!(s.notes(id).unwrap(), notes);
+        assert_eq!(s.key_changes(id).unwrap(), keys);
+        assert_eq!(s.checks(id).unwrap(), checks);
+
+        assert!(s.lyrics_info(id).unwrap().is_none());
+        let words = [
+            Word {
+                start_s: 3.0,
+                end_s: 3.4,
+                text: "Hold".into(),
+                line_start: true,
+            },
+            Word {
+                start_s: 3.4,
+                end_s: 3.9,
+                text: "on".into(),
+                line_start: false,
+            },
+        ];
+        s.save_lyrics(id, "en", "whisper", &words).unwrap();
+        s.save_lyrics(id, "en", "whisper", &words).unwrap();
+        assert_eq!(s.lyrics(id).unwrap(), words);
+        assert_eq!(
+            s.lyrics_info(id).unwrap(),
+            Some(("en".to_string(), "whisper".to_string()))
+        );
+
+        s.save_separation(id, "htdemucs", &[("vocals".into(), "/s/v.flac".into())])
+            .unwrap();
+        let stem = s.separation_for_track(id).unwrap().unwrap().stems[0].clone();
+        assert_eq!((stem.view.as_str(), stem.show_lyrics), ("wave", true));
+        s.update_stem_view(stem.id, "notes", false).unwrap();
+        let stem = s.separation_for_track(id).unwrap().unwrap().stems[0].clone();
+        assert_eq!((stem.view.as_str(), stem.show_lyrics), ("notes", false));
     }
 
     #[test]

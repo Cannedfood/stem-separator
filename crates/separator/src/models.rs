@@ -139,11 +139,18 @@ pub const CATALOG: &[CatalogEntry] = &[
 
 /// Models the song analysis uses; installed like the separation models but never chosen
 /// as one.
-pub const ANALYSIS_MODELS: &[CatalogEntry] = &[CatalogEntry {
-    name: "beat_this",
-    description: "Beat tracking, for the detected tempo map. Used by the song analysis.",
-    approx_size: 85_000_000,
-}];
+pub const ANALYSIS_MODELS: &[CatalogEntry] = &[
+    CatalogEntry {
+        name: "beat_this",
+        description: "Beat tracking, for the detected tempo map. Used by the song analysis.",
+        approx_size: 85_000_000,
+    },
+    CatalogEntry {
+        name: "whisper",
+        description: "Lyrics with word timing, read from the vocal stem. Large; only needed for lyrics.",
+        approx_size: 575_000_000,
+    },
+];
 
 /// Every model the app can install.
 pub fn all_models() -> impl Iterator<Item = &'static CatalogEntry> {
