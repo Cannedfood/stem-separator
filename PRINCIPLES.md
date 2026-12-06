@@ -19,6 +19,10 @@ Some of the goals described later are not yet met:
   chords cannot be corrected by hand.
 * Chords too narrow to name are shown as a strip of colour only.
 * Nothing has been done or checked for screen readers or other assistive technology.
+* The separation models are not known to be free for any use. Only the Demucs code is MIT; its
+  author says the licence of the model weights is not clear (trained on MusDB, part of which
+  is research-only, and on Meta's own data), and that the 6-stem model is likely
+  non-commercial (CC BY-NC). The app does not yet say this where a model is picked.
 * The models are credited on the website, but nowhere in the app.
 * The layout of the song database is not documented for other programs.
 

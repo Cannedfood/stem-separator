@@ -50,7 +50,7 @@ export const credits = [
     href: 'https://github.com/adefossez/demucs',
     does: 'The models that separate a song into stems.',
     by: 'Meta AI Research',
-    license: 'MIT',
+    license: 'code MIT, model licence unclear',
   },
   {
     name: 'Beat This!',
