@@ -1,0 +1,1 @@
+- Ocassionally run `cargo clippy --fix --allow-dirty --allow-staged --all` and `cargo fmt` to make sure the coding style is consistent.
