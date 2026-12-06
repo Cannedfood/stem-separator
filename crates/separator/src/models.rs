@@ -1,0 +1,101 @@
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// Written by `tools/export/export.py` next to the exported `.onnx` files.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ModelManifest {
+    pub name: String,
+    pub sources: Vec<String>,
+    pub sample_rate: u32,
+    pub channels: usize,
+    pub segment_samples: usize,
+    pub nfft: usize,
+    pub hop: usize,
+    pub files: Vec<ModelFile>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ModelFile {
+    pub file: String,
+    pub sha256: String,
+    pub size: u64,
+    /// Per-source weight of this sub-model when several are averaged (htdemucs_ft).
+    pub weights: Vec<f32>,
+}
+
+impl ModelManifest {
+    pub fn load(models_dir: &Path, name: &str) -> Result<Self> {
+        let path = models_dir.join(format!("{name}.json"));
+        let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    pub fn total_size(&self) -> u64 {
+        self.files.iter().map(|f| f.size).sum()
+    }
+
+    /// True if the manifest and every model file exist with the right size.
+    pub fn is_installed(models_dir: &Path, name: &str) -> bool {
+        let Ok(m) = Self::load(models_dir, name) else { return false };
+        m.files.iter().all(|f| {
+            std::fs::metadata(models_dir.join(&f.file)).map(|md| md.len() == f.size).unwrap_or(false)
+        })
+    }
+
+    pub fn file_paths(&self, models_dir: &Path) -> Vec<PathBuf> {
+        self.files.iter().map(|f| models_dir.join(&f.file)).collect()
+    }
+}
+
+pub fn sha256_file(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Names of the models installed in `models_dir`.
+pub fn installed_models(models_dir: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(models_dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) == Some("json")
+                && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                && ModelManifest::is_installed(models_dir, stem)
+            {
+                names.push(stem.to_string());
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+/// Copies a model (manifest + files) from a local export directory into `models_dir`,
+/// verifying checksums.
+pub fn install_from_dir(src_dir: &Path, models_dir: &Path, name: &str) -> Result<()> {
+    let manifest = ModelManifest::load(src_dir, name)?;
+    std::fs::create_dir_all(models_dir)?;
+    for f in &manifest.files {
+        let src = src_dir.join(&f.file);
+        let got = sha256_file(&src)?;
+        if got != f.sha256 {
+            bail!("checksum mismatch for {}", src.display());
+        }
+        std::fs::copy(&src, models_dir.join(&f.file))?;
+    }
+    std::fs::copy(src_dir.join(format!("{name}.json")), models_dir.join(format!("{name}.json")))?;
+    Ok(())
+}

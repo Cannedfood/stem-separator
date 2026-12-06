@@ -1,0 +1,8 @@
+//! Stem separation: model management and Demucs inference through ONNX Runtime.
+
+pub mod demucs;
+pub mod models;
+pub mod stft;
+
+pub use demucs::Demucs;
+pub use models::ModelManifest;

@@ -1,0 +1,10 @@
+//! Audio I/O, waveform peaks and the playback engine. No UI dependencies.
+
+pub mod buffer;
+pub mod decode;
+pub mod encode;
+pub mod engine;
+pub mod peaks;
+pub mod resample;
+
+pub use buffer::AudioBuffer;

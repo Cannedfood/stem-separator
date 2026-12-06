@@ -1,0 +1,8 @@
+[package]
+name = "stem-separator"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+gpui-kit = "0.12.0"
+anyhow = "1"

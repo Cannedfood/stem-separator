@@ -1,0 +1,24 @@
+[project]
+name = "demucs-export"
+version = "0.1.0"
+description = "Development-time tool: exports Demucs checkpoints to ONNX (never shipped with the app)"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "demucs==4.0.1",
+    "torch>=2.4",
+    "torchaudio>=2.4",
+    "onnx",
+    "onnxruntime",
+    "onnxscript",
+    "numpy",
+    "soundfile",
+]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+torchaudio = { index = "pytorch-cpu" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
