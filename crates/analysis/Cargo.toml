@@ -6,8 +6,19 @@ license.workspace = true
 
 [dependencies]
 anyhow = "1.0.105"
+midly = "0.5"
 ort = "2.0.0-rc.15"
 realfft = "3.5.1"
 stemsep-audio = { version = "0.1.0", path = "../audio" }
 stemsep-core = { version = "0.1.0", path = "../core" }
 stemsep-separator = { version = "0.1.0", path = "../separator" }
+whisper-rs = "0.16"
+
+# whisper.cpp on the graphics card: Metal on macOS, Vulkan everywhere else (any vendor).
+# Building with Vulkan needs its headers and `glslc`; on Windows the Vulkan SDK with
+# VULKAN_SDK set. The program then links the system's Vulkan loader.
+[target.'cfg(target_os = "macos")'.dependencies]
+whisper-rs = { version = "0.16", features = ["metal"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+whisper-rs = { version = "0.16", features = ["vulkan"] }

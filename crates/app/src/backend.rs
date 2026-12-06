@@ -95,7 +95,7 @@ impl Backend {
         format!("analyze:{track_id}")
     }
 
-    /// Detects tempo, key, chords and sections of a track in the background. With `overwrite`
+    /// Detects tempo, key, chords, sections, notes and more of a track in the background. With `overwrite`
     /// the detected tempo map replaces the existing one.
     pub fn analyze(&self, track_id: i64, title: &str, overwrite: bool) {
         let key = Self::analysis_key(track_id);
@@ -114,6 +114,34 @@ impl Backend {
                 }
                 Ok(())
             });
+    }
+
+    pub fn lyrics_key(track_id: i64) -> String {
+        format!("lyrics:{track_id}")
+    }
+
+    /// Transcribes the lyrics of a track from its vocal stem in the background. `language`
+    /// is a Whisper language code; empty or `auto` lets the model decide.
+    pub fn transcribe(&self, track_id: i64, title: &str, language: &str) {
+        let key = Self::lyrics_key(track_id);
+        if self.jobs.find(&key).is_some_and(|j| j.is_active()) {
+            return;
+        }
+        let store = self.store.clone();
+        let settings = self.settings.borrow().clone();
+        let language = language.trim().to_string();
+        self.jobs.submit(
+            Lane::Io,
+            key,
+            format!("Transcribing the lyrics of {title}"),
+            move |job| {
+                let language = (!language.is_empty()).then_some(language.as_str());
+                stemsep_analysis::lyrics::transcribe_track(
+                    &store, &settings, track_id, language, job,
+                )
+                .map(|_| ())
+            },
+        );
     }
 
     pub fn housekeeping(&self) {

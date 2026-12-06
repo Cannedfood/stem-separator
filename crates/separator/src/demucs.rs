@@ -79,6 +79,18 @@ pub fn load_session(path: &Path) -> Result<Session> {
     build_session(path, false).map_err(|e| anyhow!("loading {}: {e}", path.display()))
 }
 
+/// Opens an inference session on the CPU for a model held in memory: the small analysis
+/// models that are built into the app. A few threads are plenty for them.
+pub fn load_session_from_memory(bytes: &[u8]) -> Result<Session> {
+    let build = || -> ort::Result<Session> {
+        Session::builder(environment()?)?
+            .with_optimization_level(GraphOptimizationLevel::Level3)?
+            .with_intra_threads(4)?
+            .commit_from_memory(bytes)
+    };
+    build().map_err(|e| anyhow!("loading a built-in model: {e}"))
+}
+
 impl Demucs {
     /// Loads a model. With `Device::Auto` a GPU that fails to initialise is not an error; check
     /// [`Demucs::device`] for where the model ended up.
