@@ -11,7 +11,7 @@ use stemsep_core::Settings;
 use stemsep_core::settings::free_space;
 use stemsep_separator::models::{CATALOG, ModelManifest, is_url};
 
-use crate::wizard::{can_create_in, format_size};
+use crate::wizard::{DEVICES, can_create_in, device_choice, format_size};
 
 pub enum SettingsClosed {
     Saved,
@@ -25,6 +25,7 @@ pub struct SettingsView {
     data_dir: PathBuf,
     stems_dir: Option<PathBuf>,
     default_model: String,
+    device: String,
     source: Entity<InputState>,
     error: Option<String>,
 }
@@ -44,6 +45,7 @@ impl SettingsView {
             data_dir: settings.data_dir.clone(),
             stems_dir: settings.stems_dir.clone(),
             default_model: settings.separation.default_model.clone(),
+            device: device_choice(&settings.separation.device).0.to_string(),
             source,
             error: None,
             original: settings,
@@ -64,6 +66,10 @@ impl SettingsView {
         s.data_dir = self.data_dir.clone();
         s.stems_dir = self.stems_dir.clone();
         s.separation.default_model = self.default_model.clone();
+        // Leave an untouched setting as it was written, so "no change" is recognised.
+        if device_choice(&s.separation.device).0 != self.device {
+            s.separation.device = self.device.clone();
+        }
         let source = self.source_text(cx);
         s.separation.models_base_url = (!source.is_empty()).then_some(source);
         s
@@ -293,8 +299,23 @@ impl Render for SettingsView {
                 div()
                     .v_flex()
                     .gap_3()
-                    .child(Self::section("Separation", Some("The default model is used for songs that have no stems yet. Runs on the CPU.".into()), cx))
+                    .child(Self::section("Separation", Some("The default model is used for songs that have no stems yet.".into()), cx))
                     .child(div().v_flex().rounded_md().border_1().border_color(border).children(model_rows))
+                    .child({
+                        let current = device_choice(&self.device);
+                        div()
+                            .v_flex()
+                            .gap_1()
+                            .child(div().text_sm().child("Run separation on"))
+                            .child(div().h_flex().gap_2().children(DEVICES.iter().enumerate().map(|(i, d)| {
+                                let b = Button::new(("device", i)).small().label(d.1);
+                                (if d.0 == current.0 { b.primary() } else { b }).on_click(cx.listener(move |this, _, _, cx| {
+                                    this.device = d.0.to_string();
+                                    cx.notify();
+                                }))
+                            })))
+                            .child(div().text_xs().text_color(muted_fg).child(current.2))
+                    })
                     .child(
                         div()
                             .v_flex()

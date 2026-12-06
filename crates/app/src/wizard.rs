@@ -69,6 +69,19 @@ pub(crate) fn can_create_in(dir: &Path) -> bool {
     }
 }
 
+/// The choices for `separation.device`: setting value, label, explanation.
+pub(crate) const DEVICES: [(&str, &str, &str); 3] = [
+    ("auto", "Automatic", "Uses the graphics card when it works and the CPU otherwise."),
+    ("gpu", "Graphics card", "Always the graphics card; separation fails if it cannot be used."),
+    ("cpu", "CPU", "Always the CPU. Slower, but independent of the graphics driver."),
+];
+
+/// The `DEVICES` entry a stored setting stands for; unknown values mean automatic.
+pub(crate) fn device_choice(setting: &str) -> &'static (&'static str, &'static str, &'static str) {
+    let value = setting.trim().to_ascii_lowercase();
+    DEVICES.iter().find(|d| d.0 == value).unwrap_or(&DEVICES[0])
+}
+
 impl Wizard {
     pub fn new(settings_path: PathBuf, base: Settings, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let source_text = base.separation.models_base_url.clone().unwrap_or_default();
@@ -468,9 +481,24 @@ impl Wizard {
                             }))),
                     )
                     .child(div().text_xs().text_color(muted_fg).child(
-                        "A web address or a local folder that holds the exported model files. Separation runs on the graphics card when it can be used and on the CPU otherwise; no other downloads are needed.",
+                        "A web address or a local folder that holds the exported model files. No other downloads are needed.",
                     )),
             )
+            .child({
+                let current = device_choice(&self.base.separation.device);
+                div()
+                    .v_flex()
+                    .gap_1()
+                    .child(div().text_sm().child("Run separation on"))
+                    .child(div().h_flex().gap_2().children(DEVICES.iter().enumerate().map(|(i, d)| {
+                        let b = Button::new(("device", i)).small().label(d.1);
+                        (if d.0 == current.0 { b.primary() } else { b }).on_click(cx.listener(move |this, _, _, cx| {
+                            this.base.separation.device = d.0.to_string();
+                            cx.notify();
+                        }))
+                    })))
+                    .child(div().text_xs().text_color(muted_fg).child(current.2))
+            })
     }
 
     fn page_processing(&self, cx: &mut Context<Self>) -> Div {

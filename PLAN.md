@@ -49,7 +49,8 @@ Deviations from the plan below:
   download path is written but has never run against a server. Manual install also works:
   `cd tools/export && uv run export.py htdemucs`, then
   `cargo run -p stemsep-cli -- install-model models htdemucs`.
-* The wizard has no device choice; separation uses the GPU automatically (see item 16).
+* The device (automatic / graphics card / CPU) is chosen on the wizard's Models page and in
+  Settings; automatic is the default (see item 16).
 * `STEMSEP_WIZARD=1` shows the wizard even after setup was completed.
 * `STEMSEP_CONFIG_DIR` points the app and CLI at a different settings directory (used for testing).
 
@@ -445,8 +446,8 @@ Things outside the brief that the app will feel incomplete without, roughly by v
     no session can be created on the GPU. On the dev machine (RX 9070 XT) a 3:18 song takes
     about 7 s instead of 22 s, the whole graph runs on the GPU and parity with PyTorch holds
     (`stemsep-cli parity|bench <models_dir> <model> [auto|cpu|gpu]`). Still open:
-    * a device choice in the UI (today only `settings.toml`), and picking the adapter on
-      machines with several GPUs (Dawn chooses; it took the discrete card here);
+    * picking the adapter on machines with several GPUs (Dawn chooses; it took the discrete
+      card here). The device itself is chosen in the wizard and in Settings;
     * falling back to the CPU when the GPU fails in the middle of a song (out of memory,
       device lost) — today that fails the job;
     * `libwebgpu_dawn.so` must ship next to the executable (the build puts it in `target/`,
