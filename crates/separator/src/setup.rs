@@ -371,6 +371,11 @@ mod tests {
         let settings = Settings {
             data_dir: dir.join("data"),
             library_folders: vec![music],
+            // No model source, so nothing is downloaded: the default is a real server.
+            separation: stemsep_core::settings::SeparationSettings {
+                models_base_url: None,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let settings_path = dir.join("config/settings.toml");
