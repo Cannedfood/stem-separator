@@ -2,7 +2,7 @@
   "name": "stem-separator-website",
   "private": true,
   "type": "module",
-  "license": "GPL-3.0-only",
+  "license": "GPL-3.0-or-later",
   "scripts": {
     "dev": "astro dev",
     "build": "astro build && node scripts/report-size.mjs",

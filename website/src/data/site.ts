@@ -7,7 +7,7 @@ export const site = {
     'A free desktop app that splits songs into drums, bass, vocals and more, and shows them in a mixer with beat grid, chords and sections. Everything runs locally.',
   // TODO: the public repository, once there is one.
   source: '#',
-  license: 'GPL-3.0',
+  license: 'GPL-3.0-or-later',
 };
 
 // TODO: none of these files exist yet. Point `href` at the release files once there are builds.

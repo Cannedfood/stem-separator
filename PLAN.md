@@ -496,7 +496,7 @@ lyrics once the word-timing route is chosen. Not researched: lead/backing vocal 
 Left out on purpose: tags/similarity (CLAP; helps browsing, not working on a song) and song
 identification (Chromaprint with an online lookup breaks "runs locally").
 
-**Licence rule for models** (the project is GPL-3.0-only): share-alike alone is fine (CC BY-SA
+**Licence rule for models** (the project is GPL-3.0-or-later): share-alike alone is fine (CC BY-SA
 4.0 is one-way compatible with GPLv3). Non-commercial licences (CC BY-NC-SA: ADTOF, madmom's
 models) are not GPL-compatible, so such a model can only ever be a separate, optional
 download labelled "non-commercial use only", never bundled and never a default; a converted
@@ -550,7 +550,7 @@ Not built. Roughly by value; the first group is what the app feels incomplete wi
     ONNX Runtime ships a GPU-capable prebuilt only for x64 Windows, x64 Linux and Apple
     Silicon (Intel Macs and ARM Windows would run on the CPU, if the build finds a binary
     at all); Alt+1–9 for solo may type characters on macOS keyboards.
-19. **Licences/attribution screen** — the app is GPL-3.0-only; credit Demucs (MIT), Beat
+19. **Licences/attribution screen** — the app is GPL-3.0-or-later; credit Demucs (MIT), Beat
     This! (MIT), the model weights, ONNX Runtime and the other dependencies.
 20. **Other separation models** (e.g. MDX / Roformer families, DrumSep).
 

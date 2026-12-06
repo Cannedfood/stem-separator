@@ -1,3 +1,4 @@
+- `PRINCIPLES.md` states the goal of the project and the principles to decide by; read it before designing a feature.
 - Ocassionally run `cargo clippy --fix --allow-dirty --allow-staged --all` and `cargo fmt` to make sure the coding style is consistent.
 - This app should be cross-platform (MacOS, Windows, Linux) and compatible with most hardware.
 - Never start the app on the user's screen. To run, screenshot or click through it, follow `.claude/skills/run-headless/SKILL.md` (headless Wayland session).
