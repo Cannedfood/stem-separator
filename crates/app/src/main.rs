@@ -1,3 +1,6 @@
+// No console window next to the app in Windows release builds.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod backend;
 mod daw;
 mod library;
@@ -17,6 +20,19 @@ use crate::settings_view::{SettingsClosed, SettingsView};
 use crate::wizard::{SetupFinished, Wizard};
 use gpui_kit::component::button::Button;
 use stemsep_core::Settings;
+
+/// How a shortcut with the platform's main modifier is written: Cmd on macOS, Ctrl elsewhere.
+/// The bindings themselves use gpui's `secondary` modifier, which follows the same rule.
+pub(crate) fn shortcut(key: &str) -> String {
+    format!(
+        "{}+{key}",
+        if cfg!(target_os = "macos") {
+            "Cmd"
+        } else {
+            "Ctrl"
+        }
+    )
+}
 
 gpui_kit::actions!(app, [OpenSettings, FocusSearch, Quit]);
 
@@ -222,7 +238,7 @@ impl Render for Shell {
                             Button::new("settings")
                                 .xsmall()
                                 .label("Settings")
-                                .tooltip("Ctrl+,")
+                                .tooltip(shortcut(","))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_settings(window, cx)
                                 })),
@@ -255,9 +271,9 @@ fn main() {
             daw::init(cx);
             settings_view::bind_keys(cx);
             cx.bind_keys([
-                KeyBinding::new("ctrl-,", OpenSettings, Some("Workspace")),
-                KeyBinding::new("ctrl-f", FocusSearch, Some("Workspace")),
-                KeyBinding::new("ctrl-q", Quit, None),
+                KeyBinding::new("secondary-,", OpenSettings, Some("Workspace")),
+                KeyBinding::new("secondary-f", FocusSearch, Some("Workspace")),
+                KeyBinding::new("secondary-q", Quit, None),
             ]);
             cx.on_action(|_: &Quit, cx| cx.quit());
             let options = WindowOptions {
@@ -271,8 +287,13 @@ fn main() {
                     ..TitleBar::title_bar_options()
                 }),
                 window_decorations: Some(WindowDecorations::Client),
-                // The shadow around a client-decorated window is drawn inside the window.
-                window_background: WindowBackgroundAppearance::Transparent,
+                // On Linux the shadow around a client-decorated window is drawn inside the
+                // window, which therefore must be see-through; elsewhere the system draws it.
+                window_background: if cfg!(target_os = "linux") {
+                    WindowBackgroundAppearance::Transparent
+                } else {
+                    WindowBackgroundAppearance::Opaque
+                },
                 window_min_size: Some(size(px(900.), px(500.))),
                 ..TitleBar::window_options()
             };

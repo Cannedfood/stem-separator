@@ -19,7 +19,7 @@ actions!(settings, [CancelSettings, SaveSettings]);
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("escape", CancelSettings, Some("Settings")),
-        KeyBinding::new("ctrl-s", SaveSettings, Some("Settings")),
+        KeyBinding::new("secondary-s", SaveSettings, Some("Settings")),
     ]);
 }
 
@@ -628,7 +628,7 @@ impl Render for SettingsView {
                                                 Button::new("save")
                                                     .primary()
                                                     .label("Save")
-                                                    .tooltip("Ctrl+S")
+                                                    .tooltip(crate::shortcut("S"))
                                                     .disabled(blocked)
                                                     .on_click(
                                                         cx.listener(|this, _, _, cx| this.save(cx)),

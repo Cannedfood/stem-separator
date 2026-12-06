@@ -39,8 +39,8 @@ There is no input-automation tool on this machine, so these were only compiled a
 
 Keyboard shortcuts (main window, not while typing in a text field): Space play/pause,
 Home rewind, Left/Right seek 5 s, `+`/`-` zoom, F fit, Esc clear selection, 1–9 mute stem,
-Alt+1–9 solo stem, Ctrl+R stems dialog, Ctrl+F search, Ctrl+, settings, Ctrl+Q quit.
-Settings: Esc cancel, Ctrl+S save.
+Alt+1–9 solo stem, Ctrl+R song data dialog, Ctrl+F search, Ctrl+, settings, Ctrl+Q quit.
+Settings: Esc cancel, Ctrl+S save. On macOS, Cmd takes the place of Ctrl.
 
 Stem loading: stems are decoded on one thread each into buffers the audio thread already
 reads (`SharedSamples`), so a song is playable and its waveform visible while it loads.
@@ -520,7 +520,13 @@ Things outside the brief that the app will feel incomplete without, roughly by v
       binaries look in their own directory via rpath);
     * a benchmark hint in the wizard ("~40 s per song on this machine");
     * vendor providers (CUDA/TensorRT, MIGraphX) if WebGPU turns out too slow somewhere.
-17. **Windows and macOS builds**, signing/notarisation, auto-update.
+17. **Windows and macOS builds**, signing/notarisation, auto-update. Prepared but never
+    built or run there (2026-12-06): library search path for the GPU provider on macOS
+    (`.cargo/config.toml`; Windows needs none), shortcuts use Cmd on macOS, the window is
+    only see-through on Linux, no console window on Windows release builds. Known gaps:
+    ONNX Runtime ships a GPU-capable prebuilt only for x64 Windows, x64 Linux and Apple
+    Silicon (Intel Macs and ARM Windows would run on the CPU, if the build finds a binary
+    at all); Alt+1–9 for solo may type characters on macOS keyboards.
 18. **Licences/attribution screen** (Demucs MIT, model weights, ONNX Runtime, etc.).
 19. **Other separation models** (e.g. MDX / Roformer families) behind the same `Separator`
     trait.

@@ -71,7 +71,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("+", ZoomIn, ctx),
         KeyBinding::new("-", ZoomOut, ctx),
         KeyBinding::new("f", ZoomFit, ctx),
-        KeyBinding::new("ctrl-r", OpenStems, ctx),
+        KeyBinding::new("secondary-r", OpenStems, ctx),
     ]);
     macro_rules! stem_keys {
         ($($n:literal $mute:ident $solo:ident),*) => {
@@ -834,7 +834,9 @@ impl DawView {
                     } else {
                         "Separate"
                     })
-                    .disabled(busy)
+                    // Not while the stems are still being read: replacing files that are open
+                    // fails on Windows and would cut the load short everywhere.
+                    .disabled(busy || self.loading.is_some())
                     .on_click(move |_, window, cx| {
                         view.update(cx, |this, cx| this.separate_with(name, window, cx))
                             .ok();
@@ -2168,7 +2170,10 @@ impl DawView {
                 Button::new("stems-dialog")
                     .small()
                     .label("Song data")
-                    .tooltip("Stems and analysis: switch model, separate, analyse (Ctrl+R)")
+                    .tooltip(format!(
+                        "Stems and analysis: switch model, separate, analyse ({})",
+                        crate::shortcut("R")
+                    ))
                     .on_click(
                         cx.listener(|this, _, window, cx| this.open_stems_dialog(window, cx)),
                     ),
