@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
+use ort::ep::WebGPU;
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::value::TensorRef;
@@ -12,39 +13,93 @@ use crate::stft::Stft;
 /// Overlap between consecutive segments, as a fraction of the segment length (Demucs default).
 const OVERLAP: f64 = 0.25;
 
+/// Where inference runs. `Gpu` is ONNX Runtime's WebGPU provider (Vulkan on Linux, D3D12 on
+/// Windows, Metal on macOS), which needs a working graphics driver but no vendor toolkit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Device {
+    /// GPU if a session can be created on it, otherwise CPU.
+    Auto,
+    Cpu,
+    /// GPU, or an error.
+    Gpu,
+}
+
+impl Device {
+    /// Parses the `separation.device` setting; anything unknown means `Auto`.
+    pub fn from_setting(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "cpu" => Self::Cpu,
+            "gpu" => Self::Gpu,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Cpu => "CPU",
+            Self::Gpu => "GPU",
+        }
+    }
+}
+
 pub struct Demucs {
     pub manifest: ModelManifest,
     sessions: Vec<Session>,
     stft: Stft,
+    device: Device,
 }
 
 /// ONNX Runtime allows one environment per process; it is created on first use and shared.
-fn environment() -> Result<&'static ort::environment::Environment> {
+fn environment() -> ort::Result<&'static ort::environment::Environment> {
     static ENV: std::sync::OnceLock<std::result::Result<ort::environment::Environment, String>> = std::sync::OnceLock::new();
     ENV.get_or_init(|| ort::init().build().map_err(|e| e.to_string()))
         .as_ref()
-        .map_err(|e| anyhow!("onnxruntime init: {e}"))
+        .map_err(|e| ort::Error::new(format!("onnxruntime init: {e}")))
+}
+
+fn build_session(path: &Path, gpu: bool) -> ort::Result<Session> {
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let mut builder = Session::builder(environment()?)?
+        .with_optimization_level(GraphOptimizationLevel::Level3)?
+        .with_intra_threads(threads)?;
+    if gpu {
+        // Without `error_on_failure` a provider that cannot start is skipped silently.
+        builder = builder.with_execution_providers([WebGPU::default().build().error_on_failure()])?;
+    }
+    builder.commit_from_file(path)
 }
 
 impl Demucs {
-    pub fn load(models_dir: &Path, name: &str) -> Result<Self> {
+    /// Loads a model. With `Device::Auto` a GPU that fails to initialise is not an error; check
+    /// [`Demucs::device`] for where the model ended up.
+    pub fn load(models_dir: &Path, name: &str, device: Device) -> Result<Self> {
         let manifest = ModelManifest::load(models_dir, name)?;
         if manifest.channels != 2 {
             bail!("only stereo models are supported");
         }
-        let env = environment()?;
-        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-        let mut sessions = Vec::new();
-        for path in manifest.file_paths(models_dir) {
-            let session = Session::builder(env)
-                .and_then(|b| b.with_optimization_level(GraphOptimizationLevel::Level3).map_err(Into::into))
-                .and_then(|b| b.with_intra_threads(threads).map_err(Into::into))
-                .and_then(|mut b| b.commit_from_file(&path))
-                .map_err(|e| anyhow!("loading {}: {e}", path.display()))?;
-            sessions.push(session);
-        }
+        let load_on = |gpu: bool| -> Result<Vec<Session>> {
+            manifest
+                .file_paths(models_dir)
+                .iter()
+                .map(|path| build_session(path, gpu).map_err(|e| anyhow!("loading {}: {e}", path.display())))
+                .collect()
+        };
+        let (sessions, device) = match device {
+            Device::Cpu => (load_on(false)?, Device::Cpu),
+            Device::Gpu => (load_on(true).context("the GPU cannot be used for separation")?, Device::Gpu),
+            Device::Auto => match load_on(true) {
+                Ok(sessions) => (sessions, Device::Gpu),
+                Err(_) => (load_on(false)?, Device::Cpu),
+            },
+        };
         let stft = Stft::new(manifest.nfft, manifest.hop);
-        Ok(Self { manifest, sessions, stft })
+        Ok(Self { manifest, sessions, stft, device })
+    }
+
+    /// The device the model actually runs on: `Cpu` or `Gpu`, never `Auto`.
+    pub fn device(&self) -> Device {
+        self.device
     }
 
     pub fn sources(&self) -> &[String] {
@@ -201,11 +256,38 @@ mod tests {
             eprintln!("skipped: no exported model");
             return;
         }
-        let first = Demucs::load(&dir, "htdemucs").unwrap();
+        let first = Demucs::load(&dir, "htdemucs", Device::Cpu).unwrap();
         drop(first);
-        let mut second = Demucs::load(&dir, "htdemucs").unwrap();
+        let mut second = Demucs::load(&dir, "htdemucs", Device::Cpu).unwrap();
         let seg = second.manifest.segment_samples;
         let out = second.run_segment(&vec![0.0; 2 * seg]).unwrap();
         assert_eq!(out.len(), 4);
+    }
+
+    /// `Auto` must always end up on a concrete device, whether or not this machine has a GPU,
+    /// and both devices must agree on the result.
+    #[test]
+    fn auto_resolves_to_a_device_that_matches_the_cpu() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+        if !ModelManifest::is_installed(&dir, "htdemucs") {
+            eprintln!("skipped: no exported model");
+            return;
+        }
+        let mut auto = Demucs::load(&dir, "htdemucs", Device::Auto).unwrap();
+        assert_ne!(auto.device(), Device::Auto);
+        let mut cpu = Demucs::load(&dir, "htdemucs", Device::Cpu).unwrap();
+        let seg = cpu.manifest.segment_samples;
+        let mix: Vec<f32> = (0..2 * seg).map(|i| ((i % 441) as f32 / 441.0 - 0.5) * 0.4).collect();
+        let (a, b) = (auto.run_segment(&mix).unwrap(), cpu.run_segment(&mix).unwrap());
+        let err = a.iter().flatten().zip(b.iter().flatten()).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        assert!(err < 2e-3, "{} differs from the CPU by {err}", auto.device().label());
+    }
+
+    #[test]
+    fn device_setting_is_parsed_leniently() {
+        assert_eq!(Device::from_setting("cpu"), Device::Cpu);
+        assert_eq!(Device::from_setting(" GPU "), Device::Gpu);
+        assert_eq!(Device::from_setting("auto"), Device::Auto);
+        assert_eq!(Device::from_setting("cuda"), Device::Auto);
     }
 }

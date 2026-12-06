@@ -468,7 +468,7 @@ impl Wizard {
                             }))),
                     )
                     .child(div().text_xs().text_color(muted_fg).child(
-                        "A web address or a local folder that holds the exported model files. Runs on the CPU; no other downloads are needed.",
+                        "A web address or a local folder that holds the exported model files. Separation runs on the graphics card when it can be used and on the CPU otherwise; no other downloads are needed.",
                     )),
             )
     }

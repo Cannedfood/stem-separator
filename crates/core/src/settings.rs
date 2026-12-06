@@ -25,7 +25,7 @@ pub struct Settings {
 #[serde(default)]
 pub struct SeparationSettings {
     pub default_model: String,
-    /// auto | cpu | cuda | directml | coreml
+    /// auto | cpu | gpu. `auto` uses the GPU when it can be initialised, otherwise the CPU.
     pub device: String,
     /// on_demand | upfront
     pub download_models: String,

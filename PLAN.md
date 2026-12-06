@@ -49,7 +49,7 @@ Deviations from the plan below:
   download path is written but has never run against a server. Manual install also works:
   `cd tools/export && uv run export.py htdemucs`, then
   `cargo run -p stemsep-cli -- install-model models htdemucs`.
-* The wizard offers CPU only; there is no GPU runtime download yet.
+* The wizard has no device choice; separation uses the GPU automatically (see item 16).
 * `STEMSEP_WIZARD=1` shows the wizard even after setup was completed.
 * `STEMSEP_CONFIG_DIR` points the app and CLI at a different settings directory (used for testing).
 
@@ -439,17 +439,20 @@ Things outside the brief that the app will feel incomplete without, roughly by v
     loop next/previous section.
 14. **Section presets/colours and automatic section detection.**
 15. **Cover art and richer metadata** in the library; sorting and grouping by artist/album.
-16. **GPU acceleration for separation** — deferred on 2026-12-06; separation stays on the CPU
-    (about 22 s for a 3:18 song on the dev machine). Only the UI uses the GPU today. Needs:
-    * an ONNX Runtime build that contains the execution provider (`ort` Cargo feature per
-      provider; prebuilt for CUDA/DirectML, own build + `load-dynamic` for AMD's
-      MIGraphX/ROCm, which is what the dev machine's RX 9070 would need);
-    * registering the provider where the environment is created in
-      `crates/separator/src/demucs.rs`, driven by the so far unused `separation.device` setting;
-    * detection, fallback to CPU on failure, and saying in the UI which device is in use;
-    * re-running the parity check on the GPU (unsupported operations fall back to CPU silently);
-    * shipping or downloading the vendor libraries (the wizard's optional "GPU runtime" step);
-    * a benchmark hint in the wizard ("~40 s per song on this machine").
+16. **GPU acceleration for separation** — done on 2026-12-06 with ONNX Runtime's WebGPU
+    provider (`ort` feature `webgpu`; Dawn on Vulkan/D3D12/Metal), so no vendor toolkit and no
+    extra download. `separation.device` is `auto | cpu | gpu`; `auto` falls back to the CPU when
+    no session can be created on the GPU. On the dev machine (RX 9070 XT) a 3:18 song takes
+    about 7 s instead of 22 s, the whole graph runs on the GPU and parity with PyTorch holds
+    (`stemsep-cli parity|bench <models_dir> <model> [auto|cpu|gpu]`). Still open:
+    * a device choice in the UI (today only `settings.toml`), and picking the adapter on
+      machines with several GPUs (Dawn chooses; it took the discrete card here);
+    * falling back to the CPU when the GPU fails in the middle of a song (out of memory,
+      device lost) — today that fails the job;
+    * `libwebgpu_dawn.so` must ship next to the executable (the build puts it in `target/`,
+      binaries look in their own directory via rpath);
+    * a benchmark hint in the wizard ("~40 s per song on this machine");
+    * vendor providers (CUDA/TensorRT, MIGraphX) if WebGPU turns out too slow somewhere.
 17. **Windows and macOS builds**, signing/notarisation, auto-update.
 18. **Licences/attribution screen** (Demucs MIT, model weights, ONNX Runtime, etc.).
 19. **Other separation models** (e.g. MDX / Roformer families) behind the same `Separator`

@@ -1,0 +1,5 @@
+# ONNX Runtime's WebGPU provider needs libwebgpu_dawn.so, which the `ort` build copies next to
+# the binaries (target/<profile>/). Look for shared libraries next to the executable, and one
+# directory up for test binaries in target/<profile>/deps/.
+[target.'cfg(target_os = "linux")']
+rustflags = ["-C", "link-arg=-Wl,-rpath,$ORIGIN:$ORIGIN/.."]

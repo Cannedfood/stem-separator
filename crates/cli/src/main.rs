@@ -9,7 +9,7 @@ use stemsep_audio::engine::{Engine, Song};
 use stemsep_audio::loader;
 use stemsep_core::jobs::JobHandle;
 use stemsep_core::{Settings, Store, scanner};
-use stemsep_separator::{Demucs, models, pipeline};
+use stemsep_separator::{Demucs, Device, models, pipeline};
 
 fn read_f32(path: &Path) -> Result<Vec<f32>> {
     let bytes = std::fs::read(path)?;
@@ -18,12 +18,18 @@ fn read_f32(path: &Path) -> Result<Vec<f32>> {
 
 /// Compares the Rust pipeline on one segment with the PyTorch reference written by
 /// `tools/export/export.py --reference`.
-fn parity(models_dir: &Path, name: &str) -> Result<()> {
-    let mut demucs = Demucs::load(models_dir, name)?;
+fn parity(models_dir: &Path, name: &str, device: Device) -> Result<()> {
+    let t = Instant::now();
+    let mut demucs = Demucs::load(models_dir, name, device)?;
+    println!("loaded on {} in {:.2}s", demucs.device().label(), t.elapsed().as_secs_f64());
     let mix = read_f32(&models_dir.join(format!("reference/{name}_mix.f32")))?;
     let reference = read_f32(&models_dir.join(format!("reference/{name}_out.f32")))?;
     let t = Instant::now();
     let out = demucs.run_segment(&mix)?;
+    let first = t.elapsed();
+    // The first run on a GPU includes shader compilation; time a second one as well.
+    let t = Instant::now();
+    demucs.run_segment(&mix)?;
     let elapsed = t.elapsed();
     let seg = demucs.manifest.segment_samples;
     let mut max_err = 0f32;
@@ -36,13 +42,35 @@ fn parity(models_dir: &Path, name: &str) -> Result<()> {
         }
     }
     println!(
-        "parity: max abs err {max_err:.2e} (reference peak {max_ref:.3}); one {:.1}s segment took {:.2}s",
+        "parity: max abs err {max_err:.2e} (reference peak {max_ref:.3}); one {:.1}s segment took {:.2}s (first run {:.2}s)",
         seg as f64 / demucs.manifest.sample_rate as f64,
-        elapsed.as_secs_f64()
+        elapsed.as_secs_f64(),
+        first.as_secs_f64()
     );
     if max_err > 2e-3 {
         bail!("parity check failed");
     }
+    Ok(())
+}
+
+/// Times the separation of `seconds` of noise, to compare devices without touching the library.
+fn bench(models_dir: &Path, name: &str, device: Device, seconds: f64) -> Result<()> {
+    let t = Instant::now();
+    let mut demucs = Demucs::load(models_dir, name, device)?;
+    println!("loaded on {} in {:.2}s", demucs.device().label(), t.elapsed().as_secs_f64());
+    let rate = demucs.manifest.sample_rate;
+    let mut state = 0x2545_f491u32;
+    let samples: Vec<f32> = (0..(seconds * rate as f64) as usize * 2)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+        })
+        .collect();
+    let audio = stemsep_audio::AudioBuffer::new(rate, 2, samples);
+    let t = Instant::now();
+    demucs.separate(&audio, |_| true)?;
+    let elapsed = t.elapsed().as_secs_f64();
+    println!("separated {seconds:.0}s of audio in {elapsed:.1}s ({:.1}x real time)", seconds / elapsed);
     Ok(())
 }
 
@@ -79,7 +107,13 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let strs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     match strs.as_slice() {
-        ["parity", models_dir, name] => parity(&PathBuf::from(models_dir), name),
+        ["parity", models_dir, name] => parity(&PathBuf::from(models_dir), name, Device::Auto),
+        ["parity", models_dir, name, device] => parity(&PathBuf::from(models_dir), name, Device::from_setting(device)),
+        ["bench", models_dir, name, rest @ ..] => {
+            let device = Device::from_setting(rest.first().copied().unwrap_or("auto"));
+            let seconds = rest.get(1).map(|s| s.parse()).transpose()?.unwrap_or(198.0);
+            bench(&PathBuf::from(models_dir), name, device, seconds)
+        }
         ["install-model", src_dir, name] => {
             let (settings, _) = open()?;
             models::install_from_dir(Path::new(src_dir), &settings.models_dir(), name)?;
@@ -149,7 +183,8 @@ fn main() -> Result<()> {
         }
         _ => {
             eprintln!(
-                "usage:\n  stemsep-cli parity <models_dir> <model>\n  stemsep-cli install-model <export_dir> <model>\n  \
+                "usage:\n  stemsep-cli parity <models_dir> <model> [auto|cpu|gpu]\n  stemsep-cli bench <models_dir> <model> [auto|cpu|gpu] [seconds]\n  \
+                 stemsep-cli install-model <export_dir> <model>\n  \
                  stemsep-cli scan <folder>\n  stemsep-cli list [query]\n  stemsep-cli separate <track_id> [model]\n  \
                  stemsep-cli play <track_id> [loop_start_s loop_end_s]"
             );
