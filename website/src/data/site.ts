@@ -47,7 +47,7 @@ export const logoSvg =
 export const credits = [
   {
     name: 'Demucs',
-    href: 'https://github.com/facebookresearch/demucs',
+    href: 'https://github.com/adefossez/demucs',
     does: 'The models that separate a song into stems.',
     by: 'Meta AI Research',
     license: 'MIT',
