@@ -72,22 +72,36 @@ pub fn separate_track(
     })?;
 
     job.set_message("Writing stems");
-    let final_dir = settings.stems_dir_for(track_id, model);
+    let final_dir = stemsep_core::stem_layout::separation_dir(store, settings, &track, model)?;
     let tmp_dir = final_dir.with_extension("tmp");
     if tmp_dir.exists() {
         std::fs::remove_dir_all(&tmp_dir)?;
     }
     std::fs::create_dir_all(&tmp_dir)?;
     let format = encode::StemFormat::from_setting(&settings.separation.stem_format);
-    let mut rows = Vec::new();
-    for (name, stem) in demucs.sources().iter().zip(&stems) {
-        let file = format!("{name}.{}", format.id());
-        let path = tmp_dir.join(&file);
-        encode::write_stem(&path, stem, format)?;
-        // Lets the waveform appear at once when the song is opened; optional.
-        stemsep_audio::loader::cache_peaks(&path, stem).ok();
-        rows.push((name.clone(), final_dir.join(file)));
-    }
+    // The stems are written next to where they go and moved there in one step at the end,
+    // so a run that fails or is cancelled leaves the song as it was.
+    let write = || -> Result<Vec<(String, std::path::PathBuf)>> {
+        let mut rows = Vec::new();
+        for (name, stem) in demucs.sources().iter().zip(&stems) {
+            job.check_cancelled()?;
+            let file = format!("{name}.{}", format.id());
+            let path = tmp_dir.join(&file);
+            encode::write_stem(&path, stem, format)?;
+            // Lets the waveform appear at once when the song is opened; optional.
+            stemsep_audio::loader::cache_peaks(&path, stem).ok();
+            rows.push((name.clone(), final_dir.join(file)));
+        }
+        job.check_cancelled()?;
+        Ok(rows)
+    };
+    let rows = match write() {
+        Ok(rows) => rows,
+        Err(e) => {
+            std::fs::remove_dir_all(&tmp_dir).ok();
+            return Err(e);
+        }
+    };
     if final_dir.exists() {
         std::fs::remove_dir_all(&final_dir)?;
     }

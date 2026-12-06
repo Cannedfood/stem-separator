@@ -13,15 +13,17 @@ use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use stemsep_analysis::Overwrite;
 use stemsep_analysis::midi::{drum_name, note_name};
 use stemsep_audio::engine::effective_gains;
 use stemsep_audio::loader;
 use stemsep_audio::peaks::Peaks;
 use stemsep_core::jobs::{JobStatus, format_eta};
 use stemsep_core::store::{
-    Analysis, Check, Chord, DRUM_HAT, DRUM_KICK, DRUM_SNARE, KeyChange, Section, Track, Word,
+    Analysis, Check, Chord, DRUM_HAT, DRUM_KICK, DRUM_SNARE, KeyChange, NO_CHORD, Section, Track,
+    Word,
 };
-use stemsep_core::tempo::{GridKind, GridLine, TempoMap};
+use stemsep_core::tempo::{GridKind, GridLine, Position, TempoMap};
 use stemsep_separator::models::CATALOG;
 
 use crate::backend::{Backend, format_time};
@@ -38,8 +40,21 @@ actions!(
         ZoomOut,
         ZoomFit,
         OpenStems,
+        ShowStemsFolder,
         ToggleNotes,
         ToggleLyrics,
+        EditChord,
+        AddChord,
+        EditSection,
+        AddSection,
+        EditSignature,
+        AddSignature,
+        BarOneHere,
+        NudgeEarlier,
+        NudgeLater,
+        ShortenMarker,
+        LengthenMarker,
+        DeleteMarker,
         Mute1,
         Mute2,
         Mute3,
@@ -77,8 +92,22 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("-", ZoomOut, ctx),
         KeyBinding::new("f", ZoomFit, ctx),
         KeyBinding::new(primary!("r"), OpenStems, ctx),
+        KeyBinding::new(primary!("shift-r"), ShowStemsFolder, ctx),
         KeyBinding::new("n", ToggleNotes, ctx),
         KeyBinding::new("l", ToggleLyrics, ctx),
+        KeyBinding::new("c", EditChord, ctx),
+        KeyBinding::new("shift-c", AddChord, ctx),
+        KeyBinding::new("s", EditSection, ctx),
+        KeyBinding::new("shift-s", AddSection, ctx),
+        KeyBinding::new("t", EditSignature, ctx),
+        KeyBinding::new("shift-t", AddSignature, ctx),
+        KeyBinding::new("b", BarOneHere, ctx),
+        KeyBinding::new("alt-left", NudgeEarlier, ctx),
+        KeyBinding::new("alt-right", NudgeLater, ctx),
+        KeyBinding::new("alt-shift-left", ShortenMarker, ctx),
+        KeyBinding::new("alt-shift-right", LengthenMarker, ctx),
+        KeyBinding::new("delete", DeleteMarker, ctx),
+        KeyBinding::new("backspace", DeleteMarker, ctx),
     ]);
     macro_rules! stem_keys {
         ($($n:literal $mute:ident $solo:ident),*) => {
@@ -121,8 +150,7 @@ pub fn bind_shortcuts(mut el: Div, daw: &Entity<DawView>) -> Div {
         cx.notify();
     });
     el = on::<ClearSelection>(el, daw, |d, _, cx| {
-        d.selected_section = None;
-        d.selected_event_bar = None;
+        d.deselect_markers();
         d.set_selection(None);
         cx.notify();
     });
@@ -141,8 +169,21 @@ pub fn bind_shortcuts(mut el: Div, daw: &Entity<DawView>) -> Div {
         cx.notify();
     });
     el = on::<OpenStems>(el, daw, |d, window, cx| d.open_stems_dialog(window, cx));
+    el = on::<ShowStemsFolder>(el, daw, |d, _, cx| d.show_stems_folder(cx));
     el = on::<ToggleNotes>(el, daw, |d, _, cx| d.toggle_all_notes(cx));
     el = on::<ToggleLyrics>(el, daw, |d, _, cx| d.toggle_lyrics(cx));
+    el = on::<EditChord>(el, daw, |d, w, cx| d.chord_at_playhead(false, w, cx));
+    el = on::<AddChord>(el, daw, |d, w, cx| d.chord_at_playhead(true, w, cx));
+    el = on::<EditSection>(el, daw, |d, w, cx| d.section_at_playhead(false, w, cx));
+    el = on::<AddSection>(el, daw, |d, w, cx| d.section_at_playhead(true, w, cx));
+    el = on::<EditSignature>(el, daw, |d, w, cx| d.event_at_playhead(false, w, cx));
+    el = on::<AddSignature>(el, daw, |d, w, cx| d.event_at_playhead(true, w, cx));
+    el = on::<BarOneHere>(el, daw, |d, w, cx| d.set_downbeat_at_playhead(w, cx));
+    el = on::<NudgeEarlier>(el, daw, |d, _, cx| d.nudge_selected(-1, false, cx));
+    el = on::<NudgeLater>(el, daw, |d, _, cx| d.nudge_selected(1, false, cx));
+    el = on::<ShortenMarker>(el, daw, |d, _, cx| d.nudge_selected(-1, true, cx));
+    el = on::<LengthenMarker>(el, daw, |d, _, cx| d.nudge_selected(1, true, cx));
+    el = on::<DeleteMarker>(el, daw, |d, _, cx| d.delete_selected_marker(cx));
     macro_rules! stem_keys {
         ($($i:literal $mute:ident $solo:ident),*) => {$(
             el = on::<$mute>(el, daw, |d, _, cx| d.toggle_stem($i, false, cx));
@@ -266,6 +307,21 @@ enum LoadState {
     Error(String),
 }
 
+/// A block in the sections or the chords lane.
+#[derive(Clone, Copy, PartialEq)]
+enum Marker {
+    Section(i64),
+    Chord(i64),
+}
+
+/// Shorter than this, a section or chord cannot be made.
+const MIN_MARKER_S: f64 = 0.05;
+/// The pointer has to travel this far before a press becomes a drag.
+const DRAG_START_PX: f32 = 4.0;
+/// Label of a chord that was added but not named yet.
+const UNNAMED_CHORD: &str = "?";
+
+#[derive(Clone, Copy)]
 enum Drag {
     /// Dragging out a time range, either as the selection or as a new section.
     Range {
@@ -274,9 +330,37 @@ enum Drag {
         moved: bool,
         new_section: bool,
     },
-    SectionEdge {
-        id: i64,
+    /// Resizing a section or chord at one of its edges.
+    Edge {
+        marker: Marker,
         start_edge: bool,
+        /// False for a click on the edge that moved nothing: that is no edit.
+        moved: bool,
+    },
+    /// Moving a section or chord as a whole.
+    Move {
+        marker: Marker,
+        /// Where in the block it was grabbed, in seconds after its start.
+        grab_s: f64,
+        anchor_x: f32,
+        moved: bool,
+    },
+    /// Moving the marker at bar 1, and with it where bar 1 starts in the audio: the whole
+    /// grid moves along.
+    Downbeat {
+        /// Where bar 1 started when the drag began; the marker snaps to the grid as it was.
+        origin_s: f64,
+        /// Where the marker was grabbed, in seconds after the start of bar 1.
+        grab_s: f64,
+        anchor_x: f32,
+        moved: bool,
+    },
+    /// Moving a tempo / time signature marker to another bar.
+    Event {
+        /// The bar the marker is at by now.
+        bar: u32,
+        anchor_x: f32,
+        moved: bool,
     },
 }
 
@@ -376,8 +460,9 @@ pub struct DawView {
     lyrics_info: Option<(String, String)>,
     /// Findings of the quality checks, for all stems and the song.
     checks: Vec<Check>,
-    /// The analysis job whose results are already on screen.
-    shown_analysis_job: Option<u64>,
+    /// The analysis results that are already on screen: the batch of analysis tasks, how
+    /// many of them are done, and how many of those that store what can be selected.
+    shown_analysis: Option<(u64, usize, usize)>,
     shown_lyrics_job: Option<u64>,
     /// Language for the next transcription; empty means the model decides.
     language_input: Entity<InputState>,
@@ -395,19 +480,22 @@ pub struct DawView {
     selection: Option<(f64, f64)>,
     selected_section: Option<i64>,
     selected_event_bar: Option<u32>,
+    selected_chord: Option<i64>,
     drag: Option<Drag>,
 
     bpm_input: Entity<InputState>,
     signature_input: Entity<InputState>,
     section_input: Entity<InputState>,
+    chord_input: Entity<InputState>,
     /// Model whose stems are shown (or would be created) for the open song.
     model: String,
     /// Models the open song has stems for.
     separated_models: Vec<String>,
     /// A re-separation was started from this view: reload when it finishes.
     reload_on_done: bool,
-    /// Choice in the song data dialog: a manual analysis overwrites the tempo map.
-    replace_tempo: bool,
+    /// Choice in the song data dialog: what analysing again may replace. Back to nothing
+    /// once an analysis was started with it, and when another song is opened.
+    overwrite: Overwrite,
     /// Set while the stems of the open song are still being decoded.
     loading: Option<Arc<loader::SongLoad>>,
     load_generation: u64,
@@ -420,38 +508,33 @@ impl DawView {
         let bpm_input = cx.new(|cx| InputState::new(window, cx).placeholder("BPM"));
         let signature_input = cx.new(|cx| InputState::new(window, cx).placeholder("4/4"));
         let section_input = cx.new(|cx| InputState::new(window, cx).placeholder("Section name"));
+        let chord_input = cx.new(|cx| InputState::new(window, cx).placeholder("Chord"));
         let language_input = cx.new(|cx| InputState::new(window, cx).placeholder("auto"));
-        let commit =
-            |event: &InputEvent| matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur);
-        let subs = vec![
-            cx.subscribe_in(
-                &bpm_input,
-                window,
-                move |this, _, event: &InputEvent, _, cx| {
-                    if commit(event) {
-                        this.commit_event_inputs(cx);
-                    }
-                },
-            ),
-            cx.subscribe_in(
-                &signature_input,
-                window,
-                move |this, _, event: &InputEvent, _, cx| {
-                    if commit(event) {
-                        this.commit_event_inputs(cx);
-                    }
-                },
-            ),
-            cx.subscribe_in(
-                &section_input,
-                window,
-                move |this, _, event: &InputEvent, _, cx| {
-                    if commit(event) {
-                        this.commit_section_name(cx);
-                    }
-                },
-            ),
+        // Enter and leaving the field save what was typed; Enter also gives the keyboard back
+        // to the song shortcuts.
+        let mut subs = Vec::new();
+        type Commit = fn(&mut DawView, &mut Context<DawView>);
+        let fields: [(&Entity<InputState>, Commit); 4] = [
+            (&bpm_input, Self::commit_event_inputs),
+            (&signature_input, Self::commit_event_inputs),
+            (&section_input, Self::commit_section_name),
+            (&chord_input, Self::commit_chord_label),
         ];
+        for (input, commit) in fields {
+            subs.push(cx.subscribe_in(
+                input,
+                window,
+                move |this, _, event: &InputEvent, window, cx| {
+                    let enter = matches!(event, InputEvent::PressEnter { .. });
+                    if enter || matches!(event, InputEvent::Blur) {
+                        commit(this, cx);
+                    }
+                    if enter {
+                        this.focus.focus(window, cx);
+                    }
+                },
+            ));
+        }
         Self {
             backend,
             focus: cx.focus_handle(),
@@ -467,7 +550,7 @@ impl DawView {
             lyrics: Rc::new(Vec::new()),
             lyrics_info: None,
             checks: Vec::new(),
-            shown_analysis_job: None,
+            shown_analysis: None,
             shown_lyrics_job: None,
             language_input,
             midi_status: None,
@@ -478,14 +561,16 @@ impl DawView {
             selection: None,
             selected_section: None,
             selected_event_bar: None,
+            selected_chord: None,
             drag: None,
             bpm_input,
             signature_input,
             section_input,
+            chord_input,
             model: String::new(),
             separated_models: Vec::new(),
             reload_on_done: false,
-            replace_tempo: false,
+            overwrite: Overwrite::NONE,
             loading: None,
             load_generation: 0,
             _subscriptions: subs,
@@ -522,6 +607,7 @@ impl DawView {
         self.selected_section = None;
         self.selected_event_bar = None;
         self.drag = None;
+        self.overwrite = Overwrite::NONE;
         self.scroll_s = 0.0;
 
         self.analysis = None;
@@ -867,15 +953,9 @@ impl DawView {
     fn analyze_if_new(&mut self) {
         let Some(track) = &self.track else { return };
         let auto = self.backend.settings.borrow().analysis.auto;
-        if auto
-            && self.analysis.is_none()
-            && self
-                .backend
-                .jobs
-                .find(&Backend::analysis_key(track.id))
-                .is_none()
-        {
-            self.backend.analyze(track.id, &track.title, false);
+        if auto && self.analysis.is_none() && self.backend.analysis_summary(track.id).is_none() {
+            self.backend
+                .analyze(track.id, &track.title, Overwrite::NONE);
         }
     }
 
@@ -883,16 +963,22 @@ impl DawView {
     /// open song.
     pub fn jobs_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(track) = &self.track else { return };
-        if let Some(job) = self.backend.jobs.find(&Backend::analysis_key(track.id))
-            && job.status == JobStatus::Done
-            && self.shown_analysis_job != Some(job.id)
-        {
-            self.shown_analysis_job = Some(job.id);
-            self.selected_event_bar = None;
-            if self.selected_section.take().is_some() {
-                self.set_selection(None);
+        // The analysis is several tasks; what each one found is shown as soon as it is done.
+        if let Some((summary, editable)) = self.backend.analysis_progress(track.id) {
+            let shown = (summary.batch, summary.finished, editable);
+            let before = self.shown_analysis.replace(shown);
+            if before != Some(shown) && summary.finished > 0 {
+                // Only a step that may have replaced the tempo map, the chords or the
+                // sections takes the selection away.
+                if before.is_none_or(|b| (b.0, b.2) != (shown.0, shown.2)) && editable > 0 {
+                    self.selected_event_bar = None;
+                    self.selected_chord = None;
+                    if self.selected_section.take().is_some() {
+                        self.set_selection(None);
+                    }
+                }
+                self.load_annotations();
             }
-            self.load_annotations();
         }
         let Some(track) = &self.track else { return };
         if let Some(job) = self.backend.jobs.find(&Backend::lyrics_key(track.id))
@@ -1057,26 +1143,25 @@ impl DawView {
         let analysis_job = self
             .track
             .as_ref()
-            .and_then(|t| self.backend.jobs.find(&Backend::analysis_key(t.id)));
+            .and_then(|t| self.backend.analysis_summary(t.id));
         let analysing = analysis_job.as_ref().is_some_and(|j| j.is_active());
         let facts = self.analysis_facts();
         let (analysis_status, analysis_color) = match &analysis_job {
             Some(j) if analysing => (
-                format!(
-                    "Analysing…{}",
-                    j.fraction()
-                        .map(|f| format!(" {:.0}%", f * 100.0))
-                        .unwrap_or_default()
-                ),
+                format!("Analysing… step {} of {}", j.finished + 1, j.total),
                 muted_fg,
             ),
-            Some(j) if j.status == JobStatus::Failed => {
-                ("The last analysis failed".to_string(), danger)
+            Some(j) if j.status == JobStatus::Failed => (
+                "A step of the last analysis failed (see the queue)".to_string(),
+                danger,
+            ),
+            Some(j) if j.status == JobStatus::Cancelled => {
+                ("The last analysis was cancelled".to_string(), muted_fg)
             }
             _ if self.analysis.is_some() => ("Analysed".to_string(), muted_fg),
             _ => ("Not analysed yet".to_string(), muted_fg),
         };
-        let replace_tempo = self.replace_tempo;
+        let overwrite = self.overwrite;
         let has_stems = !self.separated_models.is_empty();
         let analysis = div()
             .v_flex()
@@ -1084,8 +1169,9 @@ impl DawView {
             .child(div().text_sm().child("Analysis"))
             .child(div().text_xs().text_color(muted_fg).child(
                 "Detects tempo and bars, key and key changes, chords, sections, loudness, the notes \
-                 of each stem and drum hits, and checks the stems. Sections you made or edited \
-                 yourself are kept.",
+                 of each stem and drum hits, and checks the stems. The tempo and bars, sections \
+                 and chords the song already has are kept as they are, with everything you \
+                 changed by hand, unless you tick them below.",
             ))
             .when(!facts.is_empty(), |d| {
                 d.child(div().h_flex().flex_wrap().gap_x_6().gap_y_1().px_3().py_2().rounded_md().border_1().border_color(border).children(
@@ -1099,20 +1185,44 @@ impl DawView {
                     .h_flex()
                     .gap_3()
                     .child({
-                        let view = view.clone();
-                        div().flex_1().min_w_0().child(
-                            Checkbox::new("replace-tempo")
-                                .label("Replace the tempo map with the detected one")
-                                .checked(replace_tempo)
-                                .disabled(analysing)
-                                .on_click(move |on: &bool, _, cx| {
-                                    view.update(cx, |this, cx| {
-                                        this.replace_tempo = *on;
-                                        cx.notify();
+                        // One box per kind that can be edited by hand; all off by default.
+                        type Flag = fn(&mut Overwrite) -> &mut bool;
+                        let kinds: [(&str, &str, bool, Flag); 3] = [
+                            (
+                                "replace-tempo",
+                                "Replace tempo and bars",
+                                overwrite.tempo,
+                                |o| &mut o.tempo,
+                            ),
+                            (
+                                "replace-sections",
+                                "Replace sections",
+                                overwrite.sections,
+                                |o| &mut o.sections,
+                            ),
+                            (
+                                "replace-chords",
+                                "Replace chords",
+                                overwrite.chords,
+                                |o| &mut o.chords,
+                            ),
+                        ];
+                        div().v_flex().flex_1().min_w_0().gap_1().children(kinds.map(
+                            |(id, label, checked, flag)| {
+                                let view = view.clone();
+                                Checkbox::new(id)
+                                    .label(label)
+                                    .checked(checked)
+                                    .disabled(analysing)
+                                    .on_click(move |on: &bool, _, cx| {
+                                        view.update(cx, |this, cx| {
+                                            *flag(&mut this.overwrite) = *on;
+                                            cx.notify();
+                                        })
+                                        .ok();
                                     })
-                                    .ok();
-                                }),
-                        )
+                            },
+                        ))
                     })
                     .child(div().text_xs().text_color(analysis_color).child(analysis_status))
                     .child({
@@ -1124,7 +1234,9 @@ impl DawView {
                             .on_click(move |_, _, cx| {
                                 view.update(cx, |this, cx| {
                                     if let Some(track) = &this.track {
-                                        this.backend.analyze(track.id, &track.title, this.replace_tempo);
+                                        this.backend.analyze(track.id, &track.title, this.overwrite);
+                                        // Asked for once: the next run keeps everything again.
+                                        this.overwrite = Overwrite::NONE;
                                     }
                                     cx.notify();
                                 })
@@ -1501,9 +1613,15 @@ impl DawView {
         }
     }
 
-    fn select_event(&mut self, bar: u32, window: &mut Window, cx: &mut Context<Self>) {
-        self.selected_event_bar = Some(bar);
+    fn deselect_markers(&mut self) {
+        self.selected_event_bar = None;
         self.selected_section = None;
+        self.selected_chord = None;
+    }
+
+    fn select_event(&mut self, bar: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.deselect_markers();
+        self.selected_event_bar = Some(bar);
         let bpm = self.tempo.tempo_at_bar(bar as i64);
         let sig = self.tempo.signature_at_bar(bar as i64);
         let bpm_text = if bpm.fract() == 0.0 {
@@ -1566,18 +1684,356 @@ impl DawView {
     }
 
     fn delete_selected_event(&mut self, cx: &mut Context<Self>) {
-        if let Some(bar) = self.selected_event_bar.take() {
+        // The marker at bar 1 cannot be removed.
+        if let Some(bar) = self.selected_event_bar.filter(|bar| *bar > 0) {
+            self.selected_event_bar = None;
             self.tempo.remove_events_at(bar);
             self.save_tempo();
             cx.notify();
         }
     }
 
-    fn set_downbeat_at_playhead(&mut self, cx: &mut Context<Self>) {
+    /// T: the selected marker, or else the one in effect at the playhead, ready for typing a
+    /// time signature. With `add` (Shift+T), a new marker on the bar line nearest to the
+    /// playhead.
+    fn event_at_playhead(&mut self, add: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.track.is_none() {
+            return;
+        }
+        let pos = self.backend.transport.position_s();
+        if add {
+            self.add_event_at(pos, window, cx);
+        } else if self.selected_event_bar.is_none() {
+            let at = self.tempo.bar_at(pos).floor().max(0.0) as u32;
+            let bar = self
+                .tempo
+                .event_bars()
+                .into_iter()
+                .rev()
+                .find(|bar| *bar <= at)
+                .unwrap_or(0);
+            self.select_event(bar, window, cx);
+        }
+        self.signature_input.focus_handle(cx).focus(window, cx);
+    }
+
+    /// Delete / Backspace: removes the selected marker, whichever lane it is in.
+    fn delete_selected_marker(&mut self, cx: &mut Context<Self>) {
+        if self.selected_event_bar.is_some() {
+            self.delete_selected_event(cx);
+        } else if self.selected_section.is_some() {
+            self.delete_selected_section(cx);
+        } else if self.selected_chord.is_some() {
+            self.delete_selected_chord(cx);
+        }
+    }
+
+    /// Alt+Left / Alt+Right: moves the selected marker, a section or chord by one beat and a
+    /// tempo / time signature marker by one bar. With `resize` (and Shift) the end of the
+    /// section or chord moves instead.
+    fn nudge_selected(&mut self, direction: i64, resize: bool, cx: &mut Context<Self>) {
+        if let Some(bar) = self.selected_event_bar {
+            let to = bar as i64 + direction;
+            if resize {
+                return;
+            }
+            if bar == 0 {
+                // The marker at bar 1 takes the grid with it: bar 1 starts a beat earlier or
+                // later.
+                let start = self.tempo.first_downbeat_s();
+                self.tempo
+                    .set_first_downbeat(self.tempo.step_beats(start, direction));
+            } else if to >= 1 && self.tempo.move_events(bar, to as u32) {
+                self.selected_event_bar = Some(to as u32);
+            } else {
+                return;
+            }
+            self.save_tempo();
+            cx.notify();
+            return;
+        }
+        let marker = match (self.selected_section, self.selected_chord) {
+            (Some(id), _) => Marker::Section(id),
+            (_, Some(id)) => Marker::Chord(id),
+            _ => return,
+        };
+        let Some((start, end)) = self.marker_span(marker) else {
+            return;
+        };
+        let (new_start, new_end) = if resize {
+            let new_end = self.tempo.step_beats(end, direction).min(self.duration_s);
+            (start, new_end)
+        } else {
+            let len = end - start;
+            let new_start = self
+                .tempo
+                .step_beats(start, direction)
+                .clamp(0.0, (self.duration_s - len).max(0.0));
+            (new_start, new_start + len)
+        };
+        if new_end - new_start < MIN_MARKER_S || (new_start, new_end) == (start, end) {
+            return;
+        }
+        self.set_marker_span(marker, new_start, new_end);
+        self.save_marker(marker);
+        if matches!(marker, Marker::Section(_)) {
+            self.set_selection(Some((new_start, new_end)));
+        }
+        cx.notify();
+    }
+
+    // ---- sections and chords as blocks -------------------------------------------------------
+
+    fn marker_span(&self, marker: Marker) -> Option<(f64, f64)> {
+        match marker {
+            Marker::Section(id) => self
+                .sections
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| (s.start_s, s.end_s)),
+            Marker::Chord(id) => self
+                .chords
+                .iter()
+                .find(|c| c.id == id)
+                .map(|c| (c.start_s, c.end_s)),
+        }
+    }
+
+    /// Moves a block on screen; [`Self::save_marker`] stores it.
+    fn set_marker_span(&mut self, marker: Marker, start_s: f64, end_s: f64) {
+        match marker {
+            Marker::Section(id) => {
+                if let Some(s) = self.sections.iter_mut().find(|s| s.id == id) {
+                    (s.start_s, s.end_s) = (start_s, end_s);
+                }
+            }
+            Marker::Chord(id) => {
+                if let Some(c) = self.chords.iter_mut().find(|c| c.id == id) {
+                    (c.start_s, c.end_s) = (start_s, end_s);
+                }
+            }
+        }
+    }
+
+    /// Stores a section or chord after an edit.
+    fn save_marker(&mut self, marker: Marker) {
+        match marker {
+            Marker::Section(id) => {
+                if let Some(section) = self.sections.iter().find(|s| s.id == id)
+                    && let Err(e) = self.backend.store.update_section(section)
+                {
+                    eprintln!("could not save section: {e:#}");
+                }
+                self.sections
+                    .sort_by(|a, b| a.start_s.total_cmp(&b.start_s));
+            }
+            Marker::Chord(id) => {
+                if let Some(chord) = self.chords.iter().find(|c| c.id == id).cloned() {
+                    self.put_chord(Some(id), chord.start_s, chord.end_s, &chord.label);
+                }
+            }
+        }
+    }
+
+    // ---- chords ---------------------------------------------------------------------------
+
+    /// Stores a chord of the user's and reads the chords again, since the chord cuts into
+    /// whatever lay under it. Returns the chord's id.
+    fn put_chord(&mut self, id: Option<i64>, start_s: f64, end_s: f64, label: &str) -> Option<i64> {
+        let track_id = self.track.as_ref()?.id;
+        let store = &self.backend.store;
+        let id = match store.put_chord(track_id, id, start_s, end_s, label) {
+            Ok(id) => Some(id),
+            Err(e) => {
+                eprintln!("could not save chord: {e:#}");
+                None
+            }
+        };
+        self.chords = store.chords(track_id).unwrap_or_default();
+        id
+    }
+
+    fn select_chord(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(chord) = self.chords.iter().find(|c| c.id == id) else {
+            return;
+        };
+        // A chord without a name yet shows an empty field to type into.
+        let text = if chord.label == UNNAMED_CHORD {
+            String::new()
+        } else {
+            chord.label.clone()
+        };
+        self.deselect_markers();
+        self.selected_chord = Some(id);
+        self.chord_input
+            .update(cx, |input, cx| input.set_value(text, window, cx));
+        cx.notify();
+    }
+
+    fn set_selected_chord_label(&mut self, label: &str, cx: &mut Context<Self>) {
+        let Some(id) = self.selected_chord else {
+            return;
+        };
+        let label: String = label.trim().chars().take(16).collect();
+        if let Some(chord) = self.chords.iter().find(|c| c.id == id).cloned()
+            && !label.is_empty()
+            && chord.label != label
+        {
+            self.put_chord(Some(id), chord.start_s, chord.end_s, &label);
+            cx.notify();
+        }
+    }
+
+    fn commit_chord_label(&mut self, cx: &mut Context<Self>) {
+        let label = self.chord_input.read(cx).value().to_string();
+        self.set_selected_chord_label(&label, cx);
+    }
+
+    /// Adds a chord that starts on the beat at (or before) `t` and selects it for naming.
+    /// Inside a chord, the new one takes the rest of it; on empty lane it lasts to the end of
+    /// the bar or to the next chord. A chord that starts on that very beat is selected instead.
+    fn add_chord_at(&mut self, t: f64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.track.is_none() {
+            return;
+        }
+        let pos = self.tempo.position_at(t.clamp(0.0, self.duration_s));
+        let start = self
+            .tempo
+            .time_of(Position {
+                bar: pos.bar,
+                beat: (pos.beat + 1e-6).floor(),
+            })
+            .max(0.0);
+        let id = if let Some(c) = self
+            .chords
+            .iter()
+            .find(|c| (c.start_s - start).abs() < 1e-3)
+        {
+            Some(c.id)
+        } else {
+            let inside = self
+                .chords
+                .iter()
+                .find(|c| c.start_s < start && c.end_s > start + MIN_MARKER_S);
+            let (end, label) = match inside {
+                Some(c) => (c.end_s, c.label.clone()),
+                None => {
+                    let bar_end = self.tempo.time_of_bar((pos.bar + 1) as f64);
+                    let next = self
+                        .chords
+                        .iter()
+                        .map(|c| c.start_s)
+                        .find(|s| *s > start + MIN_MARKER_S)
+                        .unwrap_or(f64::INFINITY);
+                    (
+                        bar_end.min(next).min(self.duration_s),
+                        UNNAMED_CHORD.to_string(),
+                    )
+                }
+            };
+            if end - start < MIN_MARKER_S {
+                return;
+            }
+            let id = self.put_chord(None, start, end, &label);
+            if let Some(id) = id {
+                self.select_chord(id, window, cx);
+                // The field starts empty: what is typed replaces the name.
+                self.chord_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+            }
+            id
+        };
+        if let Some(id) = id {
+            if self.selected_chord != Some(id) {
+                self.select_chord(id, window, cx);
+            }
+            self.chord_input.focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// C: the selected chord, or else the one at the playhead, ready for typing its name; a
+    /// new one if there is none. With `add` (Shift+C), a new chord that starts at the playhead.
+    fn chord_at_playhead(&mut self, add: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let pos = self.backend.transport.position_s();
+        let under = self.selected_chord.or_else(|| {
+            self.chords
+                .iter()
+                .find(|c| c.start_s <= pos && pos < c.end_s)
+                .map(|c| c.id)
+        });
+        match under {
+            Some(id) if !add => {
+                self.select_chord(id, window, cx);
+                self.chord_input.focus_handle(cx).focus(window, cx);
+            }
+            _ => self.add_chord_at(pos, window, cx),
+        }
+    }
+
+    fn delete_selected_chord(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.selected_chord.take() {
+            self.chords.retain(|c| c.id != id);
+            if let Err(e) = self.backend.store.delete_chord(id) {
+                eprintln!("could not delete chord: {e:#}");
+            }
+            cx.notify();
+        }
+    }
+
+    fn on_chord_mouse_down(
+        &mut self,
+        id: i64,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        self.focus.focus(window, cx);
+        let x = self.lane_x(event.position);
+        if event.click_count >= 2 {
+            self.add_chord_at(self.time_at(x), window, cx);
+            return;
+        }
+        let Some((start, end)) = self.marker_span(Marker::Chord(id)) else {
+            return;
+        };
+        self.select_chord(id, window, cx);
+        self.drag = Some(self.block_drag(Marker::Chord(id), start, end, x));
+    }
+
+    /// What pressing the mouse on a section or chord at lane position `x` starts: resizing at
+    /// an edge, moving anywhere else.
+    fn block_drag(&self, marker: Marker, start_s: f64, end_s: f64, x: f32) -> Drag {
+        let xs = ((start_s - self.scroll_s) * self.pps) as f32;
+        let xe = ((end_s - self.scroll_s) * self.pps) as f32;
+        let wide_enough = xe - xs > EDGE_GRAB_PX * 3.0;
+        if wide_enough && ((x - xs).abs() <= EDGE_GRAB_PX || (x - xe).abs() <= EDGE_GRAB_PX) {
+            Drag::Edge {
+                marker,
+                start_edge: (x - xs).abs() <= EDGE_GRAB_PX,
+                moved: false,
+            }
+        } else {
+            Drag::Move {
+                marker,
+                grab_s: self.time_at(x) - start_s,
+                anchor_x: x,
+                moved: false,
+            }
+        }
+    }
+
+    /// B: bar 1 starts at the playhead. Selects the marker at bar 1, which shows where that
+    /// is and can be dragged or moved by beats from there.
+    fn set_downbeat_at_playhead(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.state, LoadState::Ready) {
+            return;
+        }
         self.tempo
             .set_first_downbeat(self.backend.transport.position_s());
         self.save_tempo();
-        cx.notify();
+        self.select_event(0, window, cx);
     }
 
     // ---- sections -------------------------------------------------------------------------
@@ -1586,8 +2042,8 @@ impl DawView {
         let Some(section) = self.sections.iter().find(|s| s.id == id).cloned() else {
             return;
         };
+        self.deselect_markers();
         self.selected_section = Some(id);
-        self.selected_event_bar = None;
         self.set_selection(Some((section.start_s, section.end_s)));
         self.section_input.update(cx, |input, cx| {
             input.set_value(section.name.clone(), window, cx)
@@ -1638,6 +2094,68 @@ impl DawView {
         }
     }
 
+    /// S: the selected section, or else the one at the playhead, ready for typing its name.
+    /// With `add` (Shift+S), or
+    /// where there is none: a new section, made from the selected time range if there is one,
+    /// otherwise starting on the bar line nearest to the playhead. That cuts a section it
+    /// starts in short and takes the rest of it.
+    fn section_at_playhead(&mut self, add: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.track.is_none() {
+            return;
+        }
+        let known: Vec<i64> = self.sections.iter().map(|s| s.id).collect();
+        let pos = self.backend.transport.position_s();
+        let under = |t: f64| {
+            self.sections
+                .iter()
+                .find(|s| s.start_s <= t && t < s.end_s)
+                .map(|s| s.id)
+        };
+        if self.selected_section.is_some() && !add {
+            // Its name is in the field already.
+        } else if let Some(id) = under(pos).filter(|_| !add) {
+            self.select_section(id, window, cx);
+        } else if let Some((a, b)) = self.selection.filter(|_| self.selected_section.is_none()) {
+            self.set_selection(None);
+            self.create_section(a, b, window, cx);
+        } else {
+            let bar = self.tempo.nearest_bar(pos);
+            let start = self
+                .tempo
+                .time_of_bar(bar as f64)
+                .clamp(0.0, self.duration_s);
+            let cut = self
+                .sections
+                .iter()
+                .position(|s| s.start_s + MIN_MARKER_S < start && start + MIN_MARKER_S < s.end_s);
+            let end = match cut {
+                Some(i) => {
+                    let end = self.sections[i].end_s;
+                    self.sections[i].end_s = start;
+                    self.save_marker(Marker::Section(self.sections[i].id));
+                    end
+                }
+                None => self
+                    .sections
+                    .iter()
+                    .map(|s| s.start_s)
+                    .find(|s| *s > start + MIN_MARKER_S)
+                    .unwrap_or(self.duration_s),
+            };
+            if end - start < MIN_MARKER_S {
+                return;
+            }
+            self.create_section(start, end, window, cx);
+        }
+        // A new section has a name made up for it: the field starts empty, so that what is
+        // typed replaces it.
+        if self.selected_section.is_some_and(|id| !known.contains(&id)) {
+            self.section_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.section_input.focus_handle(cx).focus(window, cx);
+    }
+
     fn delete_selected_section(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self.selected_section.take() {
             self.sections.retain(|s| s.id != id);
@@ -1681,26 +2199,15 @@ impl DawView {
             return;
         };
         let x = self.lane_x(event.position);
-        let xs = ((section.start_s - self.scroll_s) * self.pps) as f32;
-        let xe = ((section.end_s - self.scroll_s) * self.pps) as f32;
-        let wide_enough = xe - xs > EDGE_GRAB_PX * 3.0;
-        let section_start = section.start_s;
+        let (start, end) = (section.start_s, section.end_s);
         self.select_section(id, window, cx);
-        if wide_enough && (x - xs).abs() <= EDGE_GRAB_PX {
-            self.drag = Some(Drag::SectionEdge {
-                id,
-                start_edge: true,
-            });
-        } else if wide_enough && (x - xe).abs() <= EDGE_GRAB_PX {
-            self.drag = Some(Drag::SectionEdge {
-                id,
-                start_edge: false,
-            });
-        } else if self.backend.transport.is_playing() {
+        let drag = self.block_drag(Marker::Section(id), start, end, x);
+        if matches!(drag, Drag::Move { .. }) && self.backend.transport.is_playing() {
             // Choosing a section while the song plays jumps to it; grabbing an edge to resize
             // it does not.
-            self.backend.transport.seek(section_start);
+            self.backend.transport.seek(start);
         }
+        self.drag = Some(drag);
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -1713,35 +2220,112 @@ impl DawView {
             return;
         }
         let x = self.lane_x(event.position);
-        let t = self.snapped(self.time_at(x), &event.modifiers);
-        match self.drag.as_mut() {
-            Some(Drag::Range {
+        let raw = self.time_at(x);
+        let Some(mut drag) = self.drag else { return };
+        let started = |moved: bool, anchor_x: f32| moved || (x - anchor_x).abs() >= DRAG_START_PX;
+        match &mut drag {
+            Drag::Range {
                 anchor_x,
                 anchor_s,
                 moved,
                 ..
-            }) => {
-                if !*moved && (x - *anchor_x).abs() < 4.0 {
+            } => {
+                if !started(*moved, *anchor_x) {
                     return;
                 }
                 *moved = true;
+                let t = self.snapped(raw, &event.modifiers);
                 let (a, b) = (anchor_s.min(t), anchor_s.max(t));
                 self.selected_section = None;
                 self.selection = Some((a, b));
             }
-            Some(Drag::SectionEdge { id, start_edge }) => {
-                let (id, start_edge) = (*id, *start_edge);
-                if let Some(section) = self.sections.iter_mut().find(|s| s.id == id) {
-                    if start_edge {
-                        section.start_s = t.min(section.end_s - 0.05);
+            Drag::Edge {
+                marker,
+                start_edge,
+                moved,
+            } => {
+                let t = self.snapped(raw, &event.modifiers);
+                if let Some((start, end)) = self.marker_span(*marker) {
+                    let span = if *start_edge {
+                        (t.min(end - MIN_MARKER_S), end)
                     } else {
-                        section.end_s = t.max(section.start_s + 0.05);
+                        (start, t.max(start + MIN_MARKER_S))
+                    };
+                    *moved |= span != (start, end);
+                    self.set_marker_span(*marker, span.0, span.1);
+                    if matches!(marker, Marker::Section(_)) {
+                        self.selection = Some(span);
                     }
-                    self.selection = Some((section.start_s, section.end_s));
                 }
             }
-            None => {}
+            Drag::Move {
+                marker,
+                grab_s,
+                anchor_x,
+                moved,
+            } => {
+                if !started(*moved, *anchor_x) {
+                    return;
+                }
+                if let Some((start, end)) = self.marker_span(*marker) {
+                    let len = end - start;
+                    // The start of the block snaps; its length stays.
+                    let new_start = self
+                        .snapped(raw - *grab_s, &event.modifiers)
+                        .min((self.duration_s - len).max(0.0));
+                    *moved |= new_start != start;
+                    self.set_marker_span(*marker, new_start, new_start + len);
+                    if matches!(marker, Marker::Section(_)) {
+                        self.selection = Some((new_start, new_start + len));
+                    }
+                }
+            }
+            Drag::Downbeat {
+                origin_s,
+                grab_s,
+                anchor_x,
+                moved,
+            } => {
+                if !started(*moved, *anchor_x) {
+                    return;
+                }
+                // Snapping to the grid as it was moves bar 1 by whole beats (or bars, zoomed
+                // out), which is what a grid that starts on the wrong beat needs; Shift
+                // places it freely.
+                let t = raw - *grab_s;
+                let t = if event.modifiers.shift {
+                    t
+                } else {
+                    let mut before = self.tempo.clone();
+                    before.set_first_downbeat(*origin_s);
+                    before.snap(t, self.pps, MIN_GRID_PX)
+                };
+                if t != self.tempo.first_downbeat_s() {
+                    self.tempo.set_first_downbeat(t);
+                    *moved = true;
+                }
+            }
+            Drag::Event {
+                bar,
+                anchor_x,
+                moved,
+            } => {
+                if !started(*moved, *anchor_x) {
+                    return;
+                }
+                // The bar lines up to the pointer are those of the map without this marker,
+                // wherever the marker is dropped.
+                let mut without = self.tempo.clone();
+                without.remove_events_at(*bar);
+                let target = without.nearest_bar(raw);
+                if target != *bar && self.tempo.move_events(*bar, target) {
+                    *bar = target;
+                    *moved = true;
+                    self.selected_event_bar = Some(target);
+                }
+            }
         }
+        self.drag = Some(drag);
         cx.notify();
     }
 
@@ -1761,6 +2345,7 @@ impl DawView {
                         .time_at(self.lane_x(event.position))
                         .clamp(0.0, self.duration_s);
                     self.selected_section = None;
+                    self.selected_chord = None;
                     self.set_selection(None);
                     self.backend.transport.seek(t);
                 }
@@ -1780,16 +2365,27 @@ impl DawView {
                     self.set_selection(range);
                 }
             }
-            Some(Drag::SectionEdge { id, .. }) => {
-                if let Some(section) = self.sections.iter().find(|s| s.id == id) {
-                    if let Err(e) = self.backend.store.update_section(section) {
-                        eprintln!("could not save section: {e:#}");
-                    }
-                    let range = (section.start_s, section.end_s);
-                    self.set_selection(Some(range));
+            Some(Drag::Edge { marker, moved, .. } | Drag::Move { marker, moved, .. }) => {
+                if moved {
+                    self.save_marker(marker);
                 }
-                self.sections
-                    .sort_by(|a, b| a.start_s.total_cmp(&b.start_s));
+                match marker {
+                    Marker::Section(_) => self.set_selection(self.marker_span(marker)),
+                    // A click on a chord also puts the playhead there, as a click anywhere
+                    // else in the lane does.
+                    Marker::Chord(_) if !moved => {
+                        let t = self
+                            .time_at(self.lane_x(event.position))
+                            .clamp(0.0, self.duration_s);
+                        self.backend.transport.seek(t);
+                    }
+                    Marker::Chord(_) => {}
+                }
+            }
+            Some(Drag::Event { moved, .. } | Drag::Downbeat { moved, .. }) => {
+                if moved {
+                    self.save_tempo();
+                }
             }
             None => return,
         }
@@ -1988,9 +2584,27 @@ impl DawView {
                         .text_color(if selected { primary_fg } else { fg })
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                            cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
+                                this.focus.focus(window, cx);
                                 this.select_event(bar, window, cx);
+                                let x = this.lane_x(e.position);
+                                this.drag = Some(if bar > 0 {
+                                    Drag::Event {
+                                        bar,
+                                        anchor_x: x,
+                                        moved: false,
+                                    }
+                                } else {
+                                    // The marker at bar 1 is where bar 1 starts.
+                                    let origin_s = this.tempo.first_downbeat_s();
+                                    Drag::Downbeat {
+                                        origin_s,
+                                        grab_s: this.time_at(x) - origin_s,
+                                        anchor_x: x,
+                                        moved: false,
+                                    }
+                                });
                             }),
                         )
                         .child(parts.join("  ")),
@@ -2120,9 +2734,9 @@ impl DawView {
 
     fn render_chords_lane(&self, paint: &LanePaint, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (border, fg) = (theme.border, theme.foreground);
+        let (border, fg, muted_fg) = (theme.border, theme.foreground, theme.muted_foreground);
         let width = self.lane_width();
-        let blocks: Vec<_> = self
+        let blocks: Vec<AnyElement> = self
             .chords
             .iter()
             .filter_map(|c| {
@@ -2130,7 +2744,8 @@ impl DawView {
                 if x1 < 0.0 || x0 > width || x1 - x0 < 1.0 {
                     return None;
                 }
-                let color = chord_color(&c.label);
+                // "No chord" and chords without a known root have no colour of their own.
+                let color = chord_color(&c.label).unwrap_or(muted_fg);
                 // Zoomed out, chords are too narrow to name: a quiet strip of colour instead of
                 // a row of tiny boxes.
                 if x1 - x0 < MIN_CHORD_LABEL_PX {
@@ -2141,10 +2756,14 @@ impl DawView {
                             .bottom(px(4.0))
                             .w(px(x1 - x0))
                             .h(px(4.0))
-                            .bg(color.opacity(0.45)),
+                            .bg(color.opacity(0.45))
+                            .into_any_element(),
                     );
                 }
+                let id = c.id;
+                let selected = self.selected_chord == Some(id);
                 let block = div()
+                    .id(("chord", id as usize))
                     .absolute()
                     .left(px(x0))
                     .top(px(3.0))
@@ -2152,12 +2771,20 @@ impl DawView {
                     .h(px(CHORD_H - 7.0))
                     .overflow_hidden()
                     .rounded_sm()
-                    .bg(color.opacity(0.28))
+                    .bg(color.opacity(if selected { 0.6 } else { 0.28 }))
+                    .when(selected, |d| d.border_1().border_color(fg))
                     .text_xs()
                     .text_color(fg)
                     .h_flex()
-                    .px_1();
-                Some(block.child(c.label.clone()))
+                    .px_1()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                            this.on_chord_mouse_down(id, e, window, cx)
+                        }),
+                    );
+                Some(block.child(c.label.clone()).into_any_element())
             })
             .collect();
         let p = paint.clone();
@@ -2176,7 +2803,13 @@ impl DawView {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, e: &MouseDownEvent, w, cx| {
-                            this.begin_range_drag(e, false, w, cx)
+                            if e.click_count >= 2 {
+                                this.focus.focus(w, cx);
+                                let t = this.time_at(this.lane_x(e.position));
+                                this.add_chord_at(t, w, cx);
+                            } else {
+                                this.begin_range_drag(e, false, w, cx)
+                            }
                         }),
                     )
                     .child(
@@ -2803,6 +3436,36 @@ impl DawView {
             .child(lane)
     }
 
+    /// The folder with the stem files of the song as it is shown (this model's separation),
+    /// or why there is none to open.
+    fn stems_folder(&self) -> Result<std::path::PathBuf, &'static str> {
+        let track = self.track.as_ref().ok_or("No song is open")?;
+        let separation = self
+            .backend
+            .store
+            .separation(track.id, Some(&self.model))
+            .ok()
+            .flatten()
+            .ok_or("This song has no stems yet: separate it first")?;
+        let paths: Vec<_> = separation.stems.into_iter().map(|s| s.path).collect();
+        stemsep_core::stem_layout::folder_to_open(&paths)
+            .ok_or("The folder with this song's stems is missing")
+    }
+
+    /// Opens the stems of the song in the system's file manager.
+    fn show_stems_folder(&mut self, cx: &mut Context<Self>) {
+        match self.stems_folder() {
+            Ok(dir) => {
+                // For checking without a desktop: the headless session has no file manager.
+                if std::env::var_os("STEMSEP_LOG_OPENED").is_some() {
+                    eprintln!("opening {}", dir.display());
+                }
+                cx.open_with_system(&dir);
+            }
+            Err(why) => eprintln!("stems folder: {why}"),
+        }
+    }
+
     fn render_transport(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (border, muted_fg) = (theme.border, theme.muted_foreground);
@@ -2922,7 +3585,7 @@ impl DawView {
         // is derived from the song (stems, analysis), which lives in a dialog.
         if let Some(track) = &self.track {
             let separation = self.backend.jobs.find(&Backend::separation_key(track.id));
-            let analysis = self.backend.jobs.find(&Backend::analysis_key(track.id));
+            let analysis = self.backend.analysis_summary(track.id);
             let percent = |j: &stemsep_core::jobs::JobSnapshot| {
                 j.fraction()
                     .map(|f| format!(" {:.0}%", f * 100.0))
@@ -2942,7 +3605,7 @@ impl DawView {
                         Some((format!("Separating…{}", percent(j)), muted_fg))
                     }
                     (_, Some(j)) if j.is_active() => {
-                        Some((format!("Analysing…{}", percent(j)), muted_fg))
+                        Some((format!("Analysing… {:.0}%", j.fraction * 100.0), muted_fg))
                     }
                     (Some(j), _) if j.status == JobStatus::Failed && !self.reload_on_done => {
                         Some(("Separation failed".to_string(), theme.danger))
@@ -2960,6 +3623,22 @@ impl DawView {
                     .text_color(color)
                     .child(text)
             }));
+            let folder = self.stems_folder();
+            bar = bar.child(
+                Button::new("stems-folder")
+                    .small()
+                    .label("Stems folder")
+                    .tooltip(match &folder {
+                        Ok(dir) => format!(
+                            "Open {} in the file manager ({})",
+                            dir.display(),
+                            crate::shortcut("Shift+R")
+                        ),
+                        Err(why) => why.to_string(),
+                    })
+                    .disabled(folder.is_err())
+                    .on_click(cx.listener(|this, _, _, cx| this.show_stems_folder(cx))),
+            );
             bar = bar.child(
                 Button::new("stems-dialog")
                     .small()
@@ -2974,50 +3653,77 @@ impl DawView {
             );
         }
 
-        // Inspector for the selected tempo event / section.
-        if let Some(event_bar) = self.selected_event_bar {
-            bar = bar
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(muted_fg)
-                        .child(format!("Bar {}", event_bar + 1)),
-                )
-                .child(div().w(px(76.0)).child(Input::new(&self.bpm_input).small()))
-                .child(
-                    div()
-                        .w(px(64.0))
-                        .child(Input::new(&self.signature_input).small()),
-                )
-                .child(
-                    Button::new("delete-event")
-                        .small()
-                        .label("Delete")
-                        .disabled(event_bar == 0)
-                        .on_click(cx.listener(|this, _, _, cx| this.delete_selected_event(cx))),
-                );
-        } else if self.selected_section.is_some() {
-            bar = bar
-                .child(
-                    div()
-                        .w(px(180.0))
-                        .child(Input::new(&self.section_input).small()),
-                )
-                .child(
-                    Button::new("delete-section")
-                        .small()
-                        .label("Delete")
-                        .on_click(cx.listener(|this, _, _, cx| this.delete_selected_section(cx))),
-                );
-        }
-        bar.child(
-            Button::new("downbeat")
+        bar.children(self.render_inspector(cx))
+    }
+
+    /// The fields and buttons for the selected tempo / time signature marker, section or
+    /// chord, shown in the transport bar.
+    fn render_inspector(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let muted_fg = cx.theme().muted_foreground;
+        let label = |text: String| {
+            div()
+                .text_xs()
+                .text_color(muted_fg)
+                .child(text)
+                .into_any_element()
+        };
+        let field = |input: &Entity<InputState>, width: f32| {
+            div()
+                .w(px(width))
+                .child(Input::new(input).small())
+                .into_any_element()
+        };
+        let delete = |id: &'static str| {
+            Button::new(id)
                 .small()
-                .label("Set bar 1 here")
-                .tooltip("Bar 1 starts at the playhead")
-                .disabled(!ready)
-                .on_click(cx.listener(|this, _, _, cx| this.set_downbeat_at_playhead(cx))),
-        )
+                .label("Delete")
+                .tooltip("Delete or Backspace")
+        };
+        if let Some(event_bar) = self.selected_event_bar {
+            // Where bar 1 starts is set with its marker; say how, since nothing else does.
+            let name = if event_bar == 0 {
+                "Bar 1 (drag it, or B at the playhead)".to_string()
+            } else {
+                format!("Bar {}", event_bar + 1)
+            };
+            vec![
+                label(name),
+                field(&self.bpm_input, 76.0),
+                field(&self.signature_input, 64.0),
+                delete("delete-event")
+                    .disabled(event_bar == 0)
+                    .on_click(cx.listener(|this, _, _, cx| this.delete_selected_event(cx)))
+                    .into_any_element(),
+            ]
+        } else if self.selected_section.is_some() {
+            vec![
+                field(&self.section_input, 180.0),
+                delete("delete-section")
+                    .on_click(cx.listener(|this, _, _, cx| this.delete_selected_section(cx)))
+                    .into_any_element(),
+            ]
+        } else if self.selected_chord.is_some() {
+            vec![
+                label("Chord".to_string()),
+                field(&self.chord_input, 84.0),
+                Button::new("no-chord")
+                    .small()
+                    .label("No chord")
+                    .tooltip("Names the chord N.C.: nothing is played here")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_selected_chord_label(NO_CHORD, cx);
+                        if let Some(id) = this.selected_chord {
+                            this.select_chord(id, window, cx);
+                        }
+                    }))
+                    .into_any_element(),
+                delete("delete-chord")
+                    .on_click(cx.listener(|this, _, _, cx| this.delete_selected_chord(cx)))
+                    .into_any_element(),
+            ]
+        } else {
+            Vec::new()
+        }
     }
 
     fn render_placeholder(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -3045,10 +3751,12 @@ impl DawView {
                 let job = self.backend.jobs.find(&Backend::separation_key(track.id));
                 match job {
                     Some(j) if j.is_active() => {
-                        let mut status = if j.status == JobStatus::Queued {
+                        let mut status = if j.status != JobStatus::Queued {
+                            j.message.clone()
+                        } else if j.waiting_on.is_empty() {
                             "Waiting for other songs…".to_string()
                         } else {
-                            j.message.clone()
+                            format!("Waiting for: {}", j.waiting_on.join(", "))
                         };
                         if let Some(eta) = j.eta {
                             status = format!("{status} — about {} left", format_eta(eta));
@@ -3059,6 +3767,17 @@ impl DawView {
                                     Progress::new("separation-progress")
                                         .value(j.fraction().unwrap_or(0.0) * 100.0),
                                 ),
+                            )
+                            .child(
+                                Button::new("cancel-separation")
+                                    .small()
+                                    .label("Cancel")
+                                    .disabled(j.cancelling)
+                                    .tooltip("Cancels the separation and what waits for it")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.backend.jobs.cancel(j.id);
+                                        cx.notify();
+                                    })),
                             )
                             .into_any_element()
                     }
@@ -3093,21 +3812,34 @@ impl DawView {
     }
 }
 
-/// One colour per chord root, minor chords a little darker.
-fn chord_color(label: &str) -> Hsla {
-    const ROOTS: [&str; 12] = [
-        "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B",
-    ];
-    let minor = label.ends_with('m');
-    let root = label.trim_end_matches('m');
-    let index = ROOTS.iter().position(|r| *r == root).unwrap_or(0);
+/// One colour per chord root, minor chords a little darker. `None` for a label that does not
+/// start with a note name ("N.C.", "?").
+fn chord_color(label: &str) -> Option<Hsla> {
+    let mut chars = label.chars();
+    let mut index: i32 = match chars.next()? {
+        'C' => 0,
+        'D' => 2,
+        'E' => 4,
+        'F' => 5,
+        'G' => 7,
+        'A' => 9,
+        'B' => 11,
+        _ => return None,
+    };
+    let mut quality = chars.as_str();
+    match chars.next() {
+        Some('#' | '♯') => (index, quality) = (index + 1, chars.as_str()),
+        Some('b' | '♭') => (index, quality) = (index - 1, chars.as_str()),
+        _ => {}
+    }
+    let minor = quality.starts_with('m') && !quality.starts_with("maj");
     // Step through the circle of fifths so that related chords get neighbouring hues.
-    hsla(
-        (index * 7 % 12) as f32 / 12.0,
+    Some(hsla(
+        (index.rem_euclid(12) * 7 % 12) as f32 / 12.0,
         0.6,
         if minor { 0.45 } else { 0.6 },
         1.0,
-    )
+    ))
 }
 
 fn capitalize(s: &str) -> String {
@@ -3159,9 +3891,7 @@ impl Render for DawView {
                 .child(self.render_ruler(&paint, cx))
                 .child(self.render_tempo_lane(&paint, cx))
                 .child(self.render_sections_lane(&paint, cx));
-            if !self.chords.is_empty() {
-                timeline = timeline.child(self.render_chords_lane(&paint, cx));
-            }
+            timeline = timeline.child(self.render_chords_lane(&paint, cx));
         }
         if ready {
             for i in 0..self.stems.len() {

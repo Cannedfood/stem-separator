@@ -8,6 +8,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::tempo::{SignatureEvent, TempoEvent, TempoMap};
 
+mod analysis_steps;
+
 const MIGRATIONS: &[&str] = &[
     // 1
     "
@@ -79,7 +81,8 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX sections_track ON sections(track_id);
     ",
-    // 2: results of the automatic analysis
+    // 2: results of the automatic analysis. (`sections.auto` once told detected sections
+    // from the user's; it is no longer read or written.)
     "
     ALTER TABLE sections ADD COLUMN auto INTEGER NOT NULL DEFAULT 0;
 
@@ -235,12 +238,18 @@ pub struct Analysis {
     pub bpm: Option<f64>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Chord {
+    /// Row id; ignored when the chords of an analysis run are stored.
+    pub id: i64,
     pub start_s: f64,
     pub end_s: f64,
+    /// Free text, such as `Am` or `F#`; [`NO_CHORD`] where the user says there is none.
     pub label: String,
 }
+
+/// Label of a chord the user put where nothing should be detected.
+pub const NO_CHORD: &str = "N.C.";
 
 /// A stretch of time in which a stem plays.
 #[derive(Clone, Debug, PartialEq)]
@@ -520,6 +529,35 @@ impl Store {
         Ok(id)
     }
 
+    /// Every stem file the library knows, as `(stem id, track id, path)`.
+    pub fn stem_files(&self) -> Result<Vec<(i64, i64, PathBuf)>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT stems.id, separations.track_id, stems.path FROM stems
+             JOIN separations ON separations.id = stems.separation_id ORDER BY stems.id",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, PathBuf::from(r.get::<_, String>(2)?)))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Points stems at where their files are now: `(stem id, path)`. All or nothing.
+    pub fn set_stem_paths(&self, paths: &[(i64, PathBuf)]) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        for (id, path) in paths {
+            tx.execute(
+                "UPDATE stems SET path = ?2 WHERE id = ?1",
+                params![id, path.to_string_lossy()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// The most recent finished separation of a track.
     pub fn separation_for_track(&self, track_id: i64) -> Result<Option<Separation>> {
         self.separation(track_id, None)
@@ -707,11 +745,10 @@ impl Store {
         })
     }
 
-    /// Saves an edited section. A detected section becomes the user's own by this, so a later
-    /// analysis leaves it alone.
+    /// Saves an edited section.
     pub fn update_section(&self, s: &Section) -> Result<()> {
         self.conn.lock().execute(
-            "UPDATE sections SET name = ?2, start_s = ?3, end_s = ?4, color = ?5, auto = 0 WHERE id = ?1",
+            "UPDATE sections SET name = ?2, start_s = ?3, end_s = ?4, color = ?5 WHERE id = ?1",
             params![s.id, s.name, s.start_s, s.end_s, s.color],
         )?;
         Ok(())
@@ -724,30 +761,21 @@ impl Store {
         Ok(())
     }
 
-    /// Replaces the detected sections of a track. Sections the user made or edited are kept;
-    /// if there are any, nothing is added (returns `false`), so the two never overlap.
-    pub fn replace_auto_sections(&self, track_id: i64, sections: &[AutoSection]) -> Result<bool> {
+    /// Replaces all sections of a track with the given ones. Nothing records where a
+    /// section came from: whoever calls this decides that the song's sections may go (the
+    /// analysis does so for a song without sections, or when asked to overwrite them).
+    pub fn replace_sections(&self, track_id: i64, sections: &[AutoSection]) -> Result<()> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        tx.execute(
-            "DELETE FROM sections WHERE track_id = ?1 AND auto = 1",
-            [track_id],
-        )?;
-        let manual: i64 = tx.query_row(
-            "SELECT count(*) FROM sections WHERE track_id = ?1",
-            [track_id],
-            |r| r.get(0),
-        )?;
-        if manual == 0 {
-            for (name, start_s, end_s, color) in sections {
-                tx.execute(
-                    "INSERT INTO sections (track_id, name, start_s, end_s, color, auto) VALUES (?1, ?2, ?3, ?4, ?5, 1)",
-                    params![track_id, name, start_s, end_s, color],
-                )?;
-            }
+        tx.execute("DELETE FROM sections WHERE track_id = ?1", [track_id])?;
+        for (name, start_s, end_s, color) in sections {
+            tx.execute(
+                "INSERT INTO sections (track_id, name, start_s, end_s, color) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![track_id, name, start_s, end_s, color],
+            )?;
         }
         tx.commit()?;
-        Ok(manual == 0)
+        Ok(())
     }
 
     // ---- analysis -------------------------------------------------------------------------
@@ -762,13 +790,13 @@ impl Store {
         )?)
     }
 
-    /// Stores the results of an analysis run, replacing those of an earlier run.
+    /// Stores the results of an analysis run that cannot be edited by hand, replacing those
+    /// of an earlier run. Chords are stored with [`Store::save_chords`].
     pub fn save_analysis(
         &self,
         track_id: i64,
         analysis: &Analysis,
         beats: &[Beat],
-        chords: &[Chord],
         activity: &[StemActivity],
     ) -> Result<()> {
         let mut conn = self.conn.lock();
@@ -787,19 +815,12 @@ impl Store {
             ],
         )?;
         tx.execute("DELETE FROM beats WHERE track_id = ?1", [track_id])?;
-        tx.execute("DELETE FROM chords WHERE track_id = ?1", [track_id])?;
         tx.execute("DELETE FROM stem_activity WHERE track_id = ?1", [track_id])?;
         {
             let mut stmt =
                 tx.prepare("INSERT INTO beats (track_id, time_s, downbeat) VALUES (?1, ?2, ?3)")?;
             for b in beats {
                 stmt.execute(params![track_id, b.time_s, b.downbeat])?;
-            }
-            let mut stmt = tx.prepare(
-                "INSERT INTO chords (track_id, start_s, end_s, label) VALUES (?1, ?2, ?3, ?4)",
-            )?;
-            for c in chords {
-                stmt.execute(params![track_id, c.start_s, c.end_s, c.label])?;
             }
             let mut stmt = tx.prepare("INSERT INTO stem_activity (track_id, stem, start_s, end_s) VALUES (?1, ?2, ?3, ?4)")?;
             for a in activity {
@@ -848,18 +869,98 @@ impl Store {
     pub fn chords(&self, track_id: i64) -> Result<Vec<Chord>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT start_s, end_s, label FROM chords WHERE track_id = ?1 ORDER BY start_s",
+            "SELECT id, start_s, end_s, label FROM chords WHERE track_id = ?1 ORDER BY start_s",
         )?;
         let rows = stmt
             .query_map([track_id], |r| {
                 Ok(Chord {
-                    start_s: r.get(0)?,
-                    end_s: r.get(1)?,
-                    label: r.get(2)?,
+                    id: r.get(0)?,
+                    start_s: r.get(1)?,
+                    end_s: r.get(2)?,
+                    label: r.get(3)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// Stores a chord the user set: a new one, or with `id` an existing one that was renamed,
+    /// moved or resized. Chords never overlap: whatever lies under the chord is cut back,
+    /// split or removed. Returns the chord's id.
+    pub fn put_chord(
+        &self,
+        track_id: i64,
+        id: Option<i64>,
+        start_s: f64,
+        end_s: f64,
+        label: &str,
+    ) -> Result<i64> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let under: Vec<(i64, f64, f64, String)> = tx
+            .prepare(
+                "SELECT id, start_s, end_s, label FROM chords
+                 WHERE track_id = ?1 AND end_s > ?2 AND start_s < ?3 AND id IS NOT ?4",
+            )?
+            .query_map(params![track_id, start_s, end_s, id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        for (other, a, b, other_label) in under {
+            let (before, after) = (start_s - a > 1e-6, b - end_s > 1e-6);
+            match (before, after) {
+                (false, false) => {
+                    tx.execute("DELETE FROM chords WHERE id = ?1", [other])?;
+                }
+                (true, false) => {
+                    tx.execute(
+                        "UPDATE chords SET end_s = ?2 WHERE id = ?1",
+                        params![other, start_s],
+                    )?;
+                }
+                (false, true) => {
+                    tx.execute(
+                        "UPDATE chords SET start_s = ?2 WHERE id = ?1",
+                        params![other, end_s],
+                    )?;
+                }
+                (true, true) => {
+                    tx.execute(
+                        "UPDATE chords SET end_s = ?2 WHERE id = ?1",
+                        params![other, start_s],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO chords (track_id, start_s, end_s, label) VALUES (?1, ?2, ?3, ?4)",
+                        params![track_id, end_s, b, other_label],
+                    )?;
+                }
+            }
+        }
+        let id = match id {
+            Some(id) => {
+                tx.execute(
+                    "UPDATE chords SET start_s = ?2, end_s = ?3, label = ?4 WHERE id = ?1",
+                    params![id, start_s, end_s, label],
+                )?;
+                id
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO chords (track_id, start_s, end_s, label) VALUES (?1, ?2, ?3, ?4)",
+                    params![track_id, start_s, end_s, label],
+                )?;
+                tx.last_insert_rowid()
+            }
+        };
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn delete_chord(&self, id: i64) -> Result<()> {
+        self.conn
+            .lock()
+            .execute("DELETE FROM chords WHERE id = ?1", [id])?;
+        Ok(())
     }
 
     /// Stores the detected notes, key changes and check findings of an analysis run, replacing
@@ -1184,6 +1285,7 @@ mod tests {
             },
         ];
         let chords = [Chord {
+            id: 0,
             start_s: 0.5,
             end_s: 2.5,
             label: "Am".into(),
@@ -1193,8 +1295,8 @@ mod tests {
             start_s: 10.0,
             end_s: 20.0,
         }];
-        s.save_analysis(id, &analysis, &beats, &chords, &activity)
-            .unwrap();
+        s.save_analysis(id, &analysis, &beats, &activity).unwrap();
+        s.save_chords(id, &chords).unwrap();
         s.save_analysis(
             id,
             &Analysis {
@@ -1203,7 +1305,6 @@ mod tests {
                 ..analysis.clone()
             },
             &beats,
-            &chords,
             &activity,
         )
         .unwrap();
@@ -1213,8 +1314,98 @@ mod tests {
             ("A minor", None, None)
         );
         assert_eq!(s.beats(id).unwrap(), beats);
-        assert_eq!(s.chords(id).unwrap(), chords);
+        let got = s.chords(id).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            (got[0].start_s, got[0].end_s, got[0].label.as_str()),
+            (0.5, 2.5, "Am")
+        );
         assert_eq!(s.stem_activity(id).unwrap(), activity);
+    }
+
+    /// Chords as `(start, end, label)`.
+    fn chord_list(s: &Store, id: i64) -> Vec<(f64, f64, String)> {
+        s.chords(id)
+            .unwrap()
+            .into_iter()
+            .map(|c| (c.start_s, c.end_s, c.label))
+            .collect()
+    }
+
+    fn detected_chords(labels: &[&str]) -> Vec<Chord> {
+        labels
+            .iter()
+            .enumerate()
+            .map(|(i, l)| Chord {
+                id: 0,
+                start_s: i as f64 * 2.0,
+                end_s: (i + 1) as f64 * 2.0,
+                label: l.to_string(),
+            })
+            .collect()
+    }
+
+    fn save_chords(s: &Store, id: i64, chords: &[Chord]) {
+        s.save_chords(id, chords).unwrap();
+    }
+
+    #[test]
+    fn the_users_chords_cut_into_what_lies_under_them() {
+        let s = Store::open_in_memory().unwrap();
+        let id = s.upsert_track(&track("/m/a.mp3", "A", "")).unwrap();
+        save_chords(&s, id, &detected_chords(&["C", "F", "G"])); // 0–2, 2–4, 4–6
+
+        // A new chord over the end of one and the start of the next.
+        let am = s.put_chord(id, None, 1.0, 3.0, "Am").unwrap();
+        let c = |a: f64, b: f64, l: &str| (a, b, l.to_string());
+        assert_eq!(
+            chord_list(&s, id),
+            [
+                c(0.0, 1.0, "C"),
+                c(1.0, 3.0, "Am"),
+                c(3.0, 4.0, "F"),
+                c(4.0, 6.0, "G")
+            ]
+        );
+        // Inside one chord: that one is split. Over a whole chord: that one goes.
+        s.put_chord(id, None, 4.5, 5.0, "G7").unwrap();
+        s.put_chord(id, Some(am), 1.0, 4.0, "Am").unwrap();
+        assert_eq!(
+            chord_list(&s, id),
+            [
+                c(0.0, 1.0, "C"),
+                c(1.0, 4.0, "Am"),
+                c(4.0, 4.5, "G"),
+                c(4.5, 5.0, "G7"),
+                c(5.0, 6.0, "G")
+            ]
+        );
+        // Renaming a chord changes nothing else.
+        let first = s.chords(id).unwrap()[0].clone();
+        s.put_chord(id, Some(first.id), first.start_s, first.end_s, "Cmaj7")
+            .unwrap();
+        assert_eq!(chord_list(&s, id)[0], c(0.0, 1.0, "Cmaj7"));
+        assert_eq!(chord_list(&s, id).len(), 5);
+        // Touching is not overlapping.
+        s.put_chord(id, Some(am), 1.0, 4.0, "A").unwrap();
+        assert_eq!(chord_list(&s, id).len(), 5);
+    }
+
+    #[test]
+    fn saving_chords_replaces_all_of_them_whoever_made_them() {
+        let s = Store::open_in_memory().unwrap();
+        let id = s.upsert_track(&track("/m/a.mp3", "A", "")).unwrap();
+        let labels = |s: &Store| -> Vec<String> {
+            s.chords(id).unwrap().into_iter().map(|c| c.label).collect()
+        };
+        save_chords(&s, id, &detected_chords(&["C", "F", "G"]));
+        // The user's chords are chords like any other ...
+        s.put_chord(id, None, 1.0, 3.0, "Am").unwrap();
+        s.put_chord(id, None, 4.0, 6.0, NO_CHORD).unwrap();
+        assert_eq!(labels(&s), ["C", "Am", "F", NO_CHORD]);
+        // ... and saving a new set takes all of them and leaves exactly the new ones.
+        save_chords(&s, id, &detected_chords(&["D", "E"]));
+        assert_eq!(labels(&s), ["D", "E"]);
     }
 
     #[test]
@@ -1291,10 +1482,10 @@ mod tests {
     }
 
     #[test]
-    fn detected_sections_never_replace_the_users() {
+    fn replacing_sections_replaces_all_of_them_whoever_made_them() {
         let s = Store::open_in_memory().unwrap();
         let id = s.upsert_track(&track("/m/a.mp3", "A", "")).unwrap();
-        let auto = |names: &[&str]| -> Vec<AutoSection> {
+        let detected = |names: &[&str]| -> Vec<AutoSection> {
             names
                 .iter()
                 .enumerate()
@@ -1308,27 +1499,24 @@ mod tests {
                 })
                 .collect()
         };
-        assert!(
-            s.replace_auto_sections(id, &auto(&["A", "B", "A"]))
+        let names = |s: &Store| -> Vec<String> {
+            s.sections(id)
                 .unwrap()
-        );
-        assert!(s.replace_auto_sections(id, &auto(&["A", "B"])).unwrap()); // a re-run replaces
-        assert_eq!(s.sections(id).unwrap().len(), 2);
+                .into_iter()
+                .map(|x| x.name)
+                .collect()
+        };
+        s.replace_sections(id, &detected(&["A", "B", "A"])).unwrap();
 
-        // Renaming one makes it the user's: the next run removes the other and adds nothing.
+        // Editing a section changes that section and nothing about the others.
         let mut first = s.sections(id).unwrap()[0].clone();
         first.name = "Intro".into();
         s.update_section(&first).unwrap();
-        assert!(
-            !s.replace_auto_sections(id, &auto(&["A", "B", "C"]))
-                .unwrap()
-        );
-        let names: Vec<String> = s
-            .sections(id)
-            .unwrap()
-            .into_iter()
-            .map(|x| x.name)
-            .collect();
-        assert_eq!(names, ["Intro"]);
+        s.insert_section(id, "Mine", 30.0, 40.0, 3).unwrap();
+        assert_eq!(names(&s), ["Intro", "B", "A", "Mine"]);
+
+        // Replacing takes all of them, edited or not, and leaves exactly the new ones.
+        s.replace_sections(id, &detected(&["X", "Y"])).unwrap();
+        assert_eq!(names(&s), ["X", "Y"]);
     }
 }

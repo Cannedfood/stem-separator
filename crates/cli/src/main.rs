@@ -93,6 +93,9 @@ fn bench(models_dir: &Path, name: &str, device: Device, seconds: f64) -> Result<
 fn open() -> Result<(Settings, Arc<Store>)> {
     let settings = Settings::load(&Settings::default_path())?;
     let store = Arc::new(Store::open(&settings.db_path())?);
+    for problem in stemsep_core::stem_layout::migrate(&store, &settings)?.problems {
+        eprintln!("could not rename a stems folder: {problem}");
+    }
     Ok((settings, store))
 }
 
@@ -200,7 +203,17 @@ fn main() -> Result<()> {
         ["analyze", id, rest @ ..] => {
             let (settings, store) = open()?;
             let id: i64 = id.parse()?;
-            let overwrite = rest.contains(&"--overwrite");
+            // `--overwrite` alone replaces every kind; `--overwrite=tempo,chords` only those.
+            let mut overwrite = stemsep_analysis::Overwrite::NONE;
+            for arg in rest {
+                overwrite = match arg.strip_prefix("--overwrite") {
+                    Some("") => stemsep_analysis::Overwrite::ALL,
+                    Some(list) if list.starts_with('=') => {
+                        stemsep_analysis::Overwrite::parse(&list[1..])?
+                    }
+                    _ => bail!("unknown option '{arg}' for analyze"),
+                };
+            }
             let t = Instant::now();
             let s = store.clone();
             let report = with_progress(move |job| {
@@ -251,7 +264,7 @@ fn main() -> Result<()> {
                 if report.sections_written {
                     ""
                 } else {
-                    " (not stored)"
+                    " found (the song's sections left as they were)"
                 }
             );
             for sec in store.sections(id)? {
@@ -261,7 +274,15 @@ fn main() -> Result<()> {
                 );
             }
             let chords = store.chords(id)?;
-            println!("  chords    {}", report.chords);
+            println!(
+                "  chords    {}{}",
+                report.chords,
+                if report.chords_written {
+                    ""
+                } else {
+                    " found (the song's chords left as they were)"
+                }
+            );
             for line in chords.chunks(12).take(6) {
                 println!(
                     "            {}",
@@ -400,7 +421,7 @@ fn main() -> Result<()> {
                 "usage:\n  stemsep-cli parity <models_dir> <model> [auto|cpu|gpu]\n  stemsep-cli bench <models_dir> <model> [auto|cpu|gpu] [seconds]\n  \
                  stemsep-cli install-model <export_dir> <model>\n  \
                  stemsep-cli scan <folder>\n  stemsep-cli list [query]\n  stemsep-cli separate <track_id> [model]\n  \
-                 stemsep-cli analyze <track_id> [--overwrite]\n  stemsep-cli midi <track_id> <file.mid>\n  \
+                 stemsep-cli analyze <track_id> [--overwrite[=tempo,sections,chords]]\n  stemsep-cli midi <track_id> <file.mid>\n  \
                  stemsep-cli lyrics <track_id> [language]\n  stemsep-cli play <track_id> [loop_start_s loop_end_s]"
             );
             Ok(())

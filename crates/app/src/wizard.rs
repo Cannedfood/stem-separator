@@ -374,8 +374,14 @@ impl Wizard {
             // Songs separated during setup are analysed there too, unless analysis is off.
             analyze: (self.separate_library && self.base.analysis.auto).then(|| {
                 Analyzer(Arc::new(|store, settings, track_id, job| {
-                    stemsep_analysis::analyze_track(store, settings, track_id, false, job)
-                        .map(|report| report.warnings)
+                    stemsep_analysis::analyze_track(
+                        store,
+                        settings,
+                        track_id,
+                        stemsep_analysis::Overwrite::NONE,
+                        job,
+                    )
+                    .map(|report| report.warnings)
                 }))
             }),
         }

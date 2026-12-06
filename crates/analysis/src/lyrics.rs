@@ -248,9 +248,15 @@ pub fn transcribe_track(
         params.set_progress_callback_safe(move |percent: i32| {
             progress.set_fraction((from + share * percent as f64 / 100.0) as f32);
         });
-        state
-            .full(params, &piece)
-            .map_err(|e| anyhow!("transcription failed: {e}"))?;
+        // Lets a cancelled transcription stop inside a piece instead of at its end.
+        // Boxed on purpose: whisper-rs 0.16 calls the closure through a pointer to a
+        // `Box<dyn FnMut() -> bool>` whatever its type, which is only right for that type.
+        let cancelled = job.clone();
+        let abort: Box<dyn FnMut() -> bool> = Box::new(move || cancelled.is_cancelled());
+        params.set_abort_callback_safe(abort);
+        let result = state.full(params, &piece);
+        job.check_cancelled()?;
+        result.map_err(|e| anyhow!("transcription failed: {e}"))?;
         if language.is_none() {
             language =
                 whisper_rs::get_lang_str(state.full_lang_id_from_state()).map(|l| l.to_string());

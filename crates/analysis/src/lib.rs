@@ -21,6 +21,7 @@ pub mod midi;
 pub mod pitch;
 pub mod sections;
 pub mod spectral;
+pub mod steps;
 pub mod tempo_fit;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -41,18 +42,141 @@ const ANALYSIS_RATE: u32 = 22050;
 /// Level envelopes have one value per this many seconds.
 const ENVELOPE_HOP_S: f64 = 0.05;
 
+/// Which kinds of data an analysis may replace when the song already has them.
+///
+/// These are the kinds that can be edited by hand. Each is written when the song has none of
+/// it; where it has some, it is left completely alone unless its flag is set, and then all
+/// of it is replaced by what was detected. Everything else an analysis finds (key and key
+/// changes, beats, notes, drum hits, loudness, where stems play, checks) cannot be edited
+/// and is replaced by every run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Overwrite {
+    /// The tempo map: where bar 1 is, tempo and time signature markers.
+    pub tempo: bool,
+    pub sections: bool,
+    pub chords: bool,
+}
+
+impl Overwrite {
+    pub const NONE: Self = Self {
+        tempo: false,
+        sections: false,
+        chords: false,
+    };
+    pub const ALL: Self = Self {
+        tempo: true,
+        sections: true,
+        chords: true,
+    };
+    /// Names of the kinds, as the command line takes them.
+    pub const KINDS: [&str; 3] = ["tempo", "sections", "chords"];
+
+    /// From a comma-separated list of [`Self::KINDS`], such as `tempo,chords`.
+    pub fn parse(list: &str) -> Result<Self> {
+        let mut out = Self::NONE;
+        for kind in list.split(',').map(str::trim).filter(|k| !k.is_empty()) {
+            match kind {
+                "tempo" => out.tempo = true,
+                "sections" => out.sections = true,
+                "chords" => out.chords = true,
+                other => bail!(
+                    "unknown kind '{other}' to overwrite; known: {}",
+                    Self::KINDS.join(", ")
+                ),
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Which of the kinds in [`Overwrite`] a run stored.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Written {
+    pub tempo: bool,
+    pub sections: bool,
+    pub chords: bool,
+}
+
+// What was detected of the kinds that can be edited by hand is stored by the three functions
+// below, one per kind, by the same rule: a kind the song has none of is stored, and so is a
+// kind that is to be overwritten, which is then replaced as a whole. A kind the song already
+// has is otherwise not touched at all. Nothing detected (`None`, or no sections) never
+// removes what is there. Each returns whether it stored anything.
+
+/// The detected tempo map; a detected map that replaces the song's replaces all of it, time
+/// signatures included.
+fn store_tempo(
+    store: &Store,
+    track_id: i64,
+    overwrite: Overwrite,
+    tempo: Option<&TempoMap>,
+) -> Result<bool> {
+    if let Some(map) = tempo
+        && (overwrite.tempo || !store.has_tempo_map(track_id)?)
+    {
+        store.save_tempo_map(track_id, map)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn store_sections(
+    store: &Store,
+    track_id: i64,
+    overwrite: Overwrite,
+    sections: &[AutoSection],
+) -> Result<bool> {
+    if !sections.is_empty() && (overwrite.sections || store.sections(track_id)?.is_empty()) {
+        store.replace_sections(track_id, sections)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn store_chords(
+    store: &Store,
+    track_id: i64,
+    overwrite: Overwrite,
+    chords: &[Chord],
+) -> Result<bool> {
+    if overwrite.chords || store.chords(track_id)?.is_empty() {
+        store.save_chords(track_id, chords)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// All three kinds at once.
+#[cfg(test)]
+fn store_editable(
+    store: &Store,
+    track_id: i64,
+    overwrite: Overwrite,
+    tempo: Option<&TempoMap>,
+    sections: &[AutoSection],
+    chords: &[Chord],
+) -> Result<Written> {
+    Ok(Written {
+        tempo: store_tempo(store, track_id, overwrite, tempo)?,
+        sections: store_sections(store, track_id, overwrite, sections)?,
+        chords: store_chords(store, track_id, overwrite, chords)?,
+    })
+}
+
 /// What an analysis run found and what it wrote.
 #[derive(Clone, Debug)]
 pub struct Report {
     pub analysis: Analysis,
     pub beats: usize,
     pub downbeats: usize,
-    /// False if the track already had a tempo map and `overwrite` was off, or no beats were found.
+    /// False if the track already had a tempo map and it was not to be overwritten, or no beats were found.
     pub tempo_written: bool,
     pub tempo_events: usize,
     pub chords: usize,
+    /// False if the song had chords and they were not to be overwritten.
+    pub chords_written: bool,
     pub sections: usize,
-    /// False if the user's own sections were kept instead.
+    /// False if the song had sections and they were not to be overwritten, or none were found.
     pub sections_written: bool,
     /// Detected notes and drum hits, over all stems.
     pub notes: usize,
@@ -171,331 +295,76 @@ fn bar_features(
 
 /// Analyses one track and stores the results.
 ///
-/// The detected tempo map is only written if the track has none yet, or with `overwrite`.
-/// Detected sections never replace sections the user made or edited.
+/// The tempo map, the sections and the chords are each only written if the song has none
+/// yet, or if `overwrite` says so: then the detected ones replace all of that kind. See
+/// [`Overwrite`].
 pub fn analyze_track(
     store: &Store,
     settings: &Settings,
     track_id: i64,
-    overwrite: bool,
+    overwrite: Overwrite,
     job: &JobHandle,
 ) -> Result<Report> {
-    let track = store
-        .track(track_id)?
-        .ok_or_else(|| anyhow!("track not found"))?;
     let mut warnings = Vec::new();
-    let check_cancelled = || {
-        if job.is_cancelled() {
-            Err(anyhow!("cancelled"))
-        } else {
-            Ok(())
-        }
-    };
 
-    job.set_message("Decoding audio");
-    job.set_fraction(0.0);
-    let mix = decode::decode_file(&track.path)
-        .with_context(|| format!("decoding {}", track.path.display()))?;
-    let duration_s = mix.duration_s();
-    if duration_s < 1.0 {
-        bail!("the file is too short to analyse");
-    }
-    let loudness = loudness::measure(&mix);
-    let mut found: Vec<Check> = Vec::new();
-    found.extend(checks::clipping_check(&mix, ""));
-    let mix_mono = to_analysis_rate(mono(&mix), mix.sample_rate);
-    drop(mix);
-    check_cancelled()?;
-
-    // ---- beats and tempo map ----
-    job.set_message("Detecting beats");
-    job.set_fraction(0.1);
-    let models_dir = settings.models_dir();
-    let detected = match ensure_model(settings, beats::MODEL_NAME, job)
-        .and_then(|_| BeatTracker::load(&models_dir))
+    // Without the beat model everything else still runs; chords then follow the tempo map
+    // the song has, and sections need one.
+    let found_beats = match ensure_model(settings, beats::MODEL_NAME, &job.part(0.0, 0.05))
+        .and_then(|_| steps::beats(store, settings, track_id, overwrite, &job.part(0.05, 0.45)))
     {
-        Ok(mut tracker) => {
-            job.set_message("Detecting beats");
-            tracker.track(&mix_mono, |f| {
-                job.set_fraction(0.1 + 0.4 * f);
-                !job.is_cancelled()
-            })?
-        }
+        Ok(found) => found,
         Err(e) => {
+            job.check_cancelled()?;
             warnings.push(format!("beat detection skipped: {e:#}"));
-            beats::Beats::default()
+            steps::BeatsFound::default()
         }
     };
-    check_cancelled()?;
+    warnings.extend(found_beats.warnings.iter().cloned());
 
-    let fit = tempo_fit::fit_tempo_map(&detected.beats, &detected.downbeats);
-    if fit.is_none() && !detected.beats.is_empty() {
-        warnings.push("too few beats for a tempo map".to_string());
-    }
-    let had_map = store.has_tempo_map(track_id)?;
-    let tempo_written = fit.is_some() && (overwrite || !had_map);
-    let grid: Option<TempoMap> = match &fit {
-        Some(f) if tempo_written => Some(f.map.clone()),
-        _ if had_map => Some(store.load_tempo_map(track_id)?),
-        _ => None,
-    };
+    let levels = steps::levels(store, track_id, &job.part(0.45, 0.5))?;
+    warnings.extend(levels.warnings);
+    // The later steps read the same stems; a stem that cannot be read was reported above.
+    steps::key(store, track_id, &job.part(0.5, 0.55))?;
+    let chords = steps::chords(store, track_id, overwrite, &job.part(0.55, 0.6))?;
 
-    // ---- stems ----
-    job.set_message("Reading stems");
-    job.set_fraction(0.5);
-    let mut stems: Vec<StemSignal> = Vec::new();
-    if let Some(separation) = store.separation_for_track(track_id)? {
-        for stem in &separation.stems {
-            match decode::decode_file(&stem.path) {
-                Ok(audio) => {
-                    found.extend(checks::clipping_check(&audio, &stem.name));
-                    let samples = to_analysis_rate(mono(&audio), audio.sample_rate);
-                    stems.push(StemSignal {
-                        name: stem.name.clone(),
-                        envelope: envelope(&samples),
-                        samples,
-                    });
-                }
-                Err(e) => warnings.push(format!("stem '{}' could not be read: {e:#}", stem.name)),
+    let mut notes = 0;
+    let stems: Vec<String> = store
+        .separation_for_track(track_id)?
+        .map(|s| s.stems.into_iter().map(|s| s.name).collect())
+        .unwrap_or_default();
+    for (k, stem) in stems.iter().enumerate() {
+        let share = 0.3 / stems.len() as f32;
+        let part = job.part(0.6 + share * k as f32, 0.6 + share * (k + 1) as f32);
+        match steps::notes(store, track_id, stem, &part) {
+            Ok(found) => notes += found,
+            Err(e) => {
+                job.check_cancelled()?;
+                warnings.push(format!("notes of '{stem}' skipped: {e:#}"));
             }
-            check_cancelled()?;
-        }
-    }
-    let activity: Vec<StemActivity> = stems
-        .iter()
-        .flat_map(|s| {
-            activity::active_regions(&s.envelope, ENVELOPE_HOP_S)
-                .into_iter()
-                .map(|(start_s, end_s)| StemActivity {
-                    stem: s.name.clone(),
-                    start_s,
-                    end_s: end_s.min(duration_s),
-                })
-        })
-        .collect();
-
-    let silent: Vec<&str> = stems
-        .iter()
-        .filter(|s| {
-            let regions: Vec<(f64, f64)> = activity
-                .iter()
-                .filter(|a| a.stem == s.name)
-                .map(|a| (a.start_s, a.end_s))
-                .collect();
-            match checks::silence_check(&s.name, &regions) {
-                Some(check) => {
-                    found.push(check);
-                    true
-                }
-                None => false,
-            }
-        })
-        .map(|s| s.name.as_str())
-        .collect();
-    let envelopes: Vec<(&str, &[f32])> = stems
-        .iter()
-        .map(|s| (s.name.as_str(), &s.envelope[..]))
-        .collect();
-    found.extend(checks::bleed_checks(&envelopes, ENVELOPE_HOP_S));
-
-    // ---- harmony: key, tuning, chords ----
-    job.set_message("Detecting key and chords");
-    job.set_fraction(0.56);
-    // Drums only add noise to the pitch content; leave them out when there are stems.
-    let pitched: Vec<&StemSignal> = stems.iter().filter(|s| s.name != "drums").collect();
-    let harmony_signal: Vec<f32> = if pitched.is_empty() {
-        mix_mono.clone()
-    } else {
-        let len = pitched.iter().map(|s| s.samples.len()).max().unwrap_or(0);
-        let mut sum = vec![0f32; len];
-        for s in &pitched {
-            sum.iter_mut().zip(&s.samples).for_each(|(o, v)| *o += v);
-        }
-        sum
-    };
-    let spec = spectral::spectrogram(&harmony_signal, ANALYSIS_RATE, 4096, 1024);
-    let tuning_cents = spectral::estimate_tuning(&spec, 100.0, 2000.0);
-    let harmony = spectral::chroma(&spec, 100.0, 2000.0, tuning_cents);
-    drop(spec);
-    let bass = stems.iter().find(|s| s.name == "bass").map(|s| {
-        let spec = spectral::spectrogram(&s.samples, ANALYSIS_RATE, 8192, 1024);
-        spectral::chroma(&spec, 40.0, 300.0, tuning_cents)
-    });
-    check_cancelled()?;
-
-    let detected_key = key::detect_key(&harmony.sum(0.0, duration_s));
-    let boundaries = chord_boundaries(&detected.beats, grid.as_ref(), duration_s);
-    let chords: Vec<Chord> = chords::detect_chords(&harmony, bass.as_ref(), &boundaries)
-        .into_iter()
-        .map(|c| Chord {
-            start_s: c.start_s,
-            end_s: c.end_s,
-            label: c.label,
-        })
-        .collect();
-
-    // ---- notes and drum hits ----
-    job.set_message("Detecting notes");
-    job.set_fraction(0.6);
-    let mut notes: Vec<Note> = Vec::new();
-    let playing: Vec<&StemSignal> = stems
-        .iter()
-        .filter(|s| !silent.contains(&s.name.as_str()))
-        .collect();
-    for (k, stem) in playing.iter().enumerate() {
-        let (from, share) = (
-            0.6 + 0.3 * k as f32 / playing.len() as f32,
-            0.3 / playing.len() as f32,
-        );
-        let progress = |f: f32| {
-            job.set_fraction(from + share * f);
-            !job.is_cancelled()
-        };
-        let at_rate = |rate: u32| {
-            resample::resample(
-                AudioBuffer::new(ANALYSIS_RATE, 1, stem.samples.clone()),
-                rate,
-            )
-            .samples
-        };
-        let result: Result<Vec<Note>> = match stem.name.as_str() {
-            "drums" => Ok(drums::detect_hits(&stem.samples, ANALYSIS_RATE, &stem.name)),
-            // One voice at a time: follow its pitch. The bass is tracked an octave up,
-            // because its lowest notes are below the range of the model.
-            "bass" => pitch::PitchTracker::new().and_then(|mut t| {
-                let track = t.track_octave_down(&at_rate(pitch::SAMPLE_RATE / 2), progress)?;
-                Ok(pitch::notes_from_pitch(&track, tuning_cents, &stem.name))
-            }),
-            "vocals" => pitch::PitchTracker::new().and_then(|mut t| {
-                let track = t.track(&at_rate(pitch::SAMPLE_RATE), progress)?;
-                Ok(pitch::notes_from_pitch(&track, tuning_cents, &stem.name))
-            }),
-            // Several notes at once.
-            _ => basic_pitch::BasicPitch::new().and_then(|mut m| {
-                m.notes(&at_rate(basic_pitch::SAMPLE_RATE), &stem.name, progress)
-            }),
-        };
-        check_cancelled()?;
-        match result {
-            Ok(found) => notes.extend(found),
-            Err(e) => warnings.push(format!("notes of '{}' skipped: {e:#}", stem.name)),
         }
     }
 
-    // ---- sections and key changes ----
-    job.set_message("Detecting sections");
-    job.set_fraction(0.92);
-    let mix_envelope = envelope(&mix_mono);
-    let mut key_changes: Vec<KeyChange> = Vec::new();
-    let mut auto_sections: Vec<AutoSection> = Vec::new();
-    match &grid {
-        Some(map) => {
-            let lines = bar_lines(map, duration_s);
-            let envelopes: Vec<&[f32]> = if stems.is_empty() {
-                vec![&mix_envelope[..]]
-            } else {
-                stems.iter().map(|s| &s.envelope[..]).collect()
-            };
-            let features = bar_features(&lines, duration_s, &harmony, &envelopes);
-            let spans = sections::detect_sections(&features);
-            let times: Vec<(f64, f64)> = spans
-                .iter()
-                .map(|s| {
-                    let start_s = if s.start_bar == 0 {
-                        0.0
-                    } else {
-                        lines[s.start_bar]
-                    };
-                    (start_s, lines.get(s.end_bar).copied().unwrap_or(duration_s))
-                })
-                .collect();
-            // Where the vocals are heard decides most of the names.
-            let has_vocals = stems.iter().any(|s| s.name == "vocals");
-            let facts: Vec<sections::SectionFacts> = spans
-                .iter()
-                .zip(&times)
-                .map(|(s, (start_s, end_s))| sections::SectionFacts {
-                    group: s.group,
-                    bars: s.end_bar - s.start_bar,
-                    level_db: level_db(&mix_envelope, *start_s, *end_s),
-                    vocals: has_vocals.then(|| {
-                        let sung: f64 = activity
-                            .iter()
-                            .filter(|a| a.stem == "vocals")
-                            .map(|a| (a.end_s.min(*end_s) - a.start_s.max(*start_s)).max(0.0))
-                            .sum();
-                        (sung / (end_s - start_s).max(1e-6)) as f32
-                    }),
-                })
-                .collect();
-            for ((s, (start_s, end_s)), name) in spans
-                .iter()
-                .zip(&times)
-                .zip(sections::name_sections(&facts))
-            {
-                auto_sections.push((name, *start_s, *end_s, s.group as u32));
-            }
-
-            let bars: Vec<[f32; 12]> = (0..lines.len())
-                .map(|i| harmony.sum(lines[i], lines.get(i + 1).copied().unwrap_or(duration_s)))
-                .collect();
-            key_changes = key::detect_key_changes(&bars, detected_key)
-                .into_iter()
-                .map(|(bar, k)| KeyChange {
-                    start_s: if bar == 0 { 0.0 } else { lines[bar] },
-                    key: k.name(),
-                })
-                .collect();
-        }
-        None => warnings.push("sections skipped: the song has no bar grid".to_string()),
-    }
-    check_cancelled()?;
-
-    // ---- store ----
-    job.set_message("Saving");
-    let analysis = Analysis {
-        key: detected_key.map(|k| k.name()).unwrap_or_default(),
-        key_confidence: detected_key.map(|k| k.confidence as f64).unwrap_or(0.0),
-        tuning_cents,
-        loudness_lufs: loudness.integrated_lufs,
-        peak_db: loudness.peak_db,
-        bpm: fit.as_ref().map(|f| f.main_bpm),
-    };
-    let beat_rows: Vec<Beat> = detected
-        .beats
-        .iter()
-        .map(|t| Beat {
-            time_s: *t,
-            downbeat: detected.downbeats.iter().any(|d| (d - t).abs() < 1e-6),
-        })
-        .collect();
-    store.save_analysis(track_id, &analysis, &beat_rows, &chords, &activity)?;
-    store.save_analysis_details(track_id, &notes, &key_changes, &found)?;
-    if tempo_written && let Some(f) = &fit {
-        store.save_tempo_map(track_id, &f.map)?;
-    }
-    // Without `overwrite`, sections are only filled in for a song that has none at all.
-    let sections_written =
-        if !auto_sections.is_empty() && (overwrite || store.sections(track_id)?.is_empty()) {
-            store.replace_auto_sections(track_id, &auto_sections)?
-        } else {
-            false
-        };
+    let sections = steps::sections(store, track_id, overwrite, &job.part(0.9, 0.95))?;
+    let (key_changes, _) = steps::key_changes(store, track_id, &job.part(0.95, 1.0))?;
+    warnings.extend(sections.warnings);
     job.set_fraction(1.0);
     job.set_message("Done");
 
     Ok(Report {
-        analysis,
-        beats: detected.beats.len(),
-        downbeats: detected.downbeats.len(),
-        tempo_written,
-        tempo_events: fit.as_ref().map(|f| f.map.tempos().len()).unwrap_or(0),
-        chords: chords.len(),
-        sections: auto_sections.len(),
-        sections_written,
-        notes: notes.len(),
-        key_changes: key_changes.len(),
-        checks: found.len(),
+        analysis: store
+            .analysis(track_id)?
+            .ok_or_else(|| anyhow!("the analysis was not saved"))?,
+        beats: found_beats.beats,
+        downbeats: found_beats.downbeats,
+        tempo_written: found_beats.tempo_written,
+        tempo_events: found_beats.tempo_events,
+        chords: chords.chords,
+        chords_written: chords.written,
+        sections: sections.sections,
+        sections_written: sections.written,
+        notes,
+        key_changes,
+        checks: levels.checks,
         warnings,
     })
 }
@@ -503,6 +372,183 @@ pub fn analyze_track(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A song in the store with a tempo map, two sections and two chords, as an analysis or
+    /// the user left them.
+    fn song_with_everything() -> (Store, i64) {
+        let store = Store::open_in_memory().unwrap();
+        let id = store
+            .upsert_track(&stemsep_core::store::NewTrack {
+                path: "/music/a.mp3".into(),
+                title: "A".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let written = store_editable(
+            &store,
+            id,
+            Overwrite::NONE,
+            Some(&TempoMap::new(0.5, 100.0, 3, 4)),
+            &sections(&["Mine 1", "Mine 2"]),
+            &chords(&["Am", "F"]),
+        )
+        .unwrap();
+        // A song that has none of a kind gets it without being asked.
+        assert_eq!(
+            written,
+            Written {
+                tempo: true,
+                sections: true,
+                chords: true
+            }
+        );
+        (store, id)
+    }
+
+    fn sections(names: &[&str]) -> Vec<AutoSection> {
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                (
+                    n.to_string(),
+                    i as f64 * 8.0,
+                    (i + 1) as f64 * 8.0,
+                    i as u32,
+                )
+            })
+            .collect()
+    }
+
+    fn chords(labels: &[&str]) -> Vec<Chord> {
+        labels
+            .iter()
+            .enumerate()
+            .map(|(i, l)| Chord {
+                start_s: i as f64 * 2.0,
+                end_s: (i + 1) as f64 * 2.0,
+                label: l.to_string(),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    /// What the store holds of the three kinds: first tempo, section names, chord labels.
+    fn stored(store: &Store, id: i64) -> (f64, Vec<String>, Vec<String>) {
+        (
+            store.load_tempo_map(id).unwrap().tempos()[0].bpm,
+            store
+                .sections(id)
+                .unwrap()
+                .into_iter()
+                .map(|s| s.name)
+                .collect(),
+            store
+                .chords(id)
+                .unwrap()
+                .into_iter()
+                .map(|c| c.label)
+                .collect(),
+        )
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn analysing_again_keeps_what_the_song_has() {
+        let (store, id) = song_with_everything();
+        // Edits make no difference to the rule, and neither does a click that edits nothing.
+        let mut first = store.sections(id).unwrap()[0].clone();
+        store.update_section(&first).unwrap();
+        first.name = "Intro".into();
+        store.update_section(&first).unwrap();
+
+        let detected_map = TempoMap::new(0.1, 140.0, 4, 4);
+        let written = store_editable(
+            &store,
+            id,
+            Overwrite::NONE,
+            Some(&detected_map),
+            &sections(&["A", "B", "C"]),
+            &chords(&["C", "G", "D"]),
+        )
+        .unwrap();
+        assert_eq!(written, Written::default());
+        assert_eq!(
+            stored(&store, id),
+            (100.0, names(&["Intro", "Mine 2"]), names(&["Am", "F"]))
+        );
+        assert_eq!(
+            store
+                .load_tempo_map(id)
+                .unwrap()
+                .signature_at_bar(0)
+                .numerator,
+            3
+        );
+    }
+
+    #[test]
+    fn analysing_again_replaces_exactly_the_kinds_asked_for() {
+        let detected_map = TempoMap::new(0.1, 140.0, 4, 4);
+        let run = |overwrite: Overwrite| {
+            let (store, id) = song_with_everything();
+            let written = store_editable(
+                &store,
+                id,
+                overwrite,
+                Some(&detected_map),
+                &sections(&["A", "B", "C"]),
+                &chords(&["C", "G", "D"]),
+            )
+            .unwrap();
+            (written, stored(&store, id))
+        };
+        let (old_sections, old_chords) = (names(&["Mine 1", "Mine 2"]), names(&["Am", "F"]));
+        let (new_sections, new_chords) = (names(&["A", "B", "C"]), names(&["C", "G", "D"]));
+
+        let (written, got) = run(Overwrite::parse("tempo").unwrap());
+        assert!(written.tempo && !written.sections && !written.chords);
+        assert_eq!(got, (140.0, old_sections.clone(), old_chords.clone()));
+
+        let (written, got) = run(Overwrite::parse("sections").unwrap());
+        assert!(!written.tempo && written.sections && !written.chords);
+        assert_eq!(got, (100.0, new_sections.clone(), old_chords.clone()));
+
+        let (written, got) = run(Overwrite::parse("chords").unwrap());
+        assert!(!written.tempo && !written.sections && written.chords);
+        assert_eq!(got, (100.0, old_sections.clone(), new_chords.clone()));
+
+        let (_, got) = run(Overwrite::ALL);
+        assert_eq!(got, (140.0, new_sections, new_chords));
+    }
+
+    #[test]
+    fn nothing_detected_removes_nothing() {
+        let (store, id) = song_with_everything();
+        // No tempo could be fitted and no sections were found: both stay, even when they
+        // were to be overwritten. Chords were looked for and none found: those go.
+        let written = store_editable(&store, id, Overwrite::ALL, None, &[], &[]).unwrap();
+        assert!(!written.tempo && !written.sections && written.chords);
+        assert_eq!(
+            stored(&store, id),
+            (100.0, names(&["Mine 1", "Mine 2"]), Vec::<String>::new())
+        );
+    }
+
+    #[test]
+    fn overwrite_kinds_from_the_command_line() {
+        assert_eq!(Overwrite::parse("").unwrap(), Overwrite::NONE);
+        assert_eq!(
+            Overwrite::parse("tempo,sections,chords").unwrap(),
+            Overwrite::ALL
+        );
+        let some = Overwrite::parse("chords, tempo").unwrap();
+        assert!(some.tempo && some.chords && !some.sections);
+        assert!(Overwrite::parse("lyrics").is_err());
+    }
 
     #[test]
     fn chord_boundaries_cover_the_song() {

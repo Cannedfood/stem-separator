@@ -154,6 +154,26 @@ impl TempoMap {
         }
     }
 
+    /// Moves the tempo and signature events at bar `from` to bar `to`. Does nothing and
+    /// returns `false` if `from` is bar 0 or has no event, or if `to` is bar 0 or already has
+    /// one.
+    pub fn move_events(&mut self, from: u32, to: u32) -> bool {
+        let bars = self.event_bars();
+        if from == 0 || to == 0 || !bars.contains(&from) || bars.contains(&to) {
+            return false;
+        }
+        let tempo = self.tempos.iter().find(|e| e.bar == from).map(|e| e.bpm);
+        let signature = self.signatures.iter().find(|e| e.bar == from).copied();
+        self.remove_events_at(from);
+        if let Some(bpm) = tempo {
+            self.set_tempo(to, bpm);
+        }
+        if let Some(s) = signature {
+            self.set_signature(to, s.numerator, s.denominator);
+        }
+        true
+    }
+
     /// Removes the events at `bar`. The events at bar 0 cannot be removed.
     pub fn remove_events_at(&mut self, bar: u32) {
         if bar == 0 {
@@ -266,6 +286,35 @@ impl TempoMap {
     /// Nearest bar line to `time` (never before bar 0).
     pub fn nearest_bar(&self, time: f64) -> u32 {
         self.bar_at(time).round().max(0.0) as u32
+    }
+
+    /// The beat nearest to `time`, moved by `beats` beats (negative: earlier).
+    pub fn step_beats(&self, time: f64, beats: i64) -> f64 {
+        let mut pos = self.position_at(time);
+        pos.beat = pos.beat.round();
+        if pos.beat >= self.signature_at_bar(pos.bar).numerator as f64 {
+            pos = Position {
+                bar: pos.bar + 1,
+                beat: 0.0,
+            };
+        }
+        for _ in 0..beats.unsigned_abs() {
+            if beats > 0 {
+                pos.beat += 1.0;
+                if pos.beat >= self.signature_at_bar(pos.bar).numerator as f64 {
+                    pos = Position {
+                        bar: pos.bar + 1,
+                        beat: 0.0,
+                    };
+                }
+            } else if pos.beat >= 1.0 {
+                pos.beat -= 1.0;
+            } else {
+                pos.bar -= 1;
+                pos.beat = self.signature_at_bar(pos.bar).numerator as f64 - 1.0;
+            }
+        }
+        self.time_of(pos)
     }
 
     /// Grid lines in `[t0, t1]`, at the finest level whose spacing is at least `min_px`
@@ -490,5 +539,33 @@ mod tests {
         assert!(close(m.snap(0.9, 1.0, 12.0), 0.0)); // only every 8th bar visible
         assert_eq!(m.nearest_bar(3.1), 2);
         assert_eq!(m.nearest_bar(-5.0), 0);
+    }
+
+    #[test]
+    fn stepping_by_beats() {
+        let mut m = TempoMap::new(0.0, 120.0, 4, 4); // beat = 0.5 s
+        m.set_signature(2, 3, 4); // from 4 s on: 3 beats per bar
+        assert!(close(m.step_beats(0.26, 1), 1.0)); // snaps to 0.5 first
+        assert!(close(m.step_beats(0.0, -1), -0.5));
+        assert!(close(m.step_beats(3.5, 1), 4.0)); // over the bar line
+        assert!(close(m.step_beats(5.5, -4), 3.5)); // bar 2 has 3 beats, bar 1 has 4
+        assert!(close(m.step_beats(5.0, 2), 6.0));
+    }
+
+    #[test]
+    fn moving_events() {
+        let mut m = TempoMap::new(0.0, 120.0, 4, 4);
+        m.set_tempo(4, 90.0);
+        m.set_signature(4, 3, 4);
+        m.set_tempo(8, 100.0);
+        assert!(!m.move_events(0, 2)); // bar 1 stays
+        assert!(!m.move_events(4, 8)); // taken
+        assert!(!m.move_events(5, 6)); // nothing there
+        assert!(m.move_events(4, 6));
+        assert_eq!(m.event_bars(), [0, 6, 8]);
+        assert_eq!(m.tempo_at_bar(6), 90.0);
+        let s = m.signature_at_bar(6);
+        assert_eq!((s.numerator, s.denominator), (3, 4));
+        assert_eq!(m.signature_at_bar(5).numerator, 4);
     }
 }

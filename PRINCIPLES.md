@@ -14,9 +14,10 @@ Some of the goals described later are not yet met:
 * There is no app bundle of any kind yet; the app is run from the source tree.
 * Nothing is MIDI-controllable.
 * "Instant" has never been measured.
-* Separating and analysing cannot be cancelled from the main window.
-* Only the detected key shows when it is unsure; tempo, chords and sections do not. Key and
-  chords cannot be corrected by hand.
+* What the setup wizard starts can only be cancelled as a whole, not song by song. A model
+  download that has stalled stops only when the connection gives up or delivers again.
+* Only the detected key shows when it is unsure; tempo, chords and sections do not. The key
+  cannot be corrected by hand.
 * Chords too narrow to name are shown as a strip of colour only.
 * Nothing has been done or checked for screen readers or other assistive technology.
 * The separation models are not known to be free for any use. Only the Demucs code is MIT; its

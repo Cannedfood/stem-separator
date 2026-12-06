@@ -3,6 +3,7 @@
 pub mod jobs;
 pub mod scanner;
 pub mod settings;
+pub mod stem_layout;
 pub mod store;
 pub mod tempo;
 

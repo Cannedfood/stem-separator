@@ -137,11 +137,6 @@ impl Settings {
             .clone()
             .unwrap_or_else(|| self.data_dir.join("stems"))
     }
-
-    /// Directory holding the stems of one separation.
-    pub fn stems_dir_for(&self, track_id: i64, model: &str) -> PathBuf {
-        self.stems_dir().join(track_id.to_string()).join(model)
-    }
 }
 
 /// Free space on the filesystem that holds `path` (or its nearest existing ancestor).

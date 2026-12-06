@@ -21,7 +21,7 @@ M0–M7 are implemented; M8 (polish, packaging) is not started.
 | M3 playback | done | offline mixer tests (seek, loop wrap, gains); CLI `play` with a loop |
 | M4 app shell + library | built | screenshot; search typing, Add folder not tried |
 | M5 DAW view | built | in the headless session: play/pause, mute, solo, volume slider, wheel zoom, section click |
-| M6 tempo map + sections | built | in the headless session: dragging a selection sets the loop, clicking a section selects it (and seeks while playing). Creating/resizing/renaming sections and editing tempo events not tried |
+| M6 tempo map + sections | built | in the headless session: dragging a selection sets the loop, clicking a section selects it (and seeks while playing); sections created (Shift+S), renamed, moved and resized by dragging and with Alt+Left; time signature markers added (double-click, Shift+T), edited, dragged to another bar, moved with Alt+Right and deleted; chords renamed, moved, resized, added (double-click, Shift+C), set to "No chord" and deleted, each checked in the database; edits seen again after a restart and unchanged by `analyze` without `--overwrite`. Creating a section by dragging on the lane, editing the BPM and Shift to switch the snap off not tried |
 | Song analysis (§8) | built | unit tests incl. parity with PyTorch for the beat model; CLI `analyze` on two real songs; results seen in the app |
 | Notes, drum hits, MIDI export (§8) | built | unit tests; CLI `analyze` and `midi` on two real songs; in the headless session: notes and hits view with note names, the Notes/Wave and M/S button groups clicked. The notes were not compared with a transcription by hand, the MIDI file was not opened in another program, and "Export MIDI…" in the dialog was not clicked |
 | Key changes, section names, quality checks (§8) | built | unit tests; CLI `analyze` on two real songs (section names seen in the app; neither song changes key, so key markers were never seen; the only finding was clipped vocals) |
@@ -33,7 +33,9 @@ M0–M7 are implemented; M8 (polish, packaging) is not started.
 | Incremental stem loading + peaks cache | built | loader tested against one-shot decoding (unit test); growing waveform, cached waveform with a veil over the unloaded part and playback during loading seen in screenshots |
 | Typed stem volume, double-click reset | built | typed a value and reset by double-click in the headless session |
 | Stem formats (FLAC, WAV, Ogg Vorbis, MP3) | built | unit tests: WAV exact, MP3 and Ogg come back with the same length and clicks within 2 samples of where they were; one song separated in each format through the CLI; MP3 stems opened in the app; format picked and saved in Settings |
+| Readable stem folders, "Stems folder" button | built | unit tests for the names (reserved characters and names, dots and spaces at the ends, length, other scripts), same-named songs, several models, retagging and the migration (collisions, an unknown folder of the same name, a song with stems in both layouts, an interrupted run, missing files). In a sandbox with a copy of a real library: both songs' folders renamed on start with all 48 files, the song loaded from the new place; two new same-named songs separated through the CLI into "AC_DC - What_ _Live_" and "… (2)". In the headless session the button and Ctrl+Shift+R called `xdg-open` (a stand-in that logs its arguments) with the right folder, and the button was disabled with its reason on a song without stems. Not tried: a real file manager opening, Windows and macOS |
 | Keyboard shortcuts | built | Space, Ctrl+R and Esc tried; the others not |
+| Processing queue (§4, §5) | built | unit tests: a task starts only after what it depends on, cancelling takes direct and indirect dependents along and leaves the rest, a running task stops, a failure does the same as a cancel to its dependents, lanes limit what runs at once, which analysis step waits for which. In the headless session on two real songs: "Separate" queued 2 model installs (from a folder) and 11 tasks; beats ran next to the separation and the tempo map showed before the stems; a waiting task cancelled with its button; the running separation cancelled with Delete (stopped within 2 s, no stems folder left, dependents "Not run", the finished beats untouched); Ctrl+J, Up/Down and Delete; cancelling "Key and tuning" kept the notes of bass and vocals from running while everything else finished and was stored; a model source that does not exist showed the download as failed with its error and the steps behind it as not run; "Cancel all" stopped two running analysis steps within 1.5 s. Not tried: cancelling a real download from the web or a transcription, "Clear finished" beyond one click, playing a song while its tasks run, a queue with more than two songs |
 | macOS and Windows | prepared | never built or run there |
 | Website (`website/`) | built | built and viewed in a browser at desktop and phone width; not deployed, download and source links are placeholders (`website/src/data/site.ts`) |
 
@@ -43,7 +45,8 @@ The app is operated for checks in a headless Wayland session
 Development aids: `STEMSEP_CONFIG_DIR` points the app and CLI at another settings
 directory (sandbox for testing); `STEMSEP_WIZARD=1` shows the wizard even after setup;
 `STEMSEP_OPEN_TRACK`, `STEMSEP_OPEN_STEMS_DIALOG` and `STEMSEP_OPEN_SETTINGS` open the app in
-a given state (table in the run-headless skill).
+a given state (table in the run-headless skill); `STEMSEP_OPEN_QUEUE=1` starts it with the
+queue panel open.
 
 ---
 
@@ -161,13 +164,35 @@ length. The downloader verifies the hash and supports resume. The beat model for
 <data_dir>/
   library.db            SQLite
   models/               *.onnx and their manifests
-  stems/<track_id>/<model>/
+  stems/<Artist - Title>/<model>/
       drums.flac  bass.flac  other.flac  vocals.flac   (or .wav / .ogg / .mp3)
       drums.peaks …     waveform peaks per stem (cache, rebuilt when missing or stale)
 ```
 
 The stems dir can be set separately from the DB dir (stems are large; users may want them on
 another disk).
+
+**Stem folders** (`crates/core/src/stem_layout.rs`). One folder per song, named from its tags
+so that a person browsing the stems dir finds the song: "Artist - Title", the title alone
+without an artist, the name of the music file without a title. Inside, one folder per model
+the song was separated with. The name is made valid for Windows, macOS and Linux: `< > : " /
+\ | ? *` become `_`, control characters and runs of white space one space, no dots or spaces
+at the ends, at most 100 characters and 180 bytes, `_` in front of a Windows device name
+(`CON`, `NUL`, `COM1` …). Two songs with the same name, also when they differ only in letter
+case, get "Name" and "Name (2)". The database holds the full path of every stem file and is
+what decides which folder is whose: a song keeps the folder it once got (retagging does not
+move stems), and stems in any other place keep loading from there.
+
+Until December 2026 the song folder was the track id (`stems/<track_id>/<model>/`). On start,
+the app and the CLI rename such folders inside the current stems dir to the new names and
+update the paths in the database (`stem_layout::migrate`): renames only, nothing is copied,
+deleted or overwritten; a folder that cannot be renamed stays and keeps working, and is tried
+again on the next start; a rename that was interrupted before the database was updated is
+picked up. Stems outside the current stems dir are not touched.
+
+"Stems folder" in the transport bar (Ctrl+Shift+R) opens the folder of the separation that is
+shown in the system's file manager (`xdg-open`, `open`, Explorer, through gpui). Without
+stems the button is disabled and its tooltip says why.
 
 ### `settings.toml`
 
@@ -212,7 +237,8 @@ sections(id, track_id, name, start_s, end_s, color)
 
 -- migration 2, song analysis (§8)
 analysis(track_id, …)                            -- key, tuning, loudness, peak, confidence
-beats(track_id, …)   chords(track_id, …)   stem_activity(track_id, …)
+beats(track_id, …)   stem_activity(track_id, …)
+chords(id, track_id, start_s, end_s, label)
 
 -- migration 3, notes, key changes, checks, lyrics (§8)
 notes(track_id, stem, start_s, end_s, pitch, velocity)   -- drums: General MIDI drum numbers
@@ -269,11 +295,62 @@ A single screen with a step list; no dialogs, no prompts, ever.
 * The same job system and progress UI is reused later for on-demand downloads and
   separations in the main window.
 
-### Job system
+### Processing queue
 
-`core::jobs`: a queue of jobs running on background threads, each reporting
-`Progress { done, total, unit, message }`. ETA is computed centrally from a smoothed rate so
-every job gets one for free when it has a known total. Separation jobs run one at a time.
+`core::jobs`: a queue of tasks. Each runs on its own thread and reports progress
+(`done`, `total`, a message); the ETA is computed centrally from a smoothed rate, so every
+task with a known total gets one.
+
+* **Dependencies.** A task names the tasks that must be done before it starts. It starts as
+  soon as they are and its lane has a free place; of the tasks that could start, the one
+  queued first does.
+* **Lanes** say what a task competes for; tasks in different lanes never wait for each other.
+  *Heavy* (separation, lyrics: the graphics card, or every core) runs one task at a time.
+  *Cpu* (the analysis steps: signal processing and small models on a few threads) runs one
+  task per four cores, at least one and at most four. *Io* (library scan, model downloads)
+  runs two.
+* **Cancelling** a task cancels every task that depends on it, directly or through others, at
+  once; everything else goes on. A waiting task is gone immediately. A running one is asked
+  to stop, polls for that (every model step and every file of a download does) and counts as
+  cancelled when it has returned. Results are stored in one go at the end of a task, stems
+  are written to a temporary folder that is moved into place last, so a cancelled task
+  leaves the song as it was.
+* **Failure** does to the dependents what a cancel does: they are not run, and say which task
+  kept them from it. The failed task shows its error.
+* When the queue goes away (the workspace is rebuilt after saving the settings), what runs is
+  asked to stop and what waits is dropped.
+
+What is queued for a song (`crates/app/src/backend.rs`):
+
+| Task | Lane | Waits for |
+|---|---|---|
+| Download *model* (only if it is not installed; one per model, shared by songs) | Io | nothing |
+| Separate | Heavy | the download of its model |
+| Beats and tempo | Cpu | the download of the beat model |
+| Levels and checks (loudness, peak, stem activity, quality checks) | Cpu | Separate |
+| Key and tuning | Cpu | Separate |
+| Chords, Key changes, Sections (one task each) | Cpu | Separate, Beats and tempo |
+| Drum hits, Notes: *stem* (one task per stem) | Cpu | Separate; bass and vocals also Key and tuning (their notes are placed by the tuning) |
+| Lyrics | Heavy | the download of the lyrics model, Separate |
+
+"Separate" queues the analysis tasks with it for a song that was never analysed or never
+had stems (unless automatic analysis is off); "Analyse (again)" queues the analysis tasks
+alone. Where a model is not installed yet its stems are not known, and the note tasks are
+queued by the separation when it is done. The steps are functions in
+`crates/analysis/src/steps.rs`; each reads the song and stems itself and stores only its own
+results (`core::store::analysis_steps`). Not split further: loudness, stem activity and the
+three checks are one pass over the same decoded audio and take a second or two together;
+the tempo map is fitted to the beats in the same task that finds them; section names come
+with the sections. Key, chords, key changes and sections each compute the harmony (chroma)
+again, which is cheap next to the models.
+
+The setup wizard's unattended run does not use this queue; it has its own step list with
+its own cancel, and analyses a song in one piece (`analyze_track`, also the CLI's).
+
+In the main window the queue is a panel on the right ("Show queue" in the bar at the bottom,
+Ctrl+J), tasks grouped by song: state in words, what a waiting task waits for, progress and
+time left, the error of a failed task, "Cancel" per task and "Cancel all" per song, "Clear
+finished". The bar at the bottom always says in one line what runs and how much waits.
 
 ---
 
@@ -328,15 +405,38 @@ numbers) follow the same logic with a larger minimum spacing.
 song that changes key, the keys are named here too (read-only; on a tempo marker's bar in
 that marker, otherwise in one of their own).
 Double-click on the lane adds an event at the nearest bar; clicking a marker selects it and
-its values are edited in the transport bar, where it can also be deleted. Markers cannot be
-dragged (delete and re-add). The first event (bar 1) always exists. "Set bar 1 here" puts
-the first downbeat at the playhead.
+its values are edited in the transport bar, where it can also be deleted. Dragging a marker
+moves it to another bar line (bars are the only grid for it: tempo and signature change on
+bar lines only); it cannot be dropped on a bar that already has a marker. The first event
+(bar 1) always exists.
+
+**Where bar 1 starts** is set with the marker at bar 1: dragging it moves the start of bar 1
+in the audio and the whole grid with it. It snaps to the grid lines as they were when the
+drag began, so the grid shifts by whole beats (zoomed out: bars), which fixes a grid that
+counts from the wrong beat; with Shift it goes anywhere. Alt+Left/Right with the marker
+selected shift it by one beat, and B puts bar 1 at the playhead. (There was a "Set bar 1
+here" button for the last of these; the marker replaced it.) Stored as before in
+`grid_anchor.first_downbeat_s`.
 
 **Sections lane.** Coloured blocks with names (Intro, Verse, …). Drag on empty lane space
-creates a section (snaps to the grid, Shift disables the snap); edges are resizable; the
-selected section is renamed and deleted in the transport bar. **Clicking a section selects
-its time range**, and while the song is playing also moves the playhead to the section's
-start. Under it, a chords lane shows the detected chords (§8).
+creates a section; edges are resizable; dragging the block itself moves it, keeping its
+length; the selected section is renamed and deleted in the transport bar. **Clicking a
+section selects its time range**, and while the song is playing also moves the playhead to
+the section's start.
+
+**Chords lane.** Under the sections, always shown. A click on a chord selects it (and puts
+the playhead there); its name is edited in the transport bar as free text ("Am", "F#7"),
+where "No chord" names it `N.C.` and "Delete" removes it. Edges are resizable, dragging the
+block moves it. Double-click adds a chord starting on the beat at the pointer: inside a
+chord it takes the rest of that chord (a chord change), on empty lane it lasts to the end of
+the bar or to the next chord. A new chord shows as `?` until it is named. Chords never
+overlap: a chord that is put, moved or stretched over others cuts them back, splits them or
+removes them. Chords too narrow to name (a strip of colour) are not clickable; zoom in.
+
+**What markers snap to.** Sections and chords snap to the grid lines visible at the current
+zoom (bars zoomed out, beats and their halves and quarters zoomed in), the same as the
+selection; Shift disables the snap. Tempo / signature markers snap to bar lines, always.
+From the keyboard, sections and chords move by one beat and tempo markers by one bar.
 
 **Selection.** A time range `(start_s, end_s)` shown as a highlight across all tracks. Set
 by clicking a section or dragging in the ruler; click in the ruler without drag sets the
@@ -380,7 +480,18 @@ the side. Saving rebuilds the workspace. Changing a folder does not move existin
 
 **Keyboard shortcuts** (main window, not while typing in a text field): Space play/pause,
 Home rewind, Left/Right seek 5 s, `+`/`-` zoom, F fit, Esc clear selection, 1–9 mute stem,
-Alt+1–9 solo stem, N notes or waveform on all tracks, L lyrics, Ctrl+R song data dialog, Ctrl+F search, Ctrl+, settings, Ctrl+Q quit.
+Alt+1–9 solo stem, N notes or waveform on all tracks, L lyrics, Ctrl+R song data dialog, Ctrl+Shift+R stems folder in the file manager, Ctrl+J queue, Ctrl+F search, Ctrl+, settings, Ctrl+Q quit.
+In the queue: Up/Down select a task, Delete or Backspace cancels it and what waits for it, Esc closes the queue.
+Markers: C puts the cursor in the name field of the selected chord, or else of the chord at
+the playhead (adds one where there is none), Shift+C new chord starting at the playhead; S
+and Shift+S the same for sections (a new section is made from the selected time range if
+there is one, otherwise it starts on the nearest bar line and takes the rest of the section
+it starts in); T the selected tempo / time signature marker, or else the one in effect at the
+playhead, Shift+T a new one on the nearest bar line; B bar 1 starts at the playhead.
+Enter in a field saves and gives the keyboard back to these shortcuts. With a marker
+selected: Alt+Left/Right move it (one beat; tempo markers one bar; the marker at bar 1 one
+beat, with the grid), Alt+Shift+Left/Right
+move the end of a section or chord, Delete or Backspace remove it.
 Settings: Esc cancel, Ctrl+S save. On macOS, Cmd takes the place of Ctrl.
 
 ### Playback engine (`audio::engine`)
@@ -486,11 +597,24 @@ Settings but not ticked, and the lyrics are their own step ("Transcribe" in the 
 dialog, with a language field), not part of "Analyse". Without stems the analysis
 runs on the mix (chords are then worse, there is no stem activity).
 
-* The app analyses a song the first time it is opened with stems (setting
-  `analysis.auto`, in the wizard and in Settings). "Analyse again" in the song data dialog
-  runs it by hand.
-* The detected tempo map is written if the song has none. A manual run replaces an existing
-  one only with "Replace the tempo map" ticked (CLI: `--overwrite`).
+* The app analyses a song when it is first separated, or the first time it is opened with
+  stems (setting `analysis.auto`, in the wizard and in Settings). "Analyse again" in the song
+  data dialog runs it by hand. In the app the analysis is one task per step in the
+  processing queue (§4), and what a step found shows in the song as soon as that step is
+  done. If the beat model cannot be fetched, the steps that need beats (chords, key changes,
+  sections) are not run; from the CLI and in the wizard they still run on the tempo map the
+  song has.
+* Three kinds of data can be edited by hand: the tempo map (bar 1, tempo and time signature
+  markers), the sections and the chords. An analysis writes each of them if the song has none
+  of that kind. Analysing again leaves a kind the song has exactly as it is, unless its box
+  is ticked in the song data dialog ("Replace tempo and bars", "Replace sections", "Replace
+  chords"; all off, and off again after each run and for each song); then the whole kind is
+  replaced by what was detected. Nothing records whether a section or chord was detected or
+  made by the user. CLI: `--overwrite=tempo,sections,chords` (any of them); `--overwrite`
+  alone means all three.
+* Everything else an analysis finds cannot be edited and is replaced by every run: beats,
+  key and key changes, tuning, loudness, where stems play, notes, drum hits, checks. Lyrics
+  are a separate run with its own button.
 * UI: the transport bar has one "Song data" button (Ctrl+R) that opens a dialog with the
   stems (models, separate) and the analysis (results, analyse); new detection or separation
   features get a section there. The bar itself only shows the detected key after the title
@@ -500,8 +624,8 @@ runs on the mix (chords are then worse, there is no stem activity).
   default.
 * The wizard's "whole library now" option analyses every song after separating it (step
   "Analyse songs"), unless automatic analysis is switched off.
-* Detected sections are marked `auto`. Editing one makes it the user's. A re-run replaces the
-  `auto` ones and adds none while the user has sections of their own.
+* The column `sections.auto` (it once told detected sections from the user's) is still in
+  the database but no longer read or written.
 * The beat model is exported with `cd tools/export && uv run export_beat_this.py --reference`
   and installed like a separation model: `cargo run -p stemsep-cli -- install-model models beat_this`
   (or automatically from the configured model source). Without it everything else still runs,
@@ -512,7 +636,7 @@ runs on the mix (chords are then worse, there is no stem activity).
 * MIDI export ("Export MIDI…" in the song data dialog): one file with a track per stem, the
   drums on the General MIDI drum channel, tempo map and time signatures in front. Tick 0 is
   the start of the audio.
-* CLI: `stemsep-cli analyze <track_id> [--overwrite]`, `midi <track_id> <file.mid>`,
+* CLI: `stemsep-cli analyze <track_id> [--overwrite[=tempo,sections,chords]]`, `midi <track_id> <file.mid>`,
   `lyrics <track_id> [language]`.
 
 Known limits: chords are triads only (a seventh is reported as its triad); section names are
@@ -564,8 +688,8 @@ of the box stays on MIT/Apache/GPL-compatible models.
 
 Not built. Roughly by value; the first group is what the app feels incomplete without.
 
-1. **Tap tempo** — with "Set bar 1 here" the quickest manual way to fix a grid the
-   detection got wrong. Also: dragging tempo markers.
+1. **Tap tempo** — with B (bar 1 at the playhead) the quickest manual way to fix a grid the
+   detection got wrong.
 2. **Export** — selected stems or the current mix (optionally only the selected range) to
    WAV/FLAC; drag a stem out of the app into a DAW.
 3. **Undo/redo** for tempo, section and mixer edits.
@@ -574,8 +698,9 @@ Not built. Roughly by value; the first group is what the app feels incomplete wi
    disk-usage view.
 5. **Model and separation management** — downloading and deleting models from the UI,
    deleting a single separation.
-6. **Job queue panel** — see, reorder, cancel queued separations; batch-separate a
-   multi-selection.
+6. **Queue, remaining** — reordering waiting tasks, running a failed or cancelled task
+   again from the queue, batch-separating a multi-selection, the wizard's run through the
+   same queue, keeping the queue across a settings save.
 7. **Settings, remaining** — moving existing data when a folder changes, re-running the
    wizard.
 8. **Original mix track** — show the unseparated song as an extra (muted) track for A/B.
@@ -651,4 +776,4 @@ stated; none has been revisited except where noted.
 | 17 | **Mixer state (volume/mute/solo) persisted per song** | Reset on every open; solo not persisted | Taste. |
 | 18 | **Layout: sticky order is ruler → tempo/signature → sections**, track headers on the left | Tempo and signature as two lanes; headers on the right | Taste; matches most DAWs. |
 | 19 | **Linux first** (current dev machine); macOS and Windows prepared in the code but never built | All three from the start | gpui supports all three, but audio/GPU/packaging differ per OS. |
-| 20 | **One separation job at a time** | Parallel jobs | Inference already uses all cores / the GPU; parallelism mostly adds memory pressure. |
+| 20 | **One separation (or transcription) at a time; analysis steps next to it**, up to four at once | Everything strictly one after the other; a lane per device | Inference already uses all cores / the GPU; parallel separations mostly add memory pressure. The analysis steps running next to a separation on the CPU slow it down (seen: about 30 s instead of 22 s for a 3:18 song), in exchange for the tempo map showing before the stems are there. |

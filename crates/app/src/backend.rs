@@ -1,11 +1,13 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
+use stemsep_analysis::{Overwrite, steps};
 use stemsep_audio::engine::{Engine, Transport};
-use stemsep_core::jobs::{Jobs, Lane};
+use stemsep_core::jobs::{JobHandle, JobStatus, Jobs, Lane, Summary, Task};
 use stemsep_core::{Settings, Store, scanner};
+use stemsep_separator::models::ModelManifest;
 use stemsep_separator::pipeline;
 
 /// Everything the views share that is not UI state.
@@ -25,6 +27,14 @@ impl Backend {
         let settings_path = Settings::default_path();
         let settings = Settings::load(&settings_path)?;
         let store = Arc::new(Store::open(&settings.db_path())?);
+        // Stems from before songs had readable folder names get them now; see `stem_layout`.
+        match stemsep_core::stem_layout::migrate(&store, &settings) {
+            Ok(done) => done
+                .problems
+                .iter()
+                .for_each(|p| eprintln!("could not rename a stems folder: {p}")),
+            Err(e) => eprintln!("could not rename the stems folders: {e:#}"),
+        }
         let (engine, transport, audio_error) = match Engine::new() {
             Ok(engine) => {
                 let t = engine.transport().clone();
@@ -73,67 +83,189 @@ impl Backend {
         format!("separate:{track_id}")
     }
 
+    /// The task that fetches `model`, if it is not installed: the one already in the queue,
+    /// or a new one.
+    fn model_task(&self, model: &str, batch: u64) -> Option<u64> {
+        let settings = self.settings.borrow().clone();
+        if ModelManifest::is_installed(&settings.models_dir(), model) {
+            return None;
+        }
+        let key = format!("model:{model}");
+        if let Some(job) = self.jobs.find(&key).filter(|j| j.is_active()) {
+            return Some(job.id);
+        }
+        let name = model.to_string();
+        Some(
+            self.jobs.add(
+                Task::new(Lane::Io, key, format!("Download {model}"))
+                    .group("Models")
+                    .batch(batch),
+                move |job| pipeline::ensure_model(&settings, &name, job),
+            ),
+        )
+    }
+
+    /// Queues the separation of a song: the model download if it is needed, then the
+    /// separation, then (for a song that was never analysed or never had stems, unless
+    /// automatic analysis is off) the analysis steps, most of which wait for the stems.
     pub fn separate(&self, track_id: i64, title: &str, model: &str) {
         let key = Self::separation_key(track_id);
         if self.jobs.find(&key).is_some_and(|j| j.is_active()) {
             return;
         }
-        let store = self.store.clone();
+        let batch = self.jobs.new_batch();
+        let download = self.model_task(model, batch);
         let settings = self.settings.borrow().clone();
-        let model = model.to_string();
-        self.jobs.submit(
-            Lane::Separation,
-            key,
-            format!("Separating {title} with {model}"),
+        // Never analysed, or only ever without stems (a step that does not need them may
+        // have run before a separation that was cancelled).
+        let fresh = !matches!(self.store.analysis(track_id), Ok(Some(_)))
+            || !matches!(self.store.separation_for_track(track_id), Ok(Some(_)));
+        let analyse = settings.analysis.auto
+            && fresh
+            && self
+                .analysis_summary(track_id)
+                .is_none_or(|s| !s.is_active());
+        // The stems the model makes are only known once it is installed.
+        let stems = ModelManifest::load(&settings.models_dir(), model)
+            .ok()
+            .map(|m| m.sources);
+        let plan = AnalysisPlan {
+            jobs: self.jobs.clone(),
+            store: self.store.clone(),
+            settings: settings.clone(),
+            track_id,
+            title: title.to_string(),
+            batch,
+        };
+        // Filled in below, for the separation to queue the notes of stems it was the first
+        // to know of.
+        let late_notes: Arc<Mutex<Option<(u64, u64)>>> = Arc::default();
+
+        let store = self.store.clone();
+        let model_name = model.to_string();
+        let (late, late_plan) = (late_notes.clone(), plan.clone());
+        let separation = self.jobs.add(
+            Task::new(Lane::Heavy, key, format!("Separate with {model}"))
+                .group(title)
+                .batch(batch)
+                .after(download),
             move |job| {
-                pipeline::separate_track(&store, &settings, track_id, &model, job).map(|_| ())
-            },
-        );
-    }
-
-    pub fn analysis_key(track_id: i64) -> String {
-        format!("analyze:{track_id}")
-    }
-
-    /// Detects tempo, key, chords, sections, notes and more of a track in the background. With `overwrite`
-    /// the detected tempo map replaces the existing one.
-    pub fn analyze(&self, track_id: i64, title: &str, overwrite: bool) {
-        let key = Self::analysis_key(track_id);
-        if self.jobs.find(&key).is_some_and(|j| j.is_active()) {
-            return;
-        }
-        let store = self.store.clone();
-        let settings = self.settings.borrow().clone();
-        // Not in the separation lane: a song being opened should not wait for a batch of separations.
-        self.jobs
-            .submit(Lane::Io, key, format!("Analysing {title}"), move |job| {
-                let report =
-                    stemsep_analysis::analyze_track(&store, &settings, track_id, overwrite, job)?;
-                for w in &report.warnings {
-                    eprintln!("analysis of track {track_id}: {w}");
+                let separation =
+                    pipeline::separate_track(&store, &settings, track_id, &model_name, job)?;
+                let late = late.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some((separation_task, key_task)) = late {
+                    let stems: Vec<String> =
+                        separation.stems.iter().map(|s| s.name.clone()).collect();
+                    late_plan.notes(&stems, Some(separation_task), key_task);
                 }
                 Ok(())
-            });
+            },
+        );
+        if analyse {
+            let beat_model = self.model_task(stemsep_analysis::beats::MODEL_NAME, batch);
+            let key_task = plan.all_but_notes(Overwrite::NONE, Some(separation), beat_model);
+            match stems {
+                Some(stems) => plan.notes(&stems, Some(separation), key_task),
+                None => {
+                    *late_notes.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((separation, key_task))
+                }
+            }
+        }
+    }
+
+    /// Key prefix of the analysis tasks of a song.
+    pub fn analysis_key(track_id: i64) -> String {
+        format!("analyze:{track_id}:")
+    }
+
+    /// The analysis steps of a song that were queued last, as one piece of work.
+    pub fn analysis_summary(&self, track_id: i64) -> Option<Summary> {
+        self.jobs.summary(&Self::analysis_key(track_id))
+    }
+
+    /// The same, with how many of the steps that are done store something that can be
+    /// selected in the song view (tempo map, chords, sections).
+    pub fn analysis_progress(&self, track_id: i64) -> Option<(Summary, usize)> {
+        let summary = self.analysis_summary(track_id)?;
+        let prefix = Self::analysis_key(track_id);
+        let editable = self
+            .jobs
+            .snapshot()
+            .iter()
+            .filter(|j| j.batch == summary.batch && j.status == JobStatus::Done)
+            .filter_map(|j| j.key.strip_prefix(&prefix))
+            .filter(|step| matches!(*step, "beats" | "chords" | "sections"))
+            .count();
+        Some((summary, editable))
+    }
+
+    /// Queues the analysis of a song: one task per step (beats and tempo, levels and checks,
+    /// key, chords, key changes, sections, the notes of each stem), each waiting only for
+    /// the steps it builds on. `overwrite` says which of the kinds the song already has may
+    /// be replaced.
+    pub fn analyze(&self, track_id: i64, title: &str, overwrite: Overwrite) {
+        if self
+            .analysis_summary(track_id)
+            .is_some_and(|s| s.is_active())
+        {
+            return;
+        }
+        let batch = self.jobs.new_batch();
+        let plan = AnalysisPlan {
+            jobs: self.jobs.clone(),
+            store: self.store.clone(),
+            settings: self.settings.borrow().clone(),
+            track_id,
+            title: title.to_string(),
+            batch,
+        };
+        // A separation of the song that is still in the queue comes first.
+        let separation = self
+            .jobs
+            .find(&Self::separation_key(track_id))
+            .filter(|j| j.is_active())
+            .map(|j| j.id);
+        let beat_model = self.model_task(stemsep_analysis::beats::MODEL_NAME, batch);
+        let key_task = plan.all_but_notes(overwrite, separation, beat_model);
+        let stems: Vec<String> = self
+            .store
+            .separation_for_track(track_id)
+            .ok()
+            .flatten()
+            .map(|s| s.stems.into_iter().map(|s| s.name).collect())
+            .unwrap_or_default();
+        plan.notes(&stems, separation, key_task);
     }
 
     pub fn lyrics_key(track_id: i64) -> String {
         format!("lyrics:{track_id}")
     }
 
-    /// Transcribes the lyrics of a track from its vocal stem in the background. `language`
-    /// is a Whisper language code; empty or `auto` lets the model decide.
+    /// Queues the transcription of a song's lyrics from its vocal stem, after the download
+    /// of the lyrics model if that is needed. `language` is a Whisper language code; empty
+    /// or `auto` lets the model decide.
     pub fn transcribe(&self, track_id: i64, title: &str, language: &str) {
         let key = Self::lyrics_key(track_id);
         if self.jobs.find(&key).is_some_and(|j| j.is_active()) {
             return;
         }
+        let batch = self.jobs.new_batch();
+        let download = self.model_task(stemsep_analysis::lyrics::MODEL_NAME, batch);
+        let separation = self
+            .jobs
+            .find(&Self::separation_key(track_id))
+            .filter(|j| j.is_active())
+            .map(|j| j.id);
         let store = self.store.clone();
         let settings = self.settings.borrow().clone();
         let language = language.trim().to_string();
-        self.jobs.submit(
-            Lane::Io,
-            key,
-            format!("Transcribing the lyrics of {title}"),
+        // With the separation: both take the graphics card, or every core.
+        self.jobs.add(
+            Task::new(Lane::Heavy, key, "Lyrics")
+                .group(title)
+                .batch(batch)
+                .after(download.into_iter().chain(separation)),
             move |job| {
                 let language = (!language.is_empty()).then_some(language.as_str());
                 stemsep_analysis::lyrics::transcribe_track(
@@ -151,6 +283,128 @@ impl Backend {
     }
 }
 
+/// Puts the analysis steps of one song into the queue.
+#[derive(Clone)]
+struct AnalysisPlan {
+    jobs: Jobs,
+    store: Arc<Store>,
+    settings: Settings,
+    track_id: i64,
+    title: String,
+    batch: u64,
+}
+
+impl AnalysisPlan {
+    fn add<T>(
+        &self,
+        step: &str,
+        title: impl Into<String>,
+        after: impl IntoIterator<Item = u64>,
+        body: impl FnOnce(&Store, &Settings, &JobHandle) -> Result<T> + Send + 'static,
+    ) -> u64 {
+        let (store, settings) = (self.store.clone(), self.settings.clone());
+        self.jobs.add(
+            Task::new(
+                Lane::Cpu,
+                format!("{}{step}", Backend::analysis_key(self.track_id)),
+                title,
+            )
+            .group(self.title.clone())
+            .batch(self.batch)
+            .after(after),
+            move |job| body(&store, &settings, job).map(|_| ()),
+        )
+    }
+
+    fn warn(&self, warnings: &[String]) {
+        for w in warnings {
+            eprintln!("analysis of track {}: {w}", self.track_id);
+        }
+    }
+
+    /// Queues every step except the notes and returns the id of the key step, which the
+    /// notes of some stems wait for. `separation` is a separation of the song that is still
+    /// in the queue, `beat_model` the download of the beat model if it is needed. The beat
+    /// step does not wait for the separation: beats are found in the song, not the stems.
+    fn all_but_notes(
+        &self,
+        overwrite: Overwrite,
+        separation: Option<u64>,
+        beat_model: Option<u64>,
+    ) -> u64 {
+        let id = self.track_id;
+        let me = self.clone();
+        let beats = self.add(
+            "beats",
+            "Beats and tempo",
+            beat_model,
+            move |store, settings, job| {
+                let found = steps::beats(store, settings, id, overwrite, job)?;
+                me.warn(&found.warnings);
+                Ok(())
+            },
+        );
+        let me = self.clone();
+        self.add(
+            "levels",
+            "Levels and checks",
+            separation,
+            move |store, _, job| {
+                me.warn(&steps::levels(store, id, job)?.warnings);
+                Ok(())
+            },
+        );
+        let me = self.clone();
+        let key = self.add("key", "Key and tuning", separation, move |store, _, job| {
+            me.warn(&steps::key(store, id, job)?);
+            Ok(())
+        });
+        let with_beats = || separation.into_iter().chain([beats]);
+        let me = self.clone();
+        self.add("chords", "Chords", with_beats(), move |store, _, job| {
+            me.warn(&steps::chords(store, id, overwrite, job)?.warnings);
+            Ok(())
+        });
+        let me = self.clone();
+        self.add("keys", "Key changes", with_beats(), move |store, _, job| {
+            me.warn(&steps::key_changes(store, id, job)?.1);
+            Ok(())
+        });
+        let me = self.clone();
+        self.add(
+            "sections",
+            "Sections",
+            with_beats(),
+            move |store, _, job| {
+                me.warn(&steps::sections(store, id, overwrite, job)?.warnings);
+                Ok(())
+            },
+        );
+        key
+    }
+
+    /// Queues the notes of each stem. They wait for `separation` (one that is still in the
+    /// queue); the stems whose notes are tuned to the song also wait for the key step.
+    fn notes(&self, stems: &[String], separation: Option<u64>, key: u64) {
+        let id = self.track_id;
+        for stem in stems {
+            let title = match stem.as_str() {
+                "drums" => "Drum hits".to_string(),
+                name => format!("Notes: {name}"),
+            };
+            let tuning = steps::notes_need_tuning(stem).then_some(key);
+            let after = separation.into_iter().chain(tuning);
+            let name = stem.clone();
+            self.add(
+                &format!("notes:{stem}"),
+                title,
+                after,
+                move |store, _, job| steps::notes(store, id, &name, job),
+            );
+        }
+    }
+}
+
 pub fn format_time(seconds: f64) -> String {
     let s = seconds.max(0.0);
     format!("{}:{:04.1}", (s / 60.0) as u64, s % 60.0)
@@ -159,4 +413,93 @@ pub fn format_time(seconds: f64) -> String {
 pub fn format_duration(seconds: f64) -> String {
     let s = seconds.max(0.0).round() as u64;
     format!("{}:{:02}", s / 60, s % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// What each analysis task of a song waits for, by the step part of its key.
+    #[test]
+    fn analysis_tasks_wait_for_what_they_build_on() {
+        let jobs = Jobs::new();
+        let release = Arc::new(AtomicBool::new(false));
+        let hold = release.clone();
+        // Stands in for a separation that is still running.
+        let separation = jobs.submit(Lane::Heavy, "separate:7", "Separate", move |job| {
+            while !hold.load(Ordering::Relaxed) && !job.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        });
+        let plan = AnalysisPlan {
+            jobs: jobs.clone(),
+            store: Arc::new(Store::open_in_memory().unwrap()),
+            settings: Settings::default(),
+            track_id: 7,
+            title: "Song".into(),
+            batch: jobs.new_batch(),
+        };
+        let key = plan.all_but_notes(Overwrite::NONE, Some(separation), None);
+        let stems = ["drums", "bass", "other", "vocals"].map(String::from);
+        plan.notes(&stems, Some(separation), key);
+
+        let tasks = jobs.snapshot();
+        let id = |step: &str| {
+            tasks
+                .iter()
+                .find(|t| t.key == format!("analyze:7:{step}"))
+                .unwrap_or_else(|| panic!("no task for {step}"))
+                .id
+        };
+        let deps = |step: &str| {
+            let mut deps = tasks
+                .iter()
+                .find(|t| t.id == id(step))
+                .unwrap()
+                .deps
+                .clone();
+            deps.sort();
+            deps
+        };
+        let beats = id("beats");
+        assert_eq!(id("key"), key);
+        // Beats are found in the song itself: they do not wait for the stems.
+        assert!(deps("beats").is_empty());
+        for step in ["levels", "key", "notes:drums", "notes:other"] {
+            assert_eq!(deps(step), [separation], "{step}");
+        }
+        for step in ["chords", "keys", "sections"] {
+            assert_eq!(deps(step), [separation, beats], "{step}");
+        }
+        for step in ["notes:bass", "notes:vocals"] {
+            assert_eq!(deps(step), [separation, key], "{step}");
+        }
+        assert_eq!(tasks.len(), 11);
+
+        // Cancelling the separation takes every step that reads the stems along; the beats
+        // (which fail here for want of a song, as they would not in the app) are not
+        // touched by it.
+        jobs.cancel(separation);
+        let tasks = jobs.snapshot();
+        for t in tasks.iter().filter(|t| t.key != "analyze:7:beats") {
+            assert!(
+                t.status == JobStatus::Cancelled || t.cancelling,
+                "{} is {:?}",
+                t.key,
+                t.status
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while jobs.has_active() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            jobs.find("analyze:7:beats").unwrap().status,
+            JobStatus::Failed
+        );
+        release.store(true, Ordering::Relaxed);
+    }
 }
