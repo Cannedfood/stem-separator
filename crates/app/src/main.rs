@@ -1,6 +1,21 @@
 // No console window next to the app in Windows release builds.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+/// A keystroke with the platform's main modifier: `primary!("s")` is `cmd-s` on macOS and
+/// `ctrl-s` elsewhere. (gpui's own `secondary-` prefix is not resolved by `KeyBinding::new`.)
+#[cfg(target_os = "macos")]
+macro_rules! primary {
+    ($key:literal) => {
+        concat!("cmd-", $key)
+    };
+}
+#[cfg(not(target_os = "macos"))]
+macro_rules! primary {
+    ($key:literal) => {
+        concat!("ctrl-", $key)
+    };
+}
+
 mod backend;
 mod daw;
 mod library;
@@ -22,7 +37,7 @@ use gpui_kit::component::button::Button;
 use stemsep_core::Settings;
 
 /// How a shortcut with the platform's main modifier is written: Cmd on macOS, Ctrl elsewhere.
-/// The bindings themselves use gpui's `secondary` modifier, which follows the same rule.
+/// The bindings themselves use `primary!`, which follows the same rule.
 pub(crate) fn shortcut(key: &str) -> String {
     format!(
         "{}+{key}",
@@ -271,9 +286,9 @@ fn main() {
             daw::init(cx);
             settings_view::bind_keys(cx);
             cx.bind_keys([
-                KeyBinding::new("secondary-,", OpenSettings, Some("Workspace")),
-                KeyBinding::new("secondary-f", FocusSearch, Some("Workspace")),
-                KeyBinding::new("secondary-q", Quit, None),
+                KeyBinding::new(primary!(","), OpenSettings, Some("Workspace")),
+                KeyBinding::new(primary!("f"), FocusSearch, Some("Workspace")),
+                KeyBinding::new(primary!("q"), Quit, None),
             ]);
             cx.on_action(|_: &Quit, cx| cx.quit());
             let options = WindowOptions {

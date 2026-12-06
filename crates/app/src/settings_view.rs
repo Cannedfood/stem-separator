@@ -19,7 +19,7 @@ actions!(settings, [CancelSettings, SaveSettings]);
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("escape", CancelSettings, Some("Settings")),
-        KeyBinding::new("secondary-s", SaveSettings, Some("Settings")),
+        KeyBinding::new(primary!("s"), SaveSettings, Some("Settings")),
     ]);
 }
 

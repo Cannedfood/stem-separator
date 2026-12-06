@@ -71,7 +71,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("+", ZoomIn, ctx),
         KeyBinding::new("-", ZoomOut, ctx),
         KeyBinding::new("f", ZoomFit, ctx),
-        KeyBinding::new("secondary-r", OpenStems, ctx),
+        KeyBinding::new(primary!("r"), OpenStems, ctx),
     ]);
     macro_rules! stem_keys {
         ($($n:literal $mute:ident $solo:ident),*) => {
