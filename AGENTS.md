@@ -1,1 +1,2 @@
 - Ocassionally run `cargo clippy --fix --allow-dirty --allow-staged --all` and `cargo fmt` to make sure the coding style is consistent.
+- This app should be cross-platform (MacOS, Windows, Linux) and compatible with most hardware.
