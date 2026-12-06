@@ -55,4 +55,4 @@ done
 
 echo
 echo "site: $site ($(du -sh "$site" | cut -f1)); app archive $(du -sh "$site/download/$archive" | cut -f1)"
-echo "upload it as the root; model source: <base-url>/models"
+echo "upload the contents of $site wherever the site is served; the model source is that URL + /models"
