@@ -45,6 +45,8 @@ pub struct SeparationSettings {
     pub download_models: String,
     /// Where model files are downloaded from (`<base_url>/<file>`).
     pub models_base_url: Option<String>,
+    /// flac | wav | ogg | mp3: the file format new stems are written in.
+    pub stem_format: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -74,6 +76,7 @@ impl Default for SeparationSettings {
             device: "auto".into(),
             download_models: "on_demand".into(),
             models_base_url: None,
+            stem_format: "flac".into(),
         }
     }
 }

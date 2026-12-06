@@ -6,6 +6,212 @@ use flacenc::error::Verify;
 
 use crate::AudioBuffer;
 
+/// The file format stems are stored in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StemFormat {
+    Flac,
+    Wav,
+    Mp3,
+    Ogg,
+}
+
+impl StemFormat {
+    /// In the order they are offered.
+    pub const ALL: [Self; 4] = [Self::Flac, Self::Wav, Self::Ogg, Self::Mp3];
+
+    /// The format a stored setting stands for; unknown values mean the default, FLAC.
+    pub fn from_setting(value: &str) -> Self {
+        let value = value.trim().to_ascii_lowercase();
+        Self::ALL
+            .into_iter()
+            .find(|f| f.id() == value)
+            .unwrap_or(Self::Flac)
+    }
+
+    /// The setting value, which is also the file extension.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Flac => "flac",
+            Self::Wav => "wav",
+            Self::Mp3 => "mp3",
+            Self::Ogg => "ogg",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Flac => "FLAC",
+            Self::Wav => "WAV",
+            Self::Mp3 => "MP3",
+            Self::Ogg => "Ogg Vorbis",
+        }
+    }
+
+    pub fn note(self) -> &'static str {
+        match self {
+            Self::Flac => "Lossless, about half the size of WAV. Opens in every audio program.",
+            Self::Wav => "Lossless and uncompressed: the largest files, readable by anything.",
+            Self::Mp3 => "Lossy, about 190 kbit/s: small files that play everywhere.",
+            Self::Ogg => {
+                "Lossy, about 190 kbit/s: small files, better quality than MP3 at that size."
+            }
+        }
+    }
+
+    /// Size on disk compared to FLAC, as a rough factor for estimates.
+    pub fn relative_size(self) -> f64 {
+        match self {
+            Self::Flac => 1.0,
+            Self::Wav => 2.0,
+            Self::Mp3 | Self::Ogg => 0.25,
+        }
+    }
+}
+
+/// Writes `audio` to `path` in the given format.
+pub fn write_stem(path: &Path, audio: &AudioBuffer, format: StemFormat) -> Result<()> {
+    match format {
+        StemFormat::Flac => write_flac(path, audio),
+        StemFormat::Wav => write_wav(path, audio),
+        StemFormat::Mp3 => write_mp3(path, audio),
+        StemFormat::Ogg => write_ogg(path, audio),
+    }
+}
+
+fn save(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, bytes)?;
+    Ok(())
+}
+
+fn to_i16(samples: &[f32]) -> impl Iterator<Item = i16> + '_ {
+    samples
+        .iter()
+        .map(|s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16)
+}
+
+/// Writes a 16-bit PCM WAV file. Samples are clipped to [-1, 1].
+pub fn write_wav(path: &Path, audio: &AudioBuffer) -> Result<()> {
+    let data_len = audio.samples.len() * 2;
+    let riff_len = u32::try_from(36 + data_len).map_err(|_| anyhow!("too long for a WAV file"))?;
+    let channels = audio.channels as u16;
+    let mut out = Vec::with_capacity(44 + data_len);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_len.to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&audio.sample_rate.to_le_bytes());
+    out.extend_from_slice(&(audio.sample_rate * channels as u32 * 2).to_le_bytes());
+    out.extend_from_slice(&(channels * 2).to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(data_len as u32).to_le_bytes());
+    for s in to_i16(&audio.samples) {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    save(path, &out)
+}
+
+/// Writes an MP3 file with LAME: variable bit rate, quality 2 (about 190 kbit/s for stereo).
+///
+/// The file starts with a LAME tag that states the encoder delay and padding, so a decoder
+/// that honours it (symphonia does) returns exactly the frames that went in, and the stems
+/// stay aligned with each other and with the tempo map.
+pub fn write_mp3(path: &Path, audio: &AudioBuffer) -> Result<()> {
+    use mp3lame_encoder::{Builder, FlushGap, InterleavedPcm, MonoPcm, Quality, VbrMode};
+
+    if audio.channels > 2 {
+        return Err(anyhow!("MP3 holds at most two channels"));
+    }
+    fn err<E: std::fmt::Debug>(what: &'static str) -> impl Fn(E) -> anyhow::Error {
+        move |e| anyhow!("mp3 {what}: {e:?}")
+    }
+    let mut builder = Builder::new().ok_or_else(|| anyhow!("mp3: no encoder"))?;
+    builder
+        .set_num_channels(audio.channels as u8)
+        .map_err(err("channels"))?;
+    builder
+        .set_sample_rate(audio.sample_rate)
+        .map_err(err("sample rate"))?;
+    builder
+        .set_vbr_mode(VbrMode::Mtrh)
+        .map_err(err("vbr mode"))?;
+    builder
+        .set_vbr_quality(Quality::NearBest)
+        .map_err(err("vbr quality"))?;
+    builder
+        .set_quality(Quality::NearBest)
+        .map_err(err("quality"))?;
+    builder.set_to_write_vbr_tag(true).map_err(err("vbr tag"))?;
+    let mut encoder = builder.build().map_err(err("setup"))?;
+
+    let pcm: Vec<i16> = to_i16(&audio.samples).collect();
+    let mut data = Vec::new();
+    // A few seconds at a time, so that the output buffer stays small.
+    for chunk in pcm.chunks(audio.channels * 65536) {
+        data.reserve(mp3lame_encoder::max_required_buffer_size(
+            chunk.len() / audio.channels,
+        ));
+        if audio.channels == 2 {
+            encoder.encode_to_vec(InterleavedPcm(chunk), &mut data)
+        } else {
+            encoder.encode_to_vec(MonoPcm(chunk), &mut data)
+        }
+        .map_err(err("encode"))?;
+    }
+    data.reserve(mp3lame_encoder::max_required_buffer_size(0));
+    encoder
+        .flush_to_vec::<FlushGap>(&mut data)
+        .map_err(err("flush"))?;
+
+    // LAME left an empty frame at the start of the audio for its tag, which is only complete
+    // now: it holds the encoder delay and padding. Fill it in.
+    let start = encoder.id3v2_tag_size();
+    let mut tag = Vec::with_capacity(encoder.lame_tag_size());
+    if encoder.lame_tag_size() > 0 {
+        encoder
+            .lame_tag_encode_to_vec(&mut tag)
+            .ok_or_else(|| anyhow!("mp3: could not write the LAME tag"))?;
+    }
+    data.get_mut(start..start + tag.len())
+        .ok_or_else(|| anyhow!("mp3: no room for the LAME tag"))?
+        .copy_from_slice(&tag);
+    save(path, &data)
+}
+
+/// Writes an Ogg Vorbis file at quality 6 (about 190 kbit/s for stereo).
+pub fn write_ogg(path: &Path, audio: &AudioBuffer) -> Result<()> {
+    use std::num::{NonZeroU8, NonZeroU32};
+    use vorbis_rs::{VorbisBitrateManagementStrategy, VorbisEncoderBuilder};
+
+    let err = |e| anyhow!("ogg: {e}");
+    let rate = NonZeroU32::new(audio.sample_rate).ok_or_else(|| anyhow!("ogg: no sample rate"))?;
+    let channels = u8::try_from(audio.channels)
+        .ok()
+        .and_then(NonZeroU8::new)
+        .ok_or_else(|| anyhow!("ogg: unsupported channel count"))?;
+    // A fixed serial number: the same audio always gives the same file.
+    let mut builder = VorbisEncoderBuilder::new_with_serial(rate, channels, Vec::new(), 1);
+    builder.bitrate_management_strategy(VorbisBitrateManagementStrategy::QualityVbr {
+        target_quality: 0.6,
+    });
+    let mut encoder = builder.build().map_err(err)?;
+    let mut planar = vec![Vec::with_capacity(4096); audio.channels];
+    for chunk in audio.samples.chunks(audio.channels * 4096) {
+        for (c, plane) in planar.iter_mut().enumerate() {
+            plane.clear();
+            plane.extend(chunk.iter().skip(c).step_by(audio.channels));
+        }
+        encoder.encode_audio_block(&planar).map_err(err)?;
+    }
+    let out = encoder.finish().map_err(err)?;
+    save(path, &out)
+}
+
 /// Writes a 16-bit FLAC file. Samples are clipped to [-1, 1].
 ///
 /// The audio is padded with silence to a whole number of FLAC blocks (at most 4095 extra
@@ -34,11 +240,7 @@ pub fn write_flac(path: &Path, audio: &AudioBuffer) -> Result<()> {
     stream
         .write(&mut sink)
         .map_err(|e| anyhow!("flac write: {e:?}"))?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, sink.as_slice())?;
-    Ok(())
+    save(path, sink.as_slice())
 }
 
 #[cfg(test)]
@@ -71,5 +273,80 @@ mod tests {
             .fold(0.0, f32::max);
         assert!(err < 1.0 / 16000.0, "max err {err}");
         assert!(back.samples[frames * 2..].iter().all(|s| *s == 0.0));
+    }
+
+    /// Two clicks in silence: easy to find again, whatever the codec does to the level.
+    fn clicks() -> (AudioBuffer, [usize; 2]) {
+        let frames = 44100 * 2;
+        let at = [10_000, 70_001];
+        let mut samples = vec![0.0f32; frames * 2];
+        for &f in &at {
+            for i in 0..40 {
+                let v = if i % 2 == 0 { 0.8 } else { -0.8 };
+                samples[(f + i) * 2] = v;
+                samples[(f + i) * 2 + 1] = v;
+            }
+        }
+        (AudioBuffer::new(44100, 2, samples), at)
+    }
+
+    /// The first frame louder than 0.2 at or after `from`.
+    fn onset(audio: &AudioBuffer, from: usize) -> usize {
+        (from..audio.frames())
+            .find(|&f| audio.samples[f * 2].abs() > 0.2)
+            .expect("no click found")
+    }
+
+    fn roundtrip(format: StemFormat) -> (AudioBuffer, AudioBuffer, [usize; 2]) {
+        let (audio, at) = clicks();
+        let path = std::env::temp_dir().join(format!(
+            "stemsep-enc-{}.{}",
+            std::process::id(),
+            format.id()
+        ));
+        write_stem(&path, &audio, format).unwrap();
+        let back = crate::decode::decode_file(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!((back.sample_rate, back.channels), (44100, 2));
+        (audio, back, at)
+    }
+
+    #[test]
+    fn wav_roundtrip_is_exact() {
+        let (audio, back, _) = roundtrip(StemFormat::Wav);
+        assert_eq!(back.frames(), audio.frames());
+        let err = audio
+            .samples
+            .iter()
+            .zip(&back.samples)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(err < 1.0 / 16000.0, "max err {err}");
+    }
+
+    /// Lossy stems must not shift in time: they are mixed with each other and laid over the
+    /// tempo map, so a codec delay would be audible and visible.
+    #[test]
+    fn lossy_formats_keep_length_and_timing() {
+        for format in [StemFormat::Mp3, StemFormat::Ogg] {
+            let (audio, back, at) = roundtrip(format);
+            assert_eq!(back.frames(), audio.frames(), "{format:?} length");
+            for click in at {
+                let found = onset(&back, click.saturating_sub(2000));
+                assert!(
+                    found.abs_diff(click) <= 2,
+                    "{format:?}: click at {click} came back at {found}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn settings_values() {
+        for format in StemFormat::ALL {
+            assert_eq!(StemFormat::from_setting(format.id()), format);
+        }
+        assert_eq!(StemFormat::from_setting(" OGG "), StemFormat::Ogg);
+        assert_eq!(StemFormat::from_setting("aiff"), StemFormat::Flac);
     }
 }

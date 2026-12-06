@@ -8,11 +8,12 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use stemsep_audio::encode::StemFormat;
 use stemsep_core::Settings;
 use stemsep_core::settings::free_space;
 use stemsep_separator::models::{ANALYSIS_MODELS, CATALOG, ModelManifest, is_url};
 
-use crate::wizard::{DEVICES, can_create_in, device_choice, format_size};
+use crate::wizard::{DEVICES, can_create_in, device_choice, format_size, stem_format_choice};
 
 actions!(settings, [CancelSettings, SaveSettings]);
 
@@ -45,6 +46,7 @@ pub struct SettingsView {
     stems_dir: Option<PathBuf>,
     default_model: String,
     device: String,
+    stem_format: StemFormat,
     auto_analysis: bool,
     source: Entity<InputState>,
     error: Option<String>,
@@ -85,6 +87,7 @@ impl SettingsView {
             stems_dir: settings.stems_dir.clone(),
             default_model: settings.separation.default_model.clone(),
             device: device_choice(&settings.separation.device).0.to_string(),
+            stem_format: StemFormat::from_setting(&settings.separation.stem_format),
             auto_analysis: settings.analysis.auto,
             source,
             error: None,
@@ -112,6 +115,9 @@ impl SettingsView {
         // Leave an untouched setting as it was written, so "no change" is recognised.
         if device_choice(&s.separation.device).0 != self.device {
             s.separation.device = self.device.clone();
+        }
+        if StemFormat::from_setting(&s.separation.stem_format) != self.stem_format {
+            s.separation.stem_format = self.stem_format.id().to_string();
         }
         let source = self.source_text(cx);
         s.separation.models_base_url = (!source.is_empty()).then_some(source);
@@ -416,6 +422,12 @@ impl Render for SettingsView {
                             }),
                         )))
                     })
+                    .child(stem_format_choice(self.stem_format, cx, |this, format| {
+                        this.stem_format = format;
+                    }))
+                    .child(div().text_xs().text_color(muted_fg).child(
+                        "Used for stems made from now on. Existing stems stay as they are until a song is separated again.",
+                    ))
                     .when(moved, |d| {
                         d.child(div().text_sm().text_color(warning).child(
                             "Existing data is not moved. A new data folder starts with an empty library and no models; \

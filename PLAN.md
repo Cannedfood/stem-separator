@@ -29,6 +29,7 @@ M0–M7 are implemented; M8 (polish, packaging) is not started.
 | GPU separation (WebGPU) | done | parity with PyTorch and a benchmark through the CLI |
 | Incremental stem loading + peaks cache | built | loader tested against one-shot decoding (unit test); growing waveform, cached waveform with a veil over the unloaded part and playback during loading seen in screenshots |
 | Typed stem volume, double-click reset | built | typed a value and reset by double-click in the headless session |
+| Stem formats (FLAC, WAV, Ogg Vorbis, MP3) | built | unit tests: WAV exact, MP3 and Ogg come back with the same length and clicks within 2 samples of where they were; one song separated in each format through the CLI; MP3 stems opened in the app; format picked and saved in Settings |
 | Keyboard shortcuts | built | Space, Ctrl+R and Esc tried; the others not |
 | macOS and Windows | prepared | never built or run there |
 | Website (`website/`) | built | built and viewed in a browser at desktop and phone width; not deployed, download and source links are placeholders (`website/src/data/site.ts`) |
@@ -83,7 +84,7 @@ playback) unit-testable and usable from a small CLI for debugging.
 | STFT / iSTFT | `realfft` / `rustfft` |
 | Decoding | `symphonia` (mp3, flac, wav, ogg, aac/m4a) |
 | Resampling | own windowed-sinc resampler (`audio::resample`) |
-| Stem encoding | `flacenc`; files are padded with up to 4095 frames of silence, because symphonia rejects flacenc files that end in a short block |
+| Stem encoding | FLAC: `flacenc`; WAV: own writer; MP3: `mp3lame-encoder` (LAME, LGPL); Ogg Vorbis: `vorbis_rs`. The last two compile bundled C code. FLAC files are padded with up to 4095 frames of silence, because symphonia rejects flacenc files that end in a short block |
 | Audio output | `cpal` |
 | Tags | `lofty` |
 | Database | `rusqlite` (bundled SQLite, FTS5) |
@@ -157,7 +158,7 @@ length. The downloader verifies the hash and supports resume. The beat model for
   library.db            SQLite
   models/               *.onnx and their manifests
   stems/<track_id>/<model>/
-      drums.flac  bass.flac  other.flac  vocals.flac
+      drums.flac  bass.flac  other.flac  vocals.flac   (or .wav / .ogg / .mp3)
       drums.peaks …     waveform peaks per stem (cache, rebuilt when missing or stale)
 ```
 
@@ -177,6 +178,7 @@ default_model = "htdemucs"
 device = "auto"                        # auto | cpu | gpu
 download_models = "on_demand"          # on_demand | upfront (what the wizard chose)
 models_base_url = "/path/or/https://…" # where models are fetched from
+stem_format = "flac"                   # flac | wav | ogg | mp3, for stems made from now on
 
 [analysis]
 auto = true                            # analyse a song when it is first opened with stems
@@ -221,7 +223,7 @@ The wizard has two strictly separated phases.
 
 1. **Library folders** — add/remove folders; live count of audio files found (cheap
    background count, purely informational).
-2. **Storage** — data dir and stems dir, with free-space display.
+2. **Storage** — data dir and stems dir, with free-space display, and the stem format.
 3. **Models** — per model a checkbox with download size ("now", or when first needed;
    `htdemucs` and the beat model are on by default), the model source, and the compute
    device: automatic / graphics card / CPU.
@@ -565,7 +567,7 @@ stated; none has been revisited except where noted.
 | 2 | **We host converted `.onnx` models** (e.g. GitHub Releases or Hugging Face) | Ship the converter and convert on the user's machine (needs Python → defeats the point); bundle models in the installer (large download, no on-demand) | **Still open:** there is no host yet; it needs an account/location you control, and the weight licences must allow redistribution (see the licence rule in §8). |
 | 3 | **GPU through ONNX Runtime's WebGPU provider, built in; device `auto`** (changed from "CPU by default, GPU as optional download") | Vendor providers (CUDA, DirectML, CoreML, MIGraphX) as optional downloads; CPU only | One code path for all vendors and nothing to download, at the price of shipping Dawn (~tens of MB) and possibly less speed than a vendor provider. |
 | 4 | **Default model `htdemucs`** (4 stems) | `htdemucs_ft` (better, 4× slower), `htdemucs_6s` (guitar + piano) | Taste/quality vs. speed. |
-| 5 | **Stems stored as FLAC** at 44.1 kHz/16-bit | WAV (bigger, trivial, 32-bit float possible); Opus/OGG (small, lossy) | FLAC ≈ half the disk of WAV; 16-bit loses nothing audible but float WAV is "purer" for export. |
+| 5 | **Stems stored as FLAC by default** (16-bit, at the model's 44.1 kHz); WAV, Ogg Vorbis and MP3 can be chosen in the wizard and in Settings | Another default; float WAV; Opus; a quality setting for the lossy formats (fixed at about 190 kbit/s) | FLAC loses nothing and takes about half of WAV (90 MB against 172 MB for a 4:14 song with four stems; Ogg and MP3: 22 MB). Lossy stems are a sensible choice for large libraries, but separating adds artefacts of its own and a lossy codec adds more, so it is not the default. |
 | 6 | **Stems fully decoded into RAM for playback** | Stream from disk with read-ahead ring buffers | Simple and makes looping trivial, but ~100 MB per stem per 5 min as f32 (a 10-min 6-stem song ≈ 1.3 GB). Could store i16 in RAM to halve it. |
 | 7 | **SQLite for library + tempo/sections, TOML for settings** | Per-song JSON/TOML sidecar for tempo/sections (portable, hand-editable, survives DB loss) | Sidecars are nicer if you ever want to share/version song annotations. |
 | 8 | **Sections stored in seconds**, snapped to the grid only while editing | Store in bars/beats so they move when the tempo map is edited | Seconds keeps sections glued to the audio while you fix the grid; musical positions are nicer once the grid is right. |

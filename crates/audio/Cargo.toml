@@ -9,4 +9,6 @@ anyhow = "1.0.105"
 cpal = "0.18.2"
 crossbeam-channel = "0.5.17"
 flacenc = "0.5.1"
+mp3lame-encoder = "0.3"
 symphonia = { version = "0.6.1", features = ["all"] }
+vorbis_rs = "0.5"

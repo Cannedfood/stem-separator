@@ -13,6 +13,7 @@ use gpui_kit::component::progress::Progress;
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use stemsep_audio::encode::StemFormat;
 use stemsep_core::jobs::format_eta;
 use stemsep_core::settings::free_space;
 use stemsep_core::{Settings, scanner};
@@ -23,6 +24,7 @@ pub struct SetupFinished;
 
 const PAGES: [&str; 5] = ["Library", "Storage", "Models", "Processing", "Summary"];
 /// Rough size of the stems of one song (four FLAC files), for the disk-space estimate.
+/// Stems of one song as FLAC; other formats are scaled from this.
 const STEMS_PER_SONG: u64 = 70_000_000;
 
 pub struct Wizard {
@@ -87,6 +89,36 @@ pub(crate) const DEVICES: [(&str, &str, &str); 3] = [
         "Always the CPU. Slower, but independent of the graphics driver.",
     ),
 ];
+
+/// Buttons to choose the format stems are stored in, with a note about the chosen one.
+pub(crate) fn stem_format_choice<V: 'static>(
+    current: StemFormat,
+    cx: &mut Context<V>,
+    set: impl Fn(&mut V, StemFormat) + Copy + 'static,
+) -> Div {
+    let muted_fg = cx.theme().muted_foreground;
+    div()
+        .v_flex()
+        .gap_1()
+        .child(div().text_sm().child("Store stems as"))
+        .child(
+            div()
+                .h_flex()
+                .gap_2()
+                .children(StemFormat::ALL.into_iter().enumerate().map(|(i, format)| {
+                    let b = Button::new(("stem-format", i))
+                        .small()
+                        .label(format.label());
+                    (if format == current { b.primary() } else { b }).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            set(this, format);
+                            cx.notify();
+                        },
+                    ))
+                })),
+        )
+        .child(div().text_xs().text_color(muted_fg).child(current.note()))
+}
 
 /// The `DEVICES` entry a stored setting stands for; unknown values mean automatic.
 pub(crate) fn device_choice(setting: &str) -> &'static (&'static str, &'static str, &'static str) {
@@ -227,9 +259,18 @@ impl Wizard {
             .sum()
     }
 
+    fn stem_format(&self) -> StemFormat {
+        StemFormat::from_setting(&self.base.separation.stem_format)
+    }
+
+    /// Roughly what the stems of one song take in the chosen format.
+    fn stems_per_song(&self) -> u64 {
+        (STEMS_PER_SONG as f64 * self.stem_format().relative_size()) as u64
+    }
+
     fn stems_bytes(&self) -> u64 {
         if self.separate_library {
-            self.song_count() as u64 * STEMS_PER_SONG
+            self.song_count() as u64 * self.stems_per_song()
         } else {
             0
         }
@@ -507,7 +548,7 @@ impl Wizard {
         let data_note = format!("Library database and models. {}.", free(&self.data_dir));
         let stems_note = format!(
             "Separated stems, roughly {} per song. {}.",
-            format_size(STEMS_PER_SONG),
+            format_size(self.stems_per_song()),
             free(&self.stems_dir())
         );
         let custom = self.stems_dir.is_some();
@@ -560,6 +601,13 @@ impl Wizard {
                     ),
                 )
             })
+            .child(stem_format_choice(
+                self.stem_format(),
+                cx,
+                |this, format| {
+                    this.base.separation.stem_format = format.id().to_string();
+                },
+            ))
     }
 
     fn page_models(&self, cx: &mut Context<Self>) -> Div {
@@ -720,7 +768,7 @@ impl Wizard {
                 format!(
                     "Setup separates all {songs} songs{} before it finishes. Needs about {} for stems and can take a long time.",
                     if self.base.analysis.auto { " and analyses them" } else { "" },
-                    format_size(songs as u64 * STEMS_PER_SONG)
+                    format_size(songs as u64 * self.stems_per_song())
                 ),
                 cx,
             ))
@@ -772,6 +820,10 @@ impl Wizard {
             (
                 "Stems folder".to_string(),
                 self.stems_dir().display().to_string(),
+            ),
+            (
+                "Stem format".to_string(),
+                self.stem_format().label().to_string(),
             ),
             (
                 "Models now".to_string(),
