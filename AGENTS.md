@@ -1,3 +1,4 @@
 - Ocassionally run `cargo clippy --fix --allow-dirty --allow-staged --all` and `cargo fmt` to make sure the coding style is consistent.
 - This app should be cross-platform (MacOS, Windows, Linux) and compatible with most hardware.
 - Never start the app on the user's screen. To run, screenshot or click through it, follow `.claude/skills/run-headless/SKILL.md` (headless Wayland session).
+- The website is in `website/` (Astro, static, no client-side JavaScript): `npm ci`, then `npm run build` there builds it into `website/dist` and prints the bundle sizes. Keep it free of scripts and web fonts.

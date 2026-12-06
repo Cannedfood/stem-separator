@@ -1,0 +1,292 @@
+/* One small stylesheet for the whole page, inlined into the HTML by the build.
+   No web fonts: the system UI font is already on the visitor's machine. */
+
+:root {
+  color-scheme: dark;
+  --bg: #0a0a0a;
+  --panel: #111;
+  --line: #262626;
+  --text: #ededed;
+  --dim: #a1a1a1;
+  --accent: #3b8eed;
+}
+
+*,
+::before,
+::after {
+  box-sizing: border-box;
+}
+
+html {
+  scroll-behavior: smooth;
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 17px/1.6 system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+h1,
+h2,
+h3,
+p,
+ul {
+  margin: 0;
+}
+
+h1,
+h2 {
+  line-height: 1.1;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+}
+
+h1 {
+  font-size: clamp(2.3rem, 6vw, 4.2rem);
+}
+
+h2 {
+  font-size: clamp(1.7rem, 3.5vw, 2.4rem);
+}
+
+h3 {
+  font-size: 1.05rem;
+}
+
+p {
+  color: var(--dim);
+  text-wrap: pretty;
+}
+
+a {
+  color: inherit;
+}
+
+ul {
+  padding: 0;
+  list-style: none;
+}
+
+.wrap {
+  width: min(1120px, 94vw);
+  margin-inline: auto;
+}
+
+/* ---- header ---- */
+
+.top,
+nav,
+.brand {
+  display: flex;
+  align-items: center;
+}
+
+.top {
+  justify-content: space-between;
+  padding-block: 18px;
+}
+
+.brand {
+  gap: 10px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.logo {
+  width: 24px;
+  height: 24px;
+}
+
+nav {
+  gap: clamp(12px, 3vw, 28px);
+  font-size: 0.95rem;
+}
+
+nav a:not(.btn) {
+  color: var(--dim);
+  text-decoration: none;
+}
+
+nav a:hover {
+  color: var(--text);
+}
+
+/* ---- buttons ---- */
+
+.btn {
+  display: inline-block;
+  padding: 0.6em 1.3em;
+  border: 1px solid var(--text);
+  border-radius: 8px;
+  background: var(--text);
+  color: var(--bg);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.btn:hover {
+  opacity: 0.85;
+}
+
+.btn.ghost {
+  border-color: var(--line);
+  background: none;
+  color: var(--text);
+}
+
+.btn.small {
+  padding: 0.35em 0.9em;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+/* ---- hero ---- */
+
+.hero {
+  padding-block: clamp(32px, 7vw, 88px) 0;
+  text-align: center;
+}
+
+.lead {
+  max-width: 44rem;
+  margin: 1.3rem auto 0;
+  font-size: clamp(1.05rem, 2vw, 1.25rem);
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  justify-content: center;
+  margin-block: 2rem clamp(40px, 6vw, 72px);
+}
+
+/* ---- screenshots ---- */
+
+.shot {
+  display: block;
+  width: 100%;
+  height: auto;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #0c0c0c;
+}
+
+/* The four stem colours as a soft glow behind the main screenshot. */
+.hero .shot {
+  box-shadow:
+    -18vw -2vw 14vw -10vw #e5484d55,
+    -6vw -5vw 14vw -10vw #f5a52444,
+    6vw -5vw 14vw -10vw #30a46c44,
+    18vw -2vw 14vw -10vw #3b8eed55,
+    0 30px 60px #000;
+}
+
+/* ---- features ---- */
+
+.feature {
+  display: grid;
+  gap: clamp(24px, 5vw, 64px);
+  align-items: center;
+  padding-top: clamp(72px, 11vw, 140px);
+}
+
+.feature p {
+  margin-top: 1rem;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 14px;
+  margin-top: clamp(72px, 11vw, 140px);
+}
+
+.grid li {
+  padding: 22px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+}
+
+.grid p {
+  margin-top: 0.4rem;
+  font-size: 0.95rem;
+}
+
+/* A short bar in a stem colour above each title. */
+.grid h3::before {
+  display: block;
+  width: 28px;
+  height: 4px;
+  margin-bottom: 14px;
+  border-radius: 2px;
+  background: var(--c, var(--dim));
+  content: '';
+}
+
+/* ---- download ---- */
+
+.download {
+  padding-top: clamp(72px, 11vw, 140px);
+  text-align: center;
+}
+
+.os {
+  margin-top: 2.5rem;
+  text-align: left;
+}
+
+.os h3 {
+  font-size: 1.3rem;
+}
+
+.os h3::before {
+  content: none;
+}
+
+.os .btn {
+  margin: 1.1rem 8px 0 0;
+  font-size: 0.95rem;
+}
+
+footer {
+  margin-top: clamp(72px, 11vw, 140px);
+  padding-block: 28px;
+  border-top: 1px solid var(--line);
+  font-size: 0.9rem;
+}
+
+@media (min-width: 900px) {
+  .feature {
+    grid-template-columns: 5fr 7fr;
+  }
+
+  .flip > div {
+    order: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+}
+
+/* Narrow phones: the header keeps only the name and the download button. */
+.brand {
+  white-space: nowrap;
+}
+
+@media (max-width: 480px) {
+  nav a:not(.btn) {
+    display: none;
+  }
+}

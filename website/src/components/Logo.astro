@@ -1,0 +1,5 @@
+---
+import { logoSvg } from '../data/site';
+---
+
+<Fragment set:html={logoSvg.replace('<svg ', '<svg class="logo" aria-hidden="true" ')} />

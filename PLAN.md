@@ -31,6 +31,7 @@ M0–M7 are implemented; M8 (polish, packaging) is not started.
 | Typed stem volume, double-click reset | built | typed a value and reset by double-click in the headless session |
 | Keyboard shortcuts | built | Space, Ctrl+R and Esc tried; the others not |
 | macOS and Windows | prepared | never built or run there |
+| Website (`website/`) | built | built and viewed in a browser at desktop and phone width; not deployed, download and source links are placeholders (`website/src/data/site.ts`) |
 
 The app is operated for checks in a headless Wayland session
 (`.claude/skills/run-headless`), never on the user's screen.

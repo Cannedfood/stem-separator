@@ -1,0 +1,22 @@
+---
+// A large feature: text on one side, a screenshot on the other.
+import type { ImageMetadata } from 'astro';
+import Shot from './Shot.astro';
+
+interface Props {
+  title: string;
+  image: ImageMetadata;
+  alt: string;
+  /** Screenshot on the left instead of the right. */
+  flip?: boolean;
+}
+const { title, image, alt, flip = false } = Astro.props;
+---
+
+<section class:list={['feature', { flip }]}>
+  <div>
+    <h2>{title}</h2>
+    <slot />
+  </div>
+  <Shot src={image} alt={alt} sizes="(min-width:900px) 620px, 94vw" />
+</section>

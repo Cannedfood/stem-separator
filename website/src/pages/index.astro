@@ -1,0 +1,105 @@
+---
+import Feature from '../components/Feature.astro';
+import Shot from '../components/Shot.astro';
+import Base from '../layouts/Base.astro';
+import { downloads, site, stems } from '../data/site';
+import app from '../assets/app.png';
+import chords from '../assets/chords.png';
+import songData from '../assets/song-data.png';
+
+const more = [
+  ['Nothing leaves your computer', 'No account, no upload, no queue. The models run on your machine, and after the first model download the app works offline.'],
+  ['Fast on any graphics card', 'Separation runs on AMD, Intel, NVIDIA and Apple GPUs without installing a vendor toolkit, and falls back to the CPU when there is none.'],
+  ['Loop what you practise', 'Click a section or drag across the ruler, and playback loops that range. Selections snap to the beat grid.'],
+  ['A grid that follows the song', 'Beats and bars are detected, including tempo and time-signature changes. Fix what the detection got wrong by hand.'],
+  ['Your whole library', 'Point it at your music folders and search by title, artist or album. MP3, FLAC, WAV, OGG and AAC are read.'],
+  ['Stems are plain files', 'Every stem is stored as a FLAC file in a folder you choose, so other programs can use them too.'],
+  ['Set up once', 'A short wizard asks everything up front, then installs models and can separate your whole library unattended.'],
+  ['Made for the keyboard', 'Space to play, 1–9 to mute a stem, Alt+1–9 to solo it, plus shortcuts for seeking, zoom and search.'],
+];
+---
+
+<Base>
+  <section class="wrap hero">
+    <h1>Take any song apart,<br /> on your own computer.</h1>
+    <p class="lead">
+      {site.name} splits songs into drums, bass, vocals and the rest, then lays them out like a
+      mixer: mute, solo, loop a section, follow the chords. Free, open source and fully local.
+    </p>
+    <p class="actions">
+      <a class="btn" href="#download">Download</a>
+      <a class="btn ghost" href={site.source}>Source code</a>
+    </p>
+    <Shot
+      src={app}
+      alt="The main window: a song library on the left, and four stems (drums, bass, other, vocals) as coloured waveforms with a beat grid, sections and a looped chorus."
+      sizes="(min-width:1180px) 1120px, 94vw"
+      eager
+    />
+  </section>
+
+  <div class="wrap" id="features">
+    <Feature
+      title="Hear every part on its own"
+      image={chords}
+      alt="Close-up of the timeline: bar numbers, a chord lane with chord names, and the stem waveforms on a beat grid."
+    >
+      <p>
+        Each stem gets its own track with volume, mute and solo. Take the vocals out to sing
+        along, solo the bass to learn the line, or turn the drums down to hear the harmony.
+      </p>
+      <p>
+        Above the tracks, the song is mapped out for you: bars and beats, tempo, sections, and
+        the chord on every beat.
+      </p>
+    </Feature>
+
+    <Feature
+      flip
+      title="Choose the model, keep every result"
+      image={songData}
+      alt="The song data dialog: three separation models to choose from, and the detected key, tempo, loudness and number of chord changes."
+    >
+      <p>
+        There are three Demucs models to choose from: a fast one, a fine-tuned one for better quality, and
+        one that also pulls out guitar and piano. Each keeps its own stems, so you can compare
+        them on the same song.
+      </p>
+      <p>
+        The analysis detects key, tempo, chords, sections and loudness. It tells you when it
+        is unsure instead of guessing.
+      </p>
+    </Feature>
+
+    <ul class="grid">
+      {
+        more.map(([title, text], i) => (
+          <li style={`--c:${stems[i % stems.length]}`}>
+            <h3>{title}</h3>
+            <p>{text}</p>
+          </li>
+        ))
+      }
+    </ul>
+  </div>
+
+  <section class="wrap download" id="download">
+    <h2>Download</h2>
+    <p class="lead">Free for any use. The separation models are fetched on first start (80 MB for the default).</p>
+    <ul class="grid os">
+      {
+        downloads.map(({ os, needs, files }) => (
+          <li>
+            <h3>{os}</h3>
+            <p>{needs}</p>
+            {files.map(({ label, href }, i) => (
+              <a class:list={['btn', { ghost: i > 0 }]} href={href} download>
+                {label}
+              </a>
+            ))}
+          </li>
+        ))
+      }
+    </ul>
+  </section>
+</Base>
