@@ -2,29 +2,37 @@
 import Feature from '../components/Feature.astro';
 import Shot from '../components/Shot.astro';
 import Base from '../layouts/Base.astro';
-import { downloads, site, stems } from '../data/site';
+import { credits, downloads, site, stems } from '../data/site';
 import app from '../assets/app.png';
 import chords from '../assets/chords.png';
 import songData from '../assets/song-data.png';
 
-const more = [
-  ['Nothing leaves your computer', 'No account, no upload, no queue. The models run on your machine, and after the first model download the app works offline.'],
-  ['Fast on any graphics card', 'Separation runs on AMD, Intel, NVIDIA and Apple GPUs without installing a vendor toolkit, and falls back to the CPU when there is none.'],
-  ['Loop what you practise', 'Click a section or drag across the ruler, and playback loops that range. Selections snap to the beat grid.'],
-  ['A grid that follows the song', 'Beats and bars are detected, including tempo and time-signature changes. Fix what the detection got wrong by hand.'],
-  ['Your whole library', 'Point it at your music folders and search by title, artist or album. MP3, FLAC, WAV, OGG and AAC are read.'],
-  ['Stems are plain files', 'Every stem is an ordinary audio file in a folder you choose: FLAC by default, or WAV, Ogg Vorbis or MP3. Other programs can use them too.'],
-  ['Set up once', 'A short wizard asks everything up front, then installs models and can separate your whole library unattended.'],
+// What the app is for.
+const uses = [
+  ['Sample', 'Pull a drum break, a bass line or a vocal out of a track. Every stem is an ordinary audio file, ready for your DJ software or sampler.'],
+  ['Learn', 'Solo the part you want to hear, loop the hard bars, and follow the detected chords, sections and beat grid.'],
+  ['Play along', 'Mute your own instrument and take its place, while the rest of the band keeps playing.'],
+];
+
+// What the project holds itself to (PRINCIPLES.md in the repository).
+const principles = [
+  ['Local and private', 'Songs never leave your computer. No account, no telemetry, and it works offline once the models are installed.'],
+  ['Free and open source', 'Licensed under the GPL, with the source open to read and change. The separation models are MIT-licensed; if a model ever restricts its use, the app says so where you pick it.'],
+  ['Never changes your music', 'Your files are only read. Stems and everything detected about a song are kept in a separate folder you choose.'],
+  ['Open formats', 'Stems are ordinary audio files: FLAC by default, or WAV, Ogg Vorbis or MP3. Any other program can open them.'],
+  ['Any graphics card, or none', 'Separation runs on AMD, Intel, NVIDIA and Apple GPUs without a vendor toolkit. A graphics card makes it faster, but none is required.'],
+  ['Never in your way', 'Questions are asked once, during setup. Separating and analysing run in the background, and a song is playable while it still loads.'],
+  ['Honest about uncertainty', 'A detected key or tempo it is unsure of is marked as such. Fix anything by hand; your edits are never overwritten.'],
   ['Made for the keyboard', 'Space to play, 1–9 to mute a stem, Alt+1–9 to solo it, plus shortcuts for seeking, zoom and search.'],
 ];
 ---
 
 <Base>
   <section class="wrap hero">
-    <h1>Take any song apart,<br /> on your own computer.</h1>
+    <h1>Take any song apart.</h1>
     <p class="lead">
-      {site.name} splits songs into drums, bass, vocals and the rest, then lays them out like a
-      mixer: mute, solo, loop a section, follow the chords. Free, open source and fully local.
+      {site.name} splits a song into drums, bass, vocals and the rest, so you can sample it,
+      learn a part or play along. Free, open source, and everything stays on your computer.
     </p>
     <p class="actions">
       <a class="btn" href="#download">Download</a>
@@ -39,6 +47,17 @@ const more = [
   </section>
 
   <div class="wrap" id="features">
+    <ul class="grid uses">
+      {
+        uses.map(([title, text], i) => (
+          <li style={`--c:${stems[i]}`}>
+            <h3>{title}</h3>
+            <p>{text}</p>
+          </li>
+        ))
+      }
+    </ul>
+
     <Feature
       title="Hear every part on its own"
       image={chords}
@@ -71,9 +90,13 @@ const more = [
       </p>
     </Feature>
 
+  </div>
+
+  <section class="wrap head" id="principles">
+    <h2>What you can rely on</h2>
     <ul class="grid">
       {
-        more.map(([title, text], i) => (
+        principles.map(([title, text], i) => (
           <li style={`--c:${stems[i % stems.length]}`}>
             <h3>{title}</h3>
             <p>{text}</p>
@@ -81,11 +104,30 @@ const more = [
         ))
       }
     </ul>
-  </div>
+  </section>
 
-  <section class="wrap download" id="download">
+  <section class="wrap head" id="credits">
+    <h2>Built on</h2>
+    <p class="lead">{site.name} is mostly a careful frame around other people's work.</p>
+    <ul class="grid credits">
+      {
+        credits.map(({ name, href, does, by, license }) => (
+          <li>
+            <h3><a href={href}>{name}</a></h3>
+            <p>{does}</p>
+            <small>{by} · {license}</small>
+          </li>
+        ))
+      }
+    </ul>
+  </section>
+
+  <section class="wrap head" id="download">
     <h2>Download</h2>
-    <p class="lead">Free for any use. The separation models are fetched on first start (80 MB for the default).</p>
+    <p class="lead">
+      Install it, or use a portable build that runs from any folder. The separation models are
+      fetched on first start (80 MB for the default).
+    </p>
     <ul class="grid os">
       {
         downloads.map(({ os, needs, files }) => (

@@ -23,6 +23,7 @@ const favicon = `data:image/svg+xml,${encodeURIComponent(logoSvg)}`;
       <a class="brand" href="/"><Logo />{site.name}</a>
       <nav>
         <a href="#features">Features</a>
+        <a href="#principles">Principles</a>
         <a href={site.source}>Source</a>
         <a class="btn small" href="#download">Download</a>
       </nav>
@@ -30,10 +31,8 @@ const favicon = `data:image/svg+xml,${encodeURIComponent(logoSvg)}`;
     <main><slot /></main>
     <footer class="wrap">
       <p>
-        {site.name} is free software under the <a href={site.source}>{site.license}</a>.
-        Separation uses <a href="https://github.com/facebookresearch/demucs">Demucs</a>, beat
-        tracking uses <a href="https://github.com/CPJKU/beat_this">Beat This!</a>, both run
-        through <a href="https://onnxruntime.ai">ONNX Runtime</a>.
+        {site.name} is free software under the <a href={site.source}>{site.license}</a>. This
+        page loads no scripts, fonts or trackers.
       </p>
     </footer>
   </body>

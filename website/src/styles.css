@@ -232,24 +232,37 @@ nav a:hover {
   content: '';
 }
 
-/* ---- download ---- */
+/* ---- sections with a centred heading: principles, credits, download ---- */
 
-.download {
+.head {
   padding-top: clamp(72px, 11vw, 140px);
   text-align: center;
 }
 
-.os {
+.head .grid {
   margin-top: 2.5rem;
   text-align: left;
 }
 
-.os h3 {
+.uses {
+  margin-top: clamp(40px, 6vw, 72px);
+}
+
+.uses h3,
+.os h3,
+.credits h3 {
   font-size: 1.3rem;
 }
 
-.os h3::before {
+.os h3::before,
+.credits h3::before {
   content: none;
+}
+
+.credits small {
+  display: block;
+  margin-top: 0.8rem;
+  color: var(--dim);
 }
 
 .os .btn {
