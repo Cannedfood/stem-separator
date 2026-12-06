@@ -275,6 +275,28 @@ impl Store {
         Ok(count)
     }
 
+    /// Marks tracks that are not below any of `folders` as missing (a folder was removed
+    /// from the library). Returns how many.
+    pub fn mark_missing_outside(&self, folders: &[PathBuf]) -> Result<usize> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let mut count = 0;
+        {
+            let mut stmt = tx.prepare("SELECT id, path FROM tracks WHERE missing = 0")?;
+            let rows: Vec<(i64, String)> =
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            for (id, path) in rows {
+                let path = PathBuf::from(path);
+                if !folders.iter().any(|f| path.starts_with(f)) {
+                    tx.execute("UPDATE tracks SET missing = 1 WHERE id = ?1", [id])?;
+                    count += 1;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
     // ---- separations ----------------------------------------------------------------------
 
     /// Records a finished separation, replacing earlier ones of the same track and model.
@@ -300,11 +322,26 @@ impl Store {
 
     /// The most recent finished separation of a track.
     pub fn separation_for_track(&self, track_id: i64) -> Result<Option<Separation>> {
+        self.separation(track_id, None)
+    }
+
+    /// Models a track has finished separations for, most recent first.
+    pub fn separated_models(&self, track_id: i64) -> Result<Vec<String>> {
+        let conn = self.conn.lock();
+        let mut stmt =
+            conn.prepare("SELECT model FROM separations WHERE track_id = ?1 AND status = 'done' ORDER BY id DESC")?;
+        let rows = stmt.query_map([track_id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(rows)
+    }
+
+    /// The finished separation of a track made with `model`, or the most recent one for `None`.
+    pub fn separation(&self, track_id: i64, model: Option<&str>) -> Result<Option<Separation>> {
         let conn = self.conn.lock();
         let head: Option<(i64, String)> = conn
             .query_row(
-                "SELECT id, model FROM separations WHERE track_id = ?1 AND status = 'done' ORDER BY id DESC LIMIT 1",
-                [track_id],
+                "SELECT id, model FROM separations
+                 WHERE track_id = ?1 AND status = 'done' AND (?2 IS NULL OR model = ?2) ORDER BY id DESC LIMIT 1",
+                params![track_id, model],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
@@ -460,6 +497,9 @@ mod tests {
         assert_eq!(s.search_tracks("").unwrap().len(), 2);
         s.upsert_track(&track("/m/b.mp3", "B", "")).unwrap();
         assert_eq!(s.search_tracks("").unwrap().len(), 3);
+        // a folder was removed from the library
+        assert_eq!(s.mark_missing_outside(&[PathBuf::from("/m")]).unwrap(), 1);
+        assert_eq!(s.search_tracks("").unwrap().len(), 2);
     }
 
     #[test]
@@ -471,6 +511,13 @@ mod tests {
         let stems = vec![("drums".to_string(), PathBuf::from("/s/drums.flac")), ("bass".to_string(), PathBuf::from("/s/bass.flac"))];
         s.save_separation(id, "htdemucs", &stems).unwrap();
         s.save_separation(id, "htdemucs", &stems).unwrap(); // replaces
+        assert_eq!(s.separated_models(id).unwrap(), ["htdemucs"]);
+        s.save_separation(id, "htdemucs_6s", &stems[..1]).unwrap();
+        assert_eq!(s.separated_models(id).unwrap(), ["htdemucs_6s", "htdemucs"]);
+        assert_eq!(s.separation(id, None).unwrap().unwrap().model, "htdemucs_6s");
+        assert_eq!(s.separation(id, Some("htdemucs")).unwrap().unwrap().stems.len(), 2);
+        assert!(s.separation(id, Some("htdemucs_ft")).unwrap().is_none());
+        s.save_separation(id, "htdemucs", &stems).unwrap(); // most recent again
         let sep = s.separation_for_track(id).unwrap().unwrap();
         assert_eq!(sep.stems.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["drums", "bass"]);
         s.update_stem_mix(sep.stems[1].id, -6.0, true, false).unwrap();

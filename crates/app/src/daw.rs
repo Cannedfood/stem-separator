@@ -10,6 +10,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::*;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use stemsep_audio::engine::effective_gains;
 use stemsep_audio::loader;
@@ -17,6 +18,7 @@ use stemsep_audio::peaks::Peaks;
 use stemsep_core::jobs::{JobStatus, format_eta};
 use stemsep_core::store::{Section, Track};
 use stemsep_core::tempo::{GridKind, GridLine, TempoMap};
+use stemsep_separator::models::CATALOG;
 
 use crate::backend::{Backend, format_time};
 
@@ -178,6 +180,12 @@ pub struct DawView {
     bpm_input: Entity<InputState>,
     signature_input: Entity<InputState>,
     section_input: Entity<InputState>,
+    /// Model whose stems are shown (or would be created) for the open song.
+    model: String,
+    /// Models the open song has stems for.
+    separated_models: Vec<String>,
+    /// A re-separation was started from this view: reload when it finishes.
+    reload_on_done: bool,
     load_generation: u64,
     _subscriptions: Vec<Subscription>,
     stem_subscriptions: Vec<Subscription>,
@@ -226,6 +234,9 @@ impl DawView {
             bpm_input,
             signature_input,
             section_input,
+            model: String::new(),
+            separated_models: Vec::new(),
+            reload_on_done: false,
             load_generation: 0,
             _subscriptions: subs,
             stem_subscriptions: Vec::new(),
@@ -234,7 +245,14 @@ impl DawView {
 
     // ---- loading --------------------------------------------------------------------------
 
+    /// Opens a song with its most recently made stems.
     pub fn open_track(&mut self, track_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.reload_on_done = false;
+        self.open(track_id, None, window, cx);
+    }
+
+    /// Opens a song showing the stems made with `model` (`None`: the most recent ones).
+    fn open(&mut self, track_id: i64, model: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let t = &self.backend.transport;
         t.pause();
         t.load(None);
@@ -259,7 +277,12 @@ impl DawView {
         self.sections = store.sections(track_id).unwrap_or_default();
         self.fit_pending = true;
 
-        let separation = match store.separation_for_track(track_id) {
+        self.separated_models = store.separated_models(track_id).unwrap_or_default();
+        self.model = model
+            .or_else(|| self.separated_models.first().cloned())
+            .unwrap_or_else(|| self.backend.settings.borrow().separation.default_model.clone());
+
+        let separation = match store.separation(track_id, Some(&self.model)) {
             Ok(Some(s)) => s,
             Ok(None) => {
                 self.state = LoadState::NoStems;
@@ -345,17 +368,132 @@ impl DawView {
     /// Called when a background job finished: picks up a finished separation of the open song.
     pub fn jobs_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(track) = &self.track else { return };
-        if matches!(self.state, LoadState::NoStems | LoadState::Error(_)) {
-            let done = self
-                .backend
-                .jobs
-                .find(&Backend::separation_key(track.id))
-                .is_some_and(|j| j.status == JobStatus::Done);
-            if done {
-                self.open_track(track.id, window, cx);
+        let id = track.id;
+        let status = self.backend.jobs.find(&Backend::separation_key(id)).map(|j| j.status);
+        let waiting = self.reload_on_done || matches!(self.state, LoadState::NoStems | LoadState::Error(_));
+        match status {
+            Some(JobStatus::Done) if waiting => {
+                self.reload_on_done = false;
+                let has_stems = self.backend.store.separation(id, Some(&self.model)).ok().flatten().is_some();
+                if has_stems {
+                    self.open(id, Some(self.model.clone()), window, cx);
+                }
             }
+            Some(JobStatus::Failed | JobStatus::Cancelled) => self.reload_on_done = false,
+            _ => {}
         }
         cx.notify();
+    }
+
+    fn start_separation(&mut self, cx: &mut Context<Self>) {
+        if let Some(track) = &self.track {
+            self.reload_on_done = true;
+            self.backend.separate(track.id, &track.title, &self.model);
+            cx.notify();
+        }
+    }
+
+    /// Separates the open song with `model`, switching the view to that model first.
+    fn separate_with(&mut self, model: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.track.as_ref().map(|t| t.id) else { return };
+        if self.model != model {
+            self.open(id, Some(model.to_string()), window, cx);
+        }
+        self.start_separation(cx);
+    }
+
+    /// Opens the dialog that manages this song's separations. Everything that produces
+    /// or replaces derived data for a song belongs here rather than in the transport bar.
+    pub fn open_stems_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(track) = &self.track else { return };
+        let title = format!("Stems · {}", track.title);
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let body = view.upgrade().map(|v| v.read(cx).stems_dialog_body(view.clone(), cx));
+            dialog.title(title.clone()).w(px(620.0)).children(body)
+        });
+    }
+
+    fn stems_dialog_body(&self, view: WeakEntity<Self>, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        let (border, muted_fg, danger) = (theme.border, theme.muted_foreground, theme.danger);
+        let job = self.track.as_ref().and_then(|t| self.backend.jobs.find(&Backend::separation_key(t.id)));
+        let busy = job.as_ref().is_some_and(|j| j.is_active());
+
+        let mut rows = div().v_flex().border_1().border_color(border).rounded_md();
+        for (i, m) in CATALOG.iter().enumerate() {
+            let name = m.name;
+            let has_stems = self.separated_models.iter().any(|s| s == name);
+            let current = self.model == name;
+
+            let (status, status_color) = match job.as_ref().filter(|_| current) {
+                Some(j) if j.status == JobStatus::Queued => ("Queued".to_string(), muted_fg),
+                Some(j) if j.status == JobStatus::Running => {
+                    let pct = j.fraction().unwrap_or(0.0) * 100.0;
+                    let eta = j.eta.map(|e| format!(" · {}", format_eta(e))).unwrap_or_default();
+                    (format!("Separating… {pct:.0}%{eta}"), muted_fg)
+                }
+                Some(j) if j.status == JobStatus::Failed && !self.reload_on_done => ("Failed".to_string(), danger),
+                _ if current && has_stems => ("Showing".to_string(), muted_fg),
+                _ if has_stems => ("Separated".to_string(), muted_fg),
+                _ => ("Not separated".to_string(), muted_fg),
+            };
+
+            let show = (has_stems && !current).then(|| {
+                let view = view.clone();
+                Button::new(("stems-show", i)).small().label("Show").disabled(busy).on_click(move |_, window, cx| {
+                    view.update(cx, |this, cx| {
+                        if let Some(id) = this.track.as_ref().map(|t| t.id) {
+                            this.open(id, Some(name.to_string()), window, cx);
+                        }
+                    })
+                    .ok();
+                    window.close_dialog(cx);
+                })
+            });
+            let separate = {
+                let view = view.clone();
+                let b = Button::new(("stems-separate", i))
+                    .small()
+                    .label(if has_stems { "Separate again" } else { "Separate" })
+                    .disabled(busy)
+                    .on_click(move |_, window, cx| {
+                        view.update(cx, |this, cx| this.separate_with(name, window, cx)).ok();
+                    });
+                if has_stems { b } else { b.primary() }
+            };
+
+            rows = rows.child(
+                div()
+                    .h_flex()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .when(i > 0, |d| d.border_t_1().border_color(border))
+                    .child(
+                        div()
+                            .v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().child(name))
+                            .child(div().text_xs().text_color(muted_fg).child(m.description)),
+                    )
+                    .child(div().text_xs().text_color(status_color).child(status))
+                    .children(show)
+                    .child(separate),
+            );
+        }
+
+        div()
+            .v_flex()
+            .gap_2()
+            .child(div().text_sm().child("Separation model"))
+            .child(div().text_xs().text_color(muted_fg).child(
+                "Each model keeps its own stems, so you can switch between them. \
+                 Separating again replaces that model's stems.",
+            ))
+            .child(rows)
+            .into_any_element()
     }
 
     // ---- mixer ----------------------------------------------------------------------------
@@ -1070,6 +1208,31 @@ impl DawView {
         }
         bar = bar.child(div().flex_1().min_w_0().truncate().text_sm().text_color(muted_fg).child(title));
 
+        // Stems: which separation is shown, with a dialog for everything else.
+        if let Some(track) = &self.track {
+            let job = self.backend.jobs.find(&Backend::separation_key(track.id));
+            bar = bar.children(job.and_then(|j| match j.status {
+                JobStatus::Queued => Some(div().text_xs().text_color(muted_fg).child("Separation queued")),
+                JobStatus::Running => Some(
+                    div()
+                        .text_xs()
+                        .text_color(muted_fg)
+                        .child(format!("Separating… {:.0}%", j.fraction().unwrap_or(0.0) * 100.0)),
+                ),
+                JobStatus::Failed if !self.reload_on_done => {
+                    Some(div().text_xs().text_color(theme.danger).child("Separation failed"))
+                }
+                _ => None,
+            }));
+            bar = bar.child(
+                Button::new("stems-dialog")
+                    .small()
+                    .label(format!("Stems: {}", self.model))
+                    .tooltip("Choose the model, switch between separations, separate again")
+                    .on_click(cx.listener(|this, _, window, cx| this.open_stems_dialog(window, cx))),
+            );
+        }
+
         // Inspector for the selected tempo event / section.
         if let Some(event_bar) = self.selected_event_bar {
             bar = bar
@@ -1122,17 +1285,19 @@ impl DawView {
                     }
                     other => {
                         let failed = other.filter(|j| j.status == JobStatus::Failed).and_then(|j| j.error);
-                        let model = self.backend.settings.borrow().separation.default_model.clone();
+                        let model = self.model.clone();
+                        let text = if self.separated_models.is_empty() {
+                            "This song has not been separated yet.".to_string()
+                        } else {
+                            format!("This song has not been separated with {model} yet.")
+                        };
                         base.children(failed.map(|e| div().max_w(px(520.0)).text_color(theme.danger).child(format!("Separation failed: {e}"))))
-                            .child("This song has not been separated yet.")
+                            .child(text)
                             .child(
                                 Button::new("separate")
                                     .primary()
                                     .label(format!("Separate with {model}"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.backend.separate(track.id, &track.title);
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(|this, _, _, cx| this.start_separation(cx))),
                             )
                             .into_any_element()
                     }

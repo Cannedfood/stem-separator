@@ -1,6 +1,7 @@
 mod backend;
 mod daw;
 mod library;
+mod settings_view;
 mod wizard;
 
 use std::rc::Rc;
@@ -12,8 +13,12 @@ use gpui_kit::*;
 use crate::backend::Backend;
 use crate::daw::DawView;
 use crate::library::{LibraryPanel, OpenTrack};
+use crate::settings_view::{SettingsClosed, SettingsView};
 use crate::wizard::{SetupFinished, Wizard};
+use gpui_kit::component::button::Button;
 use stemsep_core::Settings;
+
+gpui_kit::actions!(app, [OpenSettings]);
 
 struct Workspace {
     backend: Rc<Backend>,
@@ -48,6 +53,10 @@ impl Workspace {
         // Development aid: open a track straight away.
         if let Some(id) = std::env::var("STEMSEP_OPEN_TRACK").ok().and_then(|v| v.parse::<i64>().ok()) {
             daw.update(cx, |daw, cx| daw.open_track(id, window, cx));
+            if std::env::var_os("STEMSEP_OPEN_STEMS_DIALOG").is_some() {
+                let daw = daw.clone();
+                cx.defer_in(window, move |_, window, cx| daw.update(cx, |daw, cx| daw.open_stems_dialog(window, cx)));
+            }
         }
         Self { backend, library, daw, last_generation: 0, was_active: false, _subscriptions: vec![sub] }
     }
@@ -77,6 +86,8 @@ impl Render for Workspace {
 enum Screen {
     Wizard(Entity<Wizard>),
     Workspace(Entity<Workspace>),
+    /// Settings shown over a workspace that is kept for "Cancel".
+    Settings(Entity<SettingsView>, Entity<Workspace>),
     Failed(String),
 }
 
@@ -92,6 +103,10 @@ impl Shell {
         let force_wizard = std::env::var_os("STEMSEP_WIZARD").is_some();
         match Settings::load(&path) {
             Ok(settings) if settings.setup_completed && !force_wizard => {
+                // Development aid: start on the settings screen.
+                if std::env::var_os("STEMSEP_OPEN_SETTINGS").is_some() {
+                    cx.defer_in(window, |this, window, cx| this.open_settings(window, cx));
+                }
                 Self { screen: Self::workspace(window, cx), _subscription: None }
             }
             Ok(settings) => {
@@ -104,6 +119,26 @@ impl Shell {
             }
             Err(e) => Self { screen: Screen::Failed(format!("{e:#}")), _subscription: None },
         }
+    }
+
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Screen::Workspace(workspace) = &self.screen else { return };
+        let workspace = workspace.clone();
+        workspace.read(cx).backend.transport.pause();
+        let path = workspace.read(cx).backend.settings_path.clone();
+        let settings = workspace.read(cx).backend.settings.borrow().clone();
+        let view = cx.new(|cx| SettingsView::new(path, settings, window, cx));
+        self._subscription = Some(cx.subscribe_in(&view, window, |this, _, event: &SettingsClosed, window, cx| {
+            let Screen::Settings(_, workspace) = &this.screen else { return };
+            this.screen = match event {
+                SettingsClosed::Cancelled => Screen::Workspace(workspace.clone()),
+                // Rebuild everything from the saved settings: storage locations may have changed.
+                SettingsClosed::Saved => Self::workspace(window, cx),
+            };
+            cx.notify();
+        }));
+        self.screen = Screen::Settings(view, workspace);
+        cx.notify();
     }
 
     fn workspace(window: &mut Window, cx: &mut Context<Self>) -> Screen {
@@ -123,10 +158,23 @@ impl Render for Shell {
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(TitleBar::new().child(div().text_sm().child("Stem Separator")))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)))
+            .child(
+                TitleBar::new()
+                    .child(div().text_sm().child("Stem Separator"))
+                    .children(matches!(self.screen, Screen::Workspace(_)).then(|| {
+                        div().pr_2().child(
+                            Button::new("settings")
+                                .xsmall()
+                                .label("Settings")
+                                .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
+                        )
+                    })),
+            )
             .child(match &self.screen {
                 Screen::Wizard(w) => w.clone().into_any_element(),
                 Screen::Workspace(w) => w.clone().into_any_element(),
+                Screen::Settings(s, _) => s.clone().into_any_element(),
                 Screen::Failed(e) => div()
                     .flex_1()
                     .v_flex()

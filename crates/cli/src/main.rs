@@ -118,10 +118,10 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        ["separate", id] => {
+        ["separate", id, rest @ ..] => {
             let (settings, store) = open()?;
             let id: i64 = id.parse()?;
-            let model = settings.separation.default_model.clone();
+            let model = rest.first().map(|m| m.to_string()).unwrap_or_else(|| settings.separation.default_model.clone());
             let t = Instant::now();
             let sep = with_progress(move |job| pipeline::separate_track(&store, &settings, id, &model, job))?;
             println!("separated into {} stems in {:.1}s", sep.stems.len(), t.elapsed().as_secs_f64());
@@ -150,7 +150,7 @@ fn main() -> Result<()> {
         _ => {
             eprintln!(
                 "usage:\n  stemsep-cli parity <models_dir> <model>\n  stemsep-cli install-model <export_dir> <model>\n  \
-                 stemsep-cli scan <folder>\n  stemsep-cli list [query]\n  stemsep-cli separate <track_id>\n  \
+                 stemsep-cli scan <folder>\n  stemsep-cli list [query]\n  stemsep-cli separate <track_id> [model]\n  \
                  stemsep-cli play <track_id> [loop_start_s loop_end_s]"
             );
             Ok(())

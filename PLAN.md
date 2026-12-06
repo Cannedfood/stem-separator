@@ -25,6 +25,8 @@ M0–M7 are implemented; M8 (polish, packaging) is not started.
 | M5 DAW view | built | screenshot only |
 | M6 tempo map + sections | built | screenshot of stored data only |
 | M7 setup wizard | built | unattended run tested end to end in a sandbox (scan, model install from a folder, whole-library separation, warnings report); question pages checked by screenshot, their buttons and pickers not clicked |
+| Settings screen (next step 6, partly) | built | screenshot only; Save, Cancel, folder pickers and Remove not clicked |
+| Model picker + "Separate again" (next step 7, partly) | built | all three models exported and separated through the CLI; the DAW view loads the newest separation; the "Stems" dialog was checked by screenshot, its Show / Separate buttons not clicked |
 
 **Not exercised:** everything that needs mouse or keyboard in the app — search typing,
 Add folder, Separate button, play/pause, mute/solo/volume, zoom/scroll, dragging selections,
@@ -419,9 +421,14 @@ Things outside the brief that the app will feel incomplete without, roughly by v
 5. **Library maintenance** — rescan, file watcher for the library folders, handling of
    moved/deleted files (matched by content hash), removing stems to free disk space, and a
    disk-usage view.
-6. **Settings screen** — everything the wizard asked, editable later; re-run wizard.
-7. **Model manager** — see installed models, download/delete, pick the model per song,
-   keep several separations of the same song and switch between them.
+6. **Settings screen** — *built:* library folders, data and stems folders, default model
+   and model source, from the "Settings" button in the title bar. *Still open:* moving
+   existing data when a folder changes (currently it is left where it was), re-running the
+   wizard.
+7. **Model manager** — *built:* a "Stems" dialog (one button in the transport bar; the place for all future
+   per-song detection/separation actions) to pick the model per song, keep several
+   separations of the same song and switch between them, "Separate again". *Still open:*
+   downloading and deleting models from the UI, deleting a single separation.
 8. **Job queue panel** — see, reorder, cancel queued separations; batch-separate a
    multi-selection.
 9. **Original mix track** — show the unseparated song as an extra (muted) track for A/B.

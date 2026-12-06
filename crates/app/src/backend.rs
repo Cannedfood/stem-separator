@@ -47,7 +47,7 @@ impl Backend {
 
     pub fn scan_library(&self) {
         let folders = self.settings.borrow().library_folders.clone();
-        if folders.is_empty() || self.jobs.find("scan").is_some_and(|j| j.is_active()) {
+        if self.jobs.find("scan").is_some_and(|j| j.is_active()) {
             return;
         }
         let store = self.store.clone();
@@ -64,15 +64,15 @@ impl Backend {
         format!("separate:{track_id}")
     }
 
-    pub fn separate(&self, track_id: i64, title: &str) {
+    pub fn separate(&self, track_id: i64, title: &str, model: &str) {
         let key = Self::separation_key(track_id);
         if self.jobs.find(&key).is_some_and(|j| j.is_active()) {
             return;
         }
         let store = self.store.clone();
         let settings = self.settings.borrow().clone();
-        let model = settings.separation.default_model.clone();
-        self.jobs.submit(Lane::Separation, key, format!("Separating {title}"), move |job| {
+        let model = model.to_string();
+        self.jobs.submit(Lane::Separation, key, format!("Separating {title} with {model}"), move |job| {
             pipeline::separate_track(&store, &settings, track_id, &model, job).map(|_| ())
         });
     }

@@ -43,7 +43,7 @@ pub struct Wizard {
 
 impl EventEmitter<SetupFinished> for Wizard {}
 
-fn format_size(bytes: u64) -> String {
+pub(crate) fn format_size(bytes: u64) -> String {
     if bytes >= 1_000_000_000 {
         format!("{:.1} GB", bytes as f64 / 1e9)
     } else {
@@ -53,7 +53,7 @@ fn format_size(bytes: u64) -> String {
 
 /// Can files be created in `dir` once it exists? Checked on the nearest existing ancestor
 /// so that nothing is created before the user presses Start.
-fn can_create_in(dir: &Path) -> bool {
+pub(crate) fn can_create_in(dir: &Path) -> bool {
     let mut p = dir;
     loop {
         if p.is_dir() {

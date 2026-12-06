@@ -124,6 +124,7 @@ pub fn scan(store: &Store, folders: &[PathBuf], job: &JobHandle) -> Result<ScanR
         }
         report.missing += store.mark_missing_except(&folder, &seen)?;
     }
+    report.missing += store.mark_missing_outside(folders)?;
     job.set_message(format!("{} songs in library", report.found - report.skipped.len()));
     Ok(report)
 }
