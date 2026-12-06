@@ -57,7 +57,10 @@ pub fn separate_track(store: &Store, settings: &Settings, track_id: i64, model: 
     std::fs::create_dir_all(&tmp_dir)?;
     let mut rows = Vec::new();
     for (name, stem) in demucs.sources().iter().zip(&stems) {
-        encode::write_flac(&tmp_dir.join(format!("{name}.flac")), stem)?;
+        let path = tmp_dir.join(format!("{name}.flac"));
+        encode::write_flac(&path, stem)?;
+        // Lets the waveform appear at once when the song is opened; optional.
+        stemsep_audio::loader::cache_peaks(&path, stem).ok();
         rows.push((name.clone(), final_dir.join(format!("{name}.flac"))));
     }
     if final_dir.exists() {

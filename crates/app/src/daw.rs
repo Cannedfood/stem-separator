@@ -22,14 +22,122 @@ use stemsep_separator::models::CATALOG;
 
 use crate::backend::{Backend, format_time};
 
-actions!(daw, [TogglePlay, Rewind, ClearSelection]);
+actions!(
+    daw,
+    [
+        TogglePlay,
+        Rewind,
+        ClearSelection,
+        SeekBack,
+        SeekForward,
+        ZoomIn,
+        ZoomOut,
+        ZoomFit,
+        OpenStems,
+        Mute1,
+        Mute2,
+        Mute3,
+        Mute4,
+        Mute5,
+        Mute6,
+        Mute7,
+        Mute8,
+        Mute9,
+        Solo1,
+        Solo2,
+        Solo3,
+        Solo4,
+        Solo5,
+        Solo6,
+        Solo7,
+        Solo8,
+        Solo9
+    ]
+);
+
+/// Seconds that the arrow keys move the playhead.
+const SEEK_STEP_S: f64 = 5.0;
 
 pub fn init(cx: &mut App) {
+    let ctx = Some("Workspace");
     cx.bind_keys([
-        KeyBinding::new("space", TogglePlay, Some("Daw")),
-        KeyBinding::new("home", Rewind, Some("Daw")),
-        KeyBinding::new("escape", ClearSelection, Some("Daw")),
+        KeyBinding::new("space", TogglePlay, ctx),
+        KeyBinding::new("home", Rewind, ctx),
+        KeyBinding::new("escape", ClearSelection, ctx),
+        KeyBinding::new("left", SeekBack, ctx),
+        KeyBinding::new("right", SeekForward, ctx),
+        KeyBinding::new("=", ZoomIn, ctx),
+        KeyBinding::new("+", ZoomIn, ctx),
+        KeyBinding::new("-", ZoomOut, ctx),
+        KeyBinding::new("f", ZoomFit, ctx),
+        KeyBinding::new("ctrl-r", OpenStems, ctx),
     ]);
+    macro_rules! stem_keys {
+        ($($n:literal $mute:ident $solo:ident),*) => {
+            cx.bind_keys([
+                $(KeyBinding::new(concat!($n), $mute, ctx), KeyBinding::new(concat!("alt-", $n), $solo, ctx),)*
+            ]);
+        };
+    }
+    stem_keys!("1" Mute1 Solo1, "2" Mute2 Solo2, "3" Mute3 Solo3, "4" Mute4 Solo4, "5" Mute5 Solo5,
+               "6" Mute6 Solo6, "7" Mute7 Solo7, "8" Mute8 Solo8, "9" Mute9 Solo9);
+}
+
+/// True while the keyboard belongs to a text field, where plain keys must type.
+fn typing(window: &Window) -> bool {
+    window.context_stack().iter().any(|c| c.contains("Input"))
+}
+
+/// Attaches the song shortcuts to `el` (which needs the key context `Workspace`), so they
+/// work wherever the focus is in the main window, except while typing in a text field.
+pub fn bind_shortcuts(mut el: Div, daw: &Entity<DawView>) -> Div {
+    fn on<A: Action>(el: Div, daw: &Entity<DawView>, run: fn(&mut DawView, &mut Window, &mut Context<DawView>)) -> Div {
+        let daw = daw.clone();
+        el.on_action(move |_: &A, window, cx| {
+            if typing(window) {
+                cx.propagate();
+            } else {
+                daw.update(cx, |daw, cx| run(daw, window, cx));
+            }
+        })
+    }
+    el = on::<TogglePlay>(el, daw, |d, _, cx| d.toggle_play(cx));
+    el = on::<Rewind>(el, daw, |d, _, cx| {
+        d.backend.transport.seek(0.0);
+        d.scroll_s = 0.0;
+        d.clamp_view();
+        cx.notify();
+    });
+    el = on::<ClearSelection>(el, daw, |d, _, cx| {
+        d.selected_section = None;
+        d.selected_event_bar = None;
+        d.set_selection(None);
+        cx.notify();
+    });
+    el = on::<SeekBack>(el, daw, |d, _, cx| d.seek_by(-SEEK_STEP_S, cx));
+    el = on::<SeekForward>(el, daw, |d, _, cx| d.seek_by(SEEK_STEP_S, cx));
+    el = on::<ZoomIn>(el, daw, |d, _, cx| {
+        d.zoom_by(1.5, d.lane_width() / 2.0);
+        cx.notify();
+    });
+    el = on::<ZoomOut>(el, daw, |d, _, cx| {
+        d.zoom_by(1.0 / 1.5, d.lane_width() / 2.0);
+        cx.notify();
+    });
+    el = on::<ZoomFit>(el, daw, |d, _, cx| {
+        d.zoom_fit();
+        cx.notify();
+    });
+    el = on::<OpenStems>(el, daw, |d, window, cx| d.open_stems_dialog(window, cx));
+    macro_rules! stem_keys {
+        ($($i:literal $mute:ident $solo:ident),*) => {$(
+            el = on::<$mute>(el, daw, |d, _, cx| d.toggle_stem($i, false, cx));
+            el = on::<$solo>(el, daw, |d, _, cx| d.toggle_stem($i, true, cx));
+        )*};
+    }
+    stem_keys!(0 Mute1 Solo1, 1 Mute2 Solo2, 2 Mute3 Solo3, 3 Mute4 Solo4, 4 Mute5 Solo5,
+               5 Mute6 Solo6, 6 Mute7 Solo7, 7 Mute8 Solo8, 8 Mute9 Solo9);
+    el
 }
 
 const HEADER_W: f32 = 200.0;
@@ -59,6 +167,21 @@ fn stem_color(name: &str, index: usize) -> Hsla {
     rgb(STEM_COLORS[i]).into()
 }
 
+/// A volume the way it is shown and typed: `+1.5`, `-12.0`, `-∞` at the bottom of the range.
+fn gain_text(db: f64) -> String {
+    if db <= MIN_GAIN_DB as f64 { "-∞".to_string() } else { format!("{db:+.1}") }
+}
+
+/// Reads what `gain_text` writes, plus the usual variations (`3`, `-4,5 dB`, `-inf`).
+fn parse_gain(text: &str) -> Option<f64> {
+    let t = text.trim().to_lowercase().replace("db", "").replace(',', ".").replace('−', "-");
+    let t = t.trim();
+    if matches!(t, "-∞" | "-inf" | "-infinity" | "∞") {
+        return Some(MIN_GAIN_DB as f64);
+    }
+    t.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
 fn section_color(index: u32) -> Hsla {
     rgb(SECTION_COLORS[index as usize % SECTION_COLORS.len()]).into()
 }
@@ -70,7 +193,10 @@ struct StemUi {
     muted: bool,
     soloed: bool,
     peaks: Arc<Peaks>,
+    peaks_version: usize,
     slider: Entity<SliderState>,
+    /// The same volume as text, for typing an exact value.
+    gain_input: Entity<InputState>,
     color: Hsla,
 }
 
@@ -186,6 +312,8 @@ pub struct DawView {
     separated_models: Vec<String>,
     /// A re-separation was started from this view: reload when it finishes.
     reload_on_done: bool,
+    /// Set while the stems of the open song are still being decoded.
+    loading: Option<Arc<loader::SongLoad>>,
     load_generation: u64,
     _subscriptions: Vec<Subscription>,
     stem_subscriptions: Vec<Subscription>,
@@ -237,6 +365,7 @@ impl DawView {
             model: String::new(),
             separated_models: Vec::new(),
             reload_on_done: false,
+            loading: None,
             load_generation: 0,
             _subscriptions: subs,
             stem_subscriptions: Vec::new(),
@@ -256,6 +385,9 @@ impl DawView {
         let t = &self.backend.transport;
         t.pause();
         t.load(None);
+        if let Some(load) = self.loading.take() {
+            load.cancel();
+        }
         self.load_generation += 1;
         self.stems.clear();
         self.stem_subscriptions.clear();
@@ -303,66 +435,134 @@ impl DawView {
         let generation = self.load_generation;
         let rate = t.sample_rate();
         let paths: Vec<_> = separation.stems.iter().map(|s| s.path.clone()).collect();
-        let load = cx.background_spawn(async move { loader::load_song(&paths, rate) });
+        // Opening the files is quick; decoding continues in the background after this returns.
+        let start = cx.background_spawn(async move { loader::start_load(&paths, rate) });
         cx.spawn_in(window, async move |this, cx| {
-            let result = load.await;
+            let result = start.await;
+            let mut load = None;
             this.update_in(cx, |this, window, cx| {
                 if this.load_generation != generation {
-                    return; // another song was opened meanwhile
+                    if let Ok(l) = &result {
+                        l.cancel(); // another song was opened meanwhile
+                    }
+                    return;
                 }
                 match result {
-                    Ok(loaded) => {
-                        this.duration_s = loaded.song.frames as f64 / loaded.song.sample_rate as f64;
-                        this.stem_subscriptions.clear();
-                        this.stems = separation
-                            .stems
-                            .iter()
-                            .zip(loaded.peaks)
-                            .enumerate()
-                            .map(|(i, (stem, peaks))| {
-                                let slider = cx.new(|_| {
-                                    SliderState::new()
-                                        .min(MIN_GAIN_DB)
-                                        .max(MAX_GAIN_DB)
-                                        .step(0.5)
-                                        .default_value((stem.gain_db as f32).clamp(MIN_GAIN_DB, MAX_GAIN_DB))
-                                });
-                                this.stem_subscriptions.push(cx.subscribe(&slider, move |this, _, event: &SliderEvent, cx| {
-                                    let (value, release) = match event {
-                                        SliderEvent::Change(v) => (v.start(), false),
-                                        SliderEvent::Release(v) => (v.start(), true),
-                                    };
-                                    if let Some(stem) = this.stems.get_mut(i) {
-                                        stem.gain_db = value as f64;
-                                    }
-                                    this.apply_mix(release.then_some(i));
-                                    cx.notify();
-                                }));
-                                StemUi {
-                                    id: stem.id,
-                                    name: stem.name.clone(),
-                                    gain_db: stem.gain_db,
-                                    muted: stem.muted,
-                                    soloed: stem.soloed,
-                                    peaks,
-                                    slider,
-                                    color: stem_color(&stem.name, i),
-                                }
-                            })
-                            .collect();
-                        this.apply_mix(None);
-                        this.backend.transport.load(Some(loaded.song));
-                        this.state = LoadState::Ready;
-                        this.fit_pending = true;
-                        let _ = window;
+                    Ok(l) => {
+                        this.show_loading_song(&separation, &l, window, cx);
+                        load = Some(l);
                     }
                     Err(e) => this.state = LoadState::Error(format!("Could not load stems: {e:#}")),
                 }
                 cx.notify();
             })
             .ok();
+            // Follow the loader: growing waveforms, the loaded part, and its end or failure.
+            let Some(load) = load else { return };
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(40)).await;
+                let done = load.is_done();
+                let current = this
+                    .update(cx, |this, cx| {
+                        if this.load_generation != generation {
+                            return false;
+                        }
+                        this.refresh_peaks(&load);
+                        if done {
+                            this.loading = None;
+                            if let Some(e) = load.error() {
+                                this.backend.transport.pause();
+                                this.backend.transport.load(None);
+                                this.state = LoadState::Error(format!("Could not load stems: {e}"));
+                            }
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if done || !current {
+                    break;
+                }
+            }
         })
         .detach();
+    }
+
+    /// Shows a song whose audio is still arriving: mixer, waveforms as far as known, playable.
+    fn show_loading_song(&mut self, separation: &stemsep_core::store::Separation, load: &Arc<loader::SongLoad>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.duration_s = load.song.frames as f64 / load.song.sample_rate as f64;
+        self.stem_subscriptions.clear();
+        self.stems = separation
+            .stems
+            .iter()
+            .enumerate()
+            .map(|(i, stem)| {
+                let slider = cx.new(|_| {
+                    SliderState::new()
+                        .min(MIN_GAIN_DB)
+                        .max(MAX_GAIN_DB)
+                        .step(0.5)
+                        .default_value((stem.gain_db as f32).clamp(MIN_GAIN_DB, MAX_GAIN_DB))
+                });
+                let gain_input = cx.new(|cx| InputState::new(window, cx).default_value(gain_text(stem.gain_db)));
+                self.stem_subscriptions.push(cx.subscribe_in(&slider, window, move |this, _, event: &SliderEvent, window, cx| {
+                    let (value, release) = match event {
+                        SliderEvent::Change(v) => (v.start(), false),
+                        SliderEvent::Release(v) => (v.start(), true),
+                    };
+                    if let Some(stem) = this.stems.get_mut(i) {
+                        stem.gain_db = value as f64;
+                        stem.gain_input.update(cx, |input, cx| input.set_value(gain_text(value as f64), window, cx));
+                    }
+                    this.apply_mix(release.then_some(i));
+                    cx.notify();
+                }));
+                self.stem_subscriptions.push(cx.subscribe_in(&gain_input, window, move |this, input, event: &InputEvent, window, cx| {
+                    let enter = matches!(event, InputEvent::PressEnter { .. });
+                    if !enter && !matches!(event, InputEvent::Blur) {
+                        return;
+                    }
+                    // Anything that is not a number puts the current value back.
+                    let typed = parse_gain(&input.read(cx).value());
+                    let current = this.stems.get(i).map(|s| s.gain_db).unwrap_or(0.0);
+                    this.set_gain(i, typed.unwrap_or(current), window, cx);
+                    if enter {
+                        this.focus.focus(window, cx); // back to the transport shortcuts
+                    }
+                }));
+                StemUi {
+                    id: stem.id,
+                    name: stem.name.clone(),
+                    gain_db: stem.gain_db,
+                    muted: stem.muted,
+                    soloed: stem.soloed,
+                    peaks: load.peaks(i),
+                    peaks_version: load.peaks_version(i),
+                    slider,
+                    gain_input,
+                    color: stem_color(&stem.name, i),
+                }
+            })
+            .collect();
+        self.apply_mix(None);
+        self.backend.transport.load(Some(load.song.clone()));
+        self.loading = Some(load.clone());
+        self.state = LoadState::Ready;
+        self.fit_pending = true;
+    }
+
+    /// Picks up waveforms that grew since the last look (stems without cached peaks).
+    fn refresh_peaks(&mut self, load: &loader::SongLoad) {
+        for (i, stem) in self.stems.iter_mut().enumerate().take(load.stem_count()) {
+            let version = load.peaks_version(i);
+            if version != stem.peaks_version {
+                stem.peaks = load.peaks(i);
+                stem.peaks_version = version;
+            }
+        }
     }
 
     /// Called when a background job finished: picks up a finished separation of the open song.
@@ -499,6 +699,17 @@ impl DawView {
     // ---- mixer ----------------------------------------------------------------------------
 
     /// Pushes the mixer state to the engine; `persist` saves that stem (or all with `usize::MAX`).
+    /// Sets a stem's volume from outside the slider (typed value, reset) and saves it.
+    fn set_gain(&mut self, i: usize, db: f64, window: &mut Window, cx: &mut Context<Self>) {
+        let db = db.clamp(MIN_GAIN_DB as f64, MAX_GAIN_DB as f64);
+        let Some(stem) = self.stems.get_mut(i) else { return };
+        stem.gain_db = db;
+        stem.slider.update(cx, |slider, cx| slider.set_value(db as f32, window, cx));
+        stem.gain_input.update(cx, |input, cx| input.set_value(gain_text(db), window, cx));
+        self.apply_mix(Some(i));
+        cx.notify();
+    }
+
     fn apply_mix(&mut self, persist: Option<usize>) {
         let states: Vec<(f64, bool, bool)> = self
             .stems
@@ -580,6 +791,27 @@ impl DawView {
         let t = &self.backend.transport;
         if t.is_playing() { t.pause() } else { t.play() }
         cx.notify();
+    }
+
+    fn seek_by(&mut self, delta_s: f64, cx: &mut Context<Self>) {
+        if !matches!(self.state, LoadState::Ready) {
+            return;
+        }
+        let t = &self.backend.transport;
+        t.seek((t.position_s() + delta_s).clamp(0.0, self.duration_s));
+        cx.notify();
+    }
+
+    /// Flips mute (or solo) of stem `i`; does nothing if the song has fewer stems.
+    fn toggle_stem(&mut self, i: usize, solo: bool, cx: &mut Context<Self>) {
+        let Some(stem) = self.stems.get_mut(i) else { return };
+        if solo { stem.soloed = !stem.soloed } else { stem.muted = !stem.muted }
+        self.apply_mix(Some(i));
+        cx.notify();
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.focus.focus(window, cx);
     }
 
     fn set_selection(&mut self, range: Option<(f64, f64)>) {
@@ -1051,9 +1283,11 @@ impl DawView {
         let audible = self.is_audible(i);
         let color = if audible { stem.color } else { stem.color.opacity(0.3) };
         let peaks = stem.peaks.clone();
-        let rate = self.backend.transport.sample_rate() as f64;
+        // Peaks count frames at the rate of the stem file, which need not be the engine's.
+        let rate = peaks.sample_rate.max(1) as f64;
+        // While loading: where this stem's audio ends so far, in seconds.
+        let loaded_s = self.loading.as_ref().filter(|l| i < l.stem_count()).map(|l| l.loaded_frames(i) as f64 / l.song.sample_rate as f64);
         let p = paint.clone();
-        let gain_label = if stem.gain_db <= MIN_GAIN_DB as f64 { "-∞ dB".to_string() } else { format!("{:+.1} dB", stem.gain_db) };
 
         let header = div()
             .w(px(HEADER_W))
@@ -1073,7 +1307,7 @@ impl DawView {
                     .child(div().size(px(10.0)).rounded_full().bg(stem.color))
                     .child(div().flex_1().min_w_0().truncate().text_sm().child(capitalize(&stem.name)))
                     .child({
-                        let b = Button::new(("mute", i)).xsmall().label("M").tooltip("Mute");
+                        let b = Button::new(("mute", i)).xsmall().label("M").tooltip(format!("Mute ({})", i + 1));
                         (if stem.muted { b.warning() } else { b }).on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(s) = this.stems.get_mut(i) {
                                 s.muted = !s.muted;
@@ -1083,7 +1317,7 @@ impl DawView {
                         }))
                     })
                     .child({
-                        let b = Button::new(("solo", i)).xsmall().label("S").tooltip("Solo");
+                        let b = Button::new(("solo", i)).xsmall().label("S").tooltip(format!("Solo (Alt+{})", i + 1));
                         (if stem.soloed { b.primary() } else { b }).on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(s) = this.stems.get_mut(i) {
                                 s.soloed = !s.soloed;
@@ -1097,8 +1331,22 @@ impl DawView {
                 div()
                     .h_flex()
                     .gap_2()
-                    .child(div().flex_1().child(Slider::new(&stem.slider)))
-                    .child(div().w(px(54.0)).text_xs().text_color(muted_fg).child(gain_label)),
+                    .child(
+                        div()
+                            .id(("gain-slider", i))
+                            .flex_1()
+                            .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Double-click to reset to 0 dB").build(window, cx))
+                            // Seen before the slider gets the click, so a double-click never drags.
+                            .capture_any_mouse_down(cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                                if e.button == MouseButton::Left && e.click_count == 2 {
+                                    this.set_gain(i, 0.0, window, cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .child(Slider::new(&stem.slider)),
+                    )
+                    .child(div().w(px(58.0)).child(Input::new(&stem.gain_input).small()))
+                    .child(div().text_xs().text_color(muted_fg).child("dB")),
             );
 
         let lane = div()
@@ -1136,6 +1384,16 @@ impl DawView {
                             }
                             x += 1.0;
                         }
+                        // Veil over the part that cannot be heard yet.
+                        if let Some(loaded_s) = loaded_s {
+                            let x0 = (((loaded_s - p.scroll_s) * p.pps) as f32).clamp(0.0, w);
+                            if x0 < w {
+                                window.paint_quad(fill(
+                                    Bounds::new(point(bounds.origin.x + px(x0), bounds.origin.y), size(px(w - x0), px(h))),
+                                    bg.opacity(0.6),
+                                ));
+                            }
+                        }
                     },
                 )
                 .absolute()
@@ -1171,10 +1429,11 @@ impl DawView {
                     .small()
                     .primary()
                     .label(if t.is_playing() { "Pause" } else { "Play" })
+                    .tooltip("Space")
                     .disabled(!ready)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_play(cx))),
             )
-            .child(Button::new("rewind").small().label("Rewind").tooltip("Back to start").disabled(!ready).on_click(cx.listener(
+            .child(Button::new("rewind").small().label("Rewind").tooltip("Back to start (Home)").disabled(!ready).on_click(cx.listener(
                 |this, _, _, cx| {
                     this.backend.transport.seek(this.selection.map(|s| s.0).unwrap_or(0.0));
                     cx.notify();
@@ -1188,15 +1447,15 @@ impl DawView {
                     .text_color(muted_fg)
                     .child(format!("{}.{}", musical.bar + 1, musical.beat.floor() as i64 + 1)),
             )
-            .child(Button::new("zoom-out").small().label("−").tooltip("Zoom out").on_click(cx.listener(|this, _, _, cx| {
+            .child(Button::new("zoom-out").small().label("−").tooltip("Zoom out (-)").on_click(cx.listener(|this, _, _, cx| {
                 this.zoom_by(1.0 / 1.5, this.lane_width() / 2.0);
                 cx.notify();
             })))
-            .child(Button::new("zoom-in").small().label("+").tooltip("Zoom in").on_click(cx.listener(|this, _, _, cx| {
+            .child(Button::new("zoom-in").small().label("+").tooltip("Zoom in (+)").on_click(cx.listener(|this, _, _, cx| {
                 this.zoom_by(1.5, this.lane_width() / 2.0);
                 cx.notify();
             })))
-            .child(Button::new("zoom-fit").small().label("Fit").on_click(cx.listener(|this, _, _, cx| {
+            .child(Button::new("zoom-fit").small().label("Fit").tooltip("Show the whole song (F)").on_click(cx.listener(|this, _, _, cx| {
                 this.zoom_fit();
                 cx.notify();
             })));
@@ -1224,11 +1483,14 @@ impl DawView {
                 }
                 _ => None,
             }));
+            bar = bar.children(self.loading.as_ref().map(|l| {
+                div().text_xs().text_color(muted_fg).child(format!("Loading stems… {:.0}%", l.fraction() * 100.0))
+            }));
             bar = bar.child(
                 Button::new("stems-dialog")
                     .small()
                     .label(format!("Stems: {}", self.model))
-                    .tooltip("Choose the model, switch between separations, separate again")
+                    .tooltip("Choose the model, switch between separations, separate again (Ctrl+R)")
                     .on_click(cx.listener(|this, _, window, cx| this.open_stems_dialog(window, cx))),
             );
         }
@@ -1345,21 +1607,7 @@ impl Render for DawView {
 
         let mut timeline = div()
             .id("timeline")
-            .key_context("Daw")
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &TogglePlay, _, cx| this.toggle_play(cx)))
-            .on_action(cx.listener(|this, _: &Rewind, _, cx| {
-                this.backend.transport.seek(0.0);
-                this.scroll_s = 0.0;
-                this.clamp_view();
-                cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &ClearSelection, _, cx| {
-                this.selected_section = None;
-                this.selected_event_bar = None;
-                this.set_selection(None);
-                cx.notify();
-            }))
             .on_scroll(cx.listener(Self::on_scroll))
             .flex_1()
             .min_h_0()

@@ -18,11 +18,52 @@ const FADE_S: f64 = 0.004;
 /// Time constant of gain smoothing.
 const GAIN_SMOOTH_S: f64 = 0.010;
 
-/// Decoded stems of one song, all stereo interleaved, same length, at the engine's sample rate.
+/// Samples that a loader may still be filling in while the audio thread already reads them.
+/// Each sample is the bit pattern of an `f32` in an atomic, so both sides stay lock-free and
+/// safe; a part that has not been loaded yet reads as silence.
+pub struct SharedSamples(Box<[AtomicU32]>);
+
+impl SharedSamples {
+    pub fn silent(len: usize) -> Self {
+        Self((0..len).map(|_| AtomicU32::new(0)).collect())
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[inline]
+    pub fn get(&self, index: usize) -> f32 {
+        f32::from_bits(self.0[index].load(Ordering::Relaxed))
+    }
+
+    /// Stores `samples` starting at `offset`; whatever does not fit is dropped.
+    pub fn write(&self, offset: usize, samples: &[f32]) {
+        for (slot, s) in self.0.iter().skip(offset).zip(samples) {
+            slot.store(s.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    pub fn to_vec(&self) -> Vec<f32> {
+        (0..self.len()).map(|i| self.get(i)).collect()
+    }
+}
+
+impl From<Vec<f32>> for SharedSamples {
+    fn from(samples: Vec<f32>) -> Self {
+        Self(samples.into_iter().map(|s| AtomicU32::new(s.to_bits())).collect())
+    }
+}
+
+/// Stems of one song, all stereo interleaved, same length, at the engine's sample rate.
 pub struct Song {
     pub sample_rate: u32,
     pub frames: usize,
-    pub stems: Vec<Vec<f32>>,
+    pub stems: Vec<SharedSamples>,
 }
 
 struct Shared {
@@ -129,8 +170,8 @@ impl Mixer {
                 self.gains[i] += (targets[i] - self.gains[i]) * gain_coef;
                 let g = self.gains[i];
                 let s = &song.stems[i];
-                l += s[idx] * g;
-                r += s[idx + 1] * g;
+                l += s.get(idx) * g;
+                r += s.get(idx + 1) * g;
             }
             let m = self.master * edge;
             l *= m;
@@ -351,7 +392,7 @@ mod tests {
     fn song(frames: usize) -> Arc<Song> {
         let ramp: Vec<f32> = (0..frames).flat_map(|i| [i as f32, i as f32]).collect();
         let ones = vec![1000.0f32; frames * 2];
-        Arc::new(Song { sample_rate: SR, frames, stems: vec![ramp, ones] })
+        Arc::new(Song { sample_rate: SR, frames, stems: vec![ramp.into(), ones.into()] })
     }
 
     fn render(mixer: &mut Mixer, frames: usize) -> Vec<f32> {

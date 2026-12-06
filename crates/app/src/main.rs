@@ -18,7 +18,7 @@ use crate::wizard::{SetupFinished, Wizard};
 use gpui_kit::component::button::Button;
 use stemsep_core::Settings;
 
-gpui_kit::actions!(app, [OpenSettings]);
+gpui_kit::actions!(app, [OpenSettings, FocusSearch, Quit]);
 
 struct Workspace {
     backend: Rc<Backend>,
@@ -58,6 +58,8 @@ impl Workspace {
                 cx.defer_in(window, move |_, window, cx| daw.update(cx, |daw, cx| daw.open_stems_dialog(window, cx)));
             }
         }
+        // Shortcuts need the focus somewhere inside the workspace.
+        daw.update(cx, |daw, cx| daw.focus(window, cx));
         Self { backend, library, daw, last_generation: 0, was_active: false, _subscriptions: vec![sub] }
     }
 
@@ -79,7 +81,14 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().h_flex().flex_1().min_h_0().child(self.library.clone()).child(self.daw.clone())
+        let library = self.library.clone();
+        daw::bind_shortcuts(div().key_context("Workspace"), &self.daw)
+            .on_action(move |_: &FocusSearch, window, cx| library.update(cx, |library, cx| library.focus_search(window, cx)))
+            .h_flex()
+            .flex_1()
+            .min_h_0()
+            .child(self.library.clone())
+            .child(self.daw.clone())
     }
 }
 
@@ -167,6 +176,7 @@ impl Render for Shell {
                             Button::new("settings")
                                 .xsmall()
                                 .label("Settings")
+                                .tooltip("Ctrl+,")
                                 .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
                         )
                     })),
@@ -193,6 +203,13 @@ fn main() {
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
         daw::init(cx);
+        settings_view::bind_keys(cx);
+        cx.bind_keys([
+            KeyBinding::new("ctrl-,", OpenSettings, Some("Workspace")),
+            KeyBinding::new("ctrl-f", FocusSearch, Some("Workspace")),
+            KeyBinding::new("ctrl-q", Quit, None),
+        ]);
+        cx.on_action(|_: &Quit, cx| cx.quit());
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1400.), px(820.)), cx))),
             titlebar: Some(TitlebarOptions { title: Some("Stem Separator".into()), ..TitleBar::title_bar_options() }),

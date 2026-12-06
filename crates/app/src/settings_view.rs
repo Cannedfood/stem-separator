@@ -13,6 +13,18 @@ use stemsep_separator::models::{CATALOG, ModelManifest, is_url};
 
 use crate::wizard::{DEVICES, can_create_in, device_choice, format_size};
 
+actions!(settings, [CancelSettings, SaveSettings]);
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("escape", CancelSettings, Some("Settings")),
+        KeyBinding::new("ctrl-s", SaveSettings, Some("Settings")),
+    ]);
+}
+
+/// The sections of the screen, in order; also the entries of the table of contents.
+const SECTIONS: [&str; 4] = ["Library folders", "Storage", "Models", "Performance"];
+
 pub enum SettingsClosed {
     Saved,
     Cancelled,
@@ -28,6 +40,9 @@ pub struct SettingsView {
     device: String,
     source: Entity<InputState>,
     error: Option<String>,
+    focus: FocusHandle,
+    /// Scroll position of the sections; the table of contents reads and sets it.
+    scroll: ScrollHandle,
 }
 
 impl EventEmitter<SettingsClosed> for SettingsView {}
@@ -39,7 +54,12 @@ impl SettingsView {
             InputState::new(window, cx).placeholder("https://… or a folder with exported models").default_value(source_text)
         });
         cx.observe(&source, |_, _, cx| cx.notify()).detach();
+        // Escape and Ctrl+S need the focus inside this screen.
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
         Self {
+            focus,
+            scroll: ScrollHandle::new(),
             settings_path,
             folders: settings.library_folders.clone(),
             data_dir: settings.data_dir.clone(),
@@ -164,6 +184,7 @@ impl Render for SettingsView {
         let theme = cx.theme();
         let (bg, fg, border, muted_fg, danger, warning) =
             (theme.background, theme.foreground, theme.border, theme.muted_foreground, theme.danger, theme.warning);
+        let muted = theme.muted;
         let free = |p: &Path| free_space(p).map(|b| format!("{} free", format_size(b))).unwrap_or_else(|| "free space unknown".into());
         let moved = self.data_dir != self.original.data_dir || self.stems_dir() != self.original.stems_dir();
         let problems = self.problems(cx);
@@ -227,11 +248,19 @@ impl Render for SettingsView {
             .collect();
 
         let body = div()
+            .id("settings-body")
+            .track_scroll(&self.scroll)
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px_8()
+            .py_4()
             .v_flex()
             .gap_8()
             .child(
                 div()
                     .v_flex()
+                    .flex_shrink_0()
                     .gap_3()
                     .child(Self::section("Library folders", Some("Songs in removed folders disappear from the library; their stems stay on disk.".into()), cx))
                     .child(div().v_flex().rounded_md().border_1().border_color(border).children(folder_rows).when(self.folders.is_empty(), |d| {
@@ -250,6 +279,7 @@ impl Render for SettingsView {
             .child(
                 div()
                     .v_flex()
+                    .flex_shrink_0()
                     .gap_3()
                     .child(Self::section("Storage", None, cx))
                     .child(self.path_row(
@@ -298,24 +328,10 @@ impl Render for SettingsView {
             .child(
                 div()
                     .v_flex()
+                    .flex_shrink_0()
                     .gap_3()
-                    .child(Self::section("Separation", Some("The default model is used for songs that have no stems yet.".into()), cx))
+                    .child(Self::section("Models", Some("The default model is used for songs that have no stems yet.".into()), cx))
                     .child(div().v_flex().rounded_md().border_1().border_color(border).children(model_rows))
-                    .child({
-                        let current = device_choice(&self.device);
-                        div()
-                            .v_flex()
-                            .gap_1()
-                            .child(div().text_sm().child("Run separation on"))
-                            .child(div().h_flex().gap_2().children(DEVICES.iter().enumerate().map(|(i, d)| {
-                                let b = Button::new(("device", i)).small().label(d.1);
-                                (if d.0 == current.0 { b.primary() } else { b }).on_click(cx.listener(move |this, _, _, cx| {
-                                    this.device = d.0.to_string();
-                                    cx.notify();
-                                }))
-                            })))
-                            .child(div().text_xs().text_color(muted_fg).child(current.2))
-                    })
                     .child(
                         div()
                             .v_flex()
@@ -350,29 +366,111 @@ impl Render for SettingsView {
                             .child(div().text_xs().text_color(muted_fg).child("A web address or a local folder that holds the exported model files.")),
                     ),
             )
-            .children(problems.into_iter().map(|p| div().text_sm().text_color(danger).child(p)))
-            .children(self.error.clone().map(|e| div().text_sm().text_color(danger).child(e)));
+            .child(
+                div()
+                    .v_flex()
+                    .flex_shrink_0()
+                    .gap_3()
+                    .child(Self::section("Performance", Some("Where the separation itself is computed.".into()), cx))
+                    .child({
+                        let current = device_choice(&self.device);
+                        div()
+                            .v_flex()
+                            .gap_1()
+                            .child(div().text_sm().child("Run separation on"))
+                            .child(div().h_flex().gap_2().children(DEVICES.iter().enumerate().map(|(i, d)| {
+                                let b = Button::new(("device", i)).small().label(d.1);
+                                (if d.0 == current.0 { b.primary() } else { b }).on_click(cx.listener(move |this, _, _, cx| {
+                                    this.device = d.0.to_string();
+                                    cx.notify();
+                                }))
+                            })))
+                            .child(div().text_xs().text_color(muted_fg).child(current.2))
+                    })
+            )
+            // Room below the last section, so every section can be scrolled to the top.
+            .child(div().flex_shrink_0().h(px(360.0)));
 
-        div().flex_1().min_h_0().h_flex().justify_center().bg(bg).text_color(fg).child(
-            div()
-                .w(px(760.0))
-                .max_w_full()
-                .h_full()
-                .v_flex()
-                .child(div().px_8().pt_6().pb_2().text_xl().child("Settings"))
-                .child(div().id("settings-body").flex_1().min_h_0().overflow_y_scroll().px_8().py_4().child(body))
-                .child(
+        let current = self.scroll.top_item().min(SECTIONS.len() - 1);
+        let toc = div()
+            .w(px(200.0))
+            .flex_shrink_0()
+            .v_flex()
+            .gap_1()
+            .px_3()
+            .pt_6()
+            .border_r_1()
+            .border_color(border)
+            .child(div().px_3().pb_3().text_xl().child("Settings"))
+            .children(SECTIONS.iter().enumerate().map(|(i, title)| {
+                div()
+                    .id(("toc", i))
+                    .px_3()
+                    .py_1p5()
+                    .rounded_md()
+                    .text_sm()
+                    .cursor_pointer()
+                    .when(i == current, |d| d.bg(muted))
+                    .when(i != current, |d| d.text_color(muted_fg))
+                    .hover(|d| d.bg(muted))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.scroll.scroll_to_top_of_item(i);
+                        cx.notify();
+                    }))
+                    .child(*title)
+            }));
+
+        div()
+            .key_context("Settings")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|_, _: &CancelSettings, _, cx| cx.emit(SettingsClosed::Cancelled)))
+            .on_action(cx.listener(|this, _: &SaveSettings, _, cx| this.save(cx)))
+            .flex_1()
+            .min_h_0()
+            .h_flex()
+            .justify_center()
+            .bg(bg)
+            .text_color(fg)
+            .child(
+                div().w(px(980.0)).max_w_full().h_full().h_flex().items_start().child(toc.h_full()).child(
                     div()
-                        .h_flex()
-                        .gap_2()
-                        .justify_end()
-                        .px_8()
-                        .py_4()
-                        .border_t_1()
-                        .border_color(border)
-                        .child(Button::new("cancel").label("Cancel").on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsClosed::Cancelled))))
-                        .child(Button::new("save").primary().label("Save").disabled(blocked).on_click(cx.listener(|this, _, _, cx| this.save(cx)))),
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .v_flex()
+                        .child(body)
+                        .child(
+                            div()
+                                .v_flex()
+                                .gap_2()
+                                .px_8()
+                                .py_4()
+                                .border_t_1()
+                                .border_color(border)
+                                .children(problems.into_iter().map(|p| div().text_sm().text_color(danger).child(p)))
+                                .children(self.error.clone().map(|e| div().text_sm().text_color(danger).child(e)))
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .gap_2()
+                                        .justify_end()
+                                        .child(
+                                            Button::new("cancel")
+                                                .label("Cancel")
+                                                .tooltip("Esc")
+                                                .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsClosed::Cancelled))),
+                                        )
+                                        .child(
+                                            Button::new("save")
+                                                .primary()
+                                                .label("Save")
+                                                .tooltip("Ctrl+S")
+                                                .disabled(blocked)
+                                                .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
+                                        ),
+                                ),
+                        ),
                 ),
-        )
+            )
     }
 }

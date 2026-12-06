@@ -27,11 +27,24 @@ M0–M7 are implemented; M8 (polish, packaging) is not started.
 | M7 setup wizard | built | unattended run tested end to end in a sandbox (scan, model install from a folder, whole-library separation, warnings report); question pages checked by screenshot, their buttons and pickers not clicked |
 | Settings screen (next step 6, partly) | built | screenshot only; Save, Cancel, folder pickers and Remove not clicked |
 | Model picker + "Separate again" (next step 7, partly) | built | all three models exported and separated through the CLI; the DAW view loads the newest separation; the "Stems" dialog was checked by screenshot, its Show / Separate buttons not clicked |
+| Incremental stem loading + peaks cache | built | loader tested against one-shot decoding (unit test); growing waveform, cached waveform with a veil over the unloaded part and playback during loading seen in screenshots |
+| Typed stem volume, double-click reset | built | screenshot only; typing and double-click not tried |
+| Settings table of contents, keyboard shortcuts | built | layout by screenshot; jumping, Esc, Ctrl+S and the other keys not tried |
 
 **Not exercised:** everything that needs mouse or keyboard in the app — search typing,
 Add folder, Separate button, play/pause, mute/solo/volume, zoom/scroll, dragging selections,
 creating/resizing/renaming sections, adding/editing tempo events, looping from the UI.
 There is no input-automation tool on this machine, so these were only compiled and read.
+
+Keyboard shortcuts (main window, not while typing in a text field): Space play/pause,
+Home rewind, Left/Right seek 5 s, `+`/`-` zoom, F fit, Esc clear selection, 1–9 mute stem,
+Alt+1–9 solo stem, Ctrl+R stems dialog, Ctrl+F search, Ctrl+, settings, Ctrl+Q quit.
+Settings: Esc cancel, Ctrl+S save.
+
+Stem loading: stems are decoded on one thread each into buffers the audio thread already
+reads (`SharedSamples`), so a song is playable and its waveform visible while it loads.
+Peaks are cached next to each stem as `<name>.peaks` (written by the separation, or by the
+first load of older stems) and are shown before any audio is decoded.
 
 Deviations from the plan below:
 

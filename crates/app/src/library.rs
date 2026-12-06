@@ -136,6 +136,13 @@ impl LibraryPanel {
     }
 }
 
+impl LibraryPanel {
+    /// Puts the cursor into the search field.
+    pub fn focus_search(&self, window: &mut Window, cx: &mut App) {
+        self.search.focus_handle(cx).focus(window, cx);
+    }
+}
+
 impl Render for LibraryPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
