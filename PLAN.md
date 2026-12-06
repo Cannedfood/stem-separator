@@ -335,7 +335,8 @@ ruler adjusts `first_downbeat_s`.
 
 **Sections lane.** Coloured blocks with names (Intro, Verse, …). Drag on empty lane space
 creates a section (snaps to bars, hold a modifier to disable snap); edges are resizable;
-double-click renames. **Clicking a section selects its time range.**
+double-click renames. **Clicking a section selects its time range**, and while the song is
+playing also moves the playhead to the section's start.
 
 **Selection.** A time range `(start_s, end_s)` shown as a highlight across all tracks. Set
 by clicking a section or dragging in the ruler; click in the ruler without drag sets the

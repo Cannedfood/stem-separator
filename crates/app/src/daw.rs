@@ -1311,6 +1311,7 @@ impl DawView {
         let xs = ((section.start_s - self.scroll_s) * self.pps) as f32;
         let xe = ((section.end_s - self.scroll_s) * self.pps) as f32;
         let wide_enough = xe - xs > EDGE_GRAB_PX * 3.0;
+        let section_start = section.start_s;
         self.select_section(id, window, cx);
         if wide_enough && (x - xs).abs() <= EDGE_GRAB_PX {
             self.drag = Some(Drag::SectionEdge {
@@ -1322,6 +1323,10 @@ impl DawView {
                 id,
                 start_edge: false,
             });
+        } else if self.backend.transport.is_playing() {
+            // Choosing a section while the song plays jumps to it; grabbing an edge to resize
+            // it does not.
+            self.backend.transport.seek(section_start);
         }
     }
 
