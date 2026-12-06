@@ -1,7 +1,7 @@
 [project]
 name = "demucs-export"
 version = "0.1.0"
-description = "Development-time tool: exports Demucs checkpoints to ONNX (never shipped with the app)"
+description = "Development-time tool: exports Demucs and Beat This! checkpoints to ONNX (never shipped with the app)"
 requires-python = ">=3.11,<3.13"
 dependencies = [
     "demucs==4.0.1",
@@ -12,9 +12,11 @@ dependencies = [
     "onnxscript",
     "numpy",
     "soundfile",
+    "beat-this",
 ]
 
 [tool.uv.sources]
+beat-this = { git = "https://github.com/CPJKU/beat_this", rev = "b95c8ab0c58c2d9fcfd40508ae8dffbc05ac4f5c" }
 torch = { index = "pytorch-cpu" }
 torchaudio = { index = "pytorch-cpu" }
 

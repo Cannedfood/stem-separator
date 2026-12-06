@@ -70,6 +70,11 @@ fn build_session(path: &Path, gpu: bool) -> ort::Result<Session> {
     builder.commit_from_file(path)
 }
 
+/// Opens an inference session for one `.onnx` file on the CPU, using all cores.
+pub fn load_session(path: &Path) -> Result<Session> {
+    build_session(path, false).map_err(|e| anyhow!("loading {}: {e}", path.display()))
+}
+
 impl Demucs {
     /// Loads a model. With `Device::Auto` a GPU that fails to initialise is not an error; check
     /// [`Demucs::device`] for where the model ended up.

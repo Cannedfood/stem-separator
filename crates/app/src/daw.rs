@@ -16,7 +16,7 @@ use stemsep_audio::engine::effective_gains;
 use stemsep_audio::loader;
 use stemsep_audio::peaks::Peaks;
 use stemsep_core::jobs::{JobStatus, format_eta};
-use stemsep_core::store::{Section, Track};
+use stemsep_core::store::{Analysis, Chord, Section, Track};
 use stemsep_core::tempo::{GridKind, GridLine, TempoMap};
 use stemsep_separator::models::CATALOG;
 
@@ -144,6 +144,9 @@ const HEADER_W: f32 = 200.0;
 const RULER_H: f32 = 26.0;
 const TEMPO_H: f32 = 24.0;
 const SECTION_H: f32 = 28.0;
+const CHORD_H: f32 = 24.0;
+/// Chords narrower than this are drawn without their name.
+const MIN_CHORD_LABEL_PX: f32 = 20.0;
 /// Minimum distance between grid lines before the grid switches to a coarser level.
 const MIN_GRID_PX: f64 = 12.0;
 const MIN_LABEL_PX: f64 = 56.0;
@@ -198,6 +201,8 @@ struct StemUi {
     /// The same volume as text, for typing an exact value.
     gain_input: Entity<InputState>,
     color: Hsla,
+    /// Detected time ranges in which the stem plays.
+    active: Rc<Vec<(f64, f64)>>,
 }
 
 enum LoadState {
@@ -289,6 +294,10 @@ pub struct DawView {
     duration_s: f64,
     tempo: TempoMap,
     sections: Vec<Section>,
+    analysis: Option<Analysis>,
+    chords: Vec<Chord>,
+    /// The analysis job whose results are already on screen.
+    shown_analysis_job: Option<u64>,
 
     /// Zoom: pixels per second.
     pps: f64,
@@ -351,6 +360,9 @@ impl DawView {
             duration_s: 0.0,
             tempo: TempoMap::default(),
             sections: Vec::new(),
+            analysis: None,
+            chords: Vec::new(),
+            shown_analysis_job: None,
             pps: 20.0,
             scroll_s: 0.0,
             fit_pending: false,
@@ -397,7 +409,10 @@ impl DawView {
         self.drag = None;
         self.scroll_s = 0.0;
 
-        let store = &self.backend.store;
+        self.analysis = None;
+        self.chords.clear();
+
+        let store = self.backend.store.clone();
         self.track = store.track(track_id).ok().flatten();
         let Some(track) = self.track.clone() else {
             self.state = LoadState::NoTrack;
@@ -405,8 +420,7 @@ impl DawView {
             return;
         };
         self.duration_s = track.duration_s;
-        self.tempo = store.load_tempo_map(track_id).unwrap_or_default();
-        self.sections = store.sections(track_id).unwrap_or_default();
+        self.load_annotations();
         self.fit_pending = true;
 
         self.separated_models = store.separated_models(track_id).unwrap_or_default();
@@ -433,7 +447,7 @@ impl DawView {
         cx.notify();
 
         let generation = self.load_generation;
-        let rate = t.sample_rate();
+        let rate = self.backend.transport.sample_rate();
         let paths: Vec<_> = separation.stems.iter().map(|s| s.path.clone()).collect();
         // Opening the files is quick; decoding continues in the background after this returns.
         let start = cx.background_spawn(async move { loader::start_load(&paths, rate) });
@@ -544,9 +558,12 @@ impl DawView {
                     slider,
                     gain_input,
                     color: stem_color(&stem.name, i),
+                    active: Rc::new(Vec::new()),
                 }
             })
             .collect();
+        self.load_annotations();
+        self.analyze_if_new();
         self.apply_mix(None);
         self.backend.transport.load(Some(load.song.clone()));
         self.loading = Some(load.clone());
@@ -565,8 +582,45 @@ impl DawView {
         }
     }
 
-    /// Called when a background job finished: picks up a finished separation of the open song.
+    /// Reads everything stored about the open song besides its audio: tempo map, sections and
+    /// the results of the analysis.
+    fn load_annotations(&mut self) {
+        let Some(track) = &self.track else { return };
+        let store = &self.backend.store;
+        self.tempo = store.load_tempo_map(track.id).unwrap_or_default();
+        self.sections = store.sections(track.id).unwrap_or_default();
+        self.analysis = store.analysis(track.id).ok().flatten();
+        self.chords = store.chords(track.id).unwrap_or_default();
+        let activity = store.stem_activity(track.id).unwrap_or_default();
+        for stem in &mut self.stems {
+            stem.active = Rc::new(activity.iter().filter(|a| a.stem == stem.name).map(|a| (a.start_s, a.end_s)).collect());
+        }
+    }
+
+    /// Starts the analysis of a song that has stems but was never analysed (and not tried in
+    /// this session). An existing tempo map is kept.
+    fn analyze_if_new(&mut self) {
+        let Some(track) = &self.track else { return };
+        if self.analysis.is_none() && self.backend.jobs.find(&Backend::analysis_key(track.id)).is_none() {
+            self.backend.analyze(track.id, &track.title, false);
+        }
+    }
+
+    /// Called when a background job finished: picks up a finished separation or analysis of the
+    /// open song.
     pub fn jobs_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(track) = &self.track else { return };
+        if let Some(job) = self.backend.jobs.find(&Backend::analysis_key(track.id))
+            && job.status == JobStatus::Done
+            && self.shown_analysis_job != Some(job.id)
+        {
+            self.shown_analysis_job = Some(job.id);
+            self.selected_event_bar = None;
+            if self.selected_section.take().is_some() {
+                self.set_selection(None);
+            }
+            self.load_annotations();
+        }
         let Some(track) = &self.track else { return };
         let id = track.id;
         let status = self.backend.jobs.find(&Backend::separation_key(id)).map(|j| j.status);
@@ -1276,6 +1330,74 @@ impl DawView {
             )
     }
 
+    fn render_chords_lane(&self, paint: &LanePaint, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (border, fg) = (theme.border, theme.foreground);
+        let width = self.lane_width();
+        let blocks: Vec<_> = self
+            .chords
+            .iter()
+            .filter_map(|c| {
+                let (x0, x1) = (paint.x(c.start_s), paint.x(c.end_s));
+                if x1 < 0.0 || x0 > width || x1 - x0 < 1.0 {
+                    return None;
+                }
+                let color = chord_color(&c.label);
+                let block = div()
+                    .absolute()
+                    .left(px(x0))
+                    .top(px(3.0))
+                    .w(px(x1 - x0 - 1.0))
+                    .h(px(CHORD_H - 7.0))
+                    .overflow_hidden()
+                    .rounded_sm()
+                    .bg(color.opacity(0.28))
+                    .text_xs()
+                    .text_color(fg)
+                    .h_flex()
+                    .px_1();
+                Some(if x1 - x0 >= MIN_CHORD_LABEL_PX { block.child(c.label.clone()) } else { block })
+            })
+            .collect();
+        let p = paint.clone();
+        div()
+            .h_flex()
+            .child(self.header_cell("Chords", CHORD_H, cx))
+            .child(
+                div()
+                    .id("chords-lane")
+                    .relative()
+                    .flex_1()
+                    .h(px(CHORD_H))
+                    .overflow_hidden()
+                    .border_b_1()
+                    .border_color(border)
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, w, cx| this.begin_range_drag(e, false, w, cx)))
+                    .child(canvas(|_, _, _| {}, move |bounds, _, window, _| p.paint(bounds, window, false, false)).absolute().size_full())
+                    .children(blocks),
+            )
+    }
+
+    /// Key, tempo and loudness of the open song, as far as they were detected.
+    fn analysis_summary(&self) -> Option<String> {
+        let a = self.analysis.as_ref()?;
+        let mut parts = Vec::new();
+        if !a.key.is_empty() {
+            // A weak lead over the runner-up is shown as a guess.
+            parts.push(if a.key_confidence < 0.1 { format!("{}?", a.key) } else { a.key.clone() });
+        }
+        if a.tuning_cents.abs() >= 10.0 {
+            parts.push(format!("{:+.0} cents", a.tuning_cents));
+        }
+        if let Some(bpm) = a.bpm {
+            parts.push(if bpm.fract() == 0.0 { format!("{bpm:.0} BPM") } else { format!("{bpm:.1} BPM") });
+        }
+        if let Some(lufs) = a.loudness_lufs {
+            parts.push(format!("{lufs:.1} LUFS"));
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+
     fn render_track(&self, i: usize, paint: &LanePaint, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (border, muted_fg, bg) = (theme.border, theme.muted_foreground, theme.background);
@@ -1287,6 +1409,7 @@ impl DawView {
         let rate = peaks.sample_rate.max(1) as f64;
         // While loading: where this stem's audio ends so far, in seconds.
         let loaded_s = self.loading.as_ref().filter(|l| i < l.stem_count()).map(|l| l.loaded_frames(i) as f64 / l.song.sample_rate as f64);
+        let active = stem.active.clone();
         let p = paint.clone();
 
         let header = div()
@@ -1370,6 +1493,16 @@ impl DawView {
                         let frames_per_px = rate / p.pps;
                         // grid below the waveform
                         p.paint(bounds, window, false, true);
+                        // a strip along the top wherever the stem plays
+                        for (start, end) in active.iter() {
+                            let (xa, xb) = (p.x(*start).clamp(0.0, w), p.x(*end).clamp(0.0, w));
+                            if xb > xa {
+                                window.paint_quad(fill(
+                                    Bounds::new(point(bounds.origin.x + px(xa), bounds.origin.y), size(px(xb - xa), px(2.0))),
+                                    color.opacity(0.7),
+                                ));
+                            }
+                        }
                         let mut x = 0.0f32;
                         while x < w {
                             let f0 = (p.scroll_s + x as f64 / p.pps) * rate;
@@ -1466,6 +1599,32 @@ impl DawView {
             );
         }
         bar = bar.child(div().flex_1().min_w_0().truncate().text_sm().text_color(muted_fg).child(title));
+        if let Some(summary) = self.analysis_summary() {
+            bar = bar.child(div().flex_shrink_0().text_xs().text_color(muted_fg).child(summary));
+        }
+        if let Some(track) = self.track.clone() {
+            let job = self.backend.jobs.find(&Backend::analysis_key(track.id));
+            let running = job.as_ref().is_some_and(|j| j.is_active());
+            let label = match &job {
+                Some(j) if running => match j.fraction() {
+                    Some(f) => format!("Analysing… {:.0}%", f * 100.0),
+                    None => "Analysing…".to_string(),
+                },
+                Some(j) if j.status == JobStatus::Failed => "Analysis failed – retry".to_string(),
+                _ => "Analyse".to_string(),
+            };
+            bar = bar.child(
+                Button::new("analyze")
+                    .small()
+                    .label(label)
+                    .tooltip("Detect tempo, key, chords and sections. Replaces the tempo map.")
+                    .disabled(!ready || running)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.backend.analyze(track.id, &track.title, true);
+                        cx.notify();
+                    })),
+            );
+        }
 
         // Stems: which separation is shown, with a dialog for everything else.
         if let Some(track) = &self.track {
@@ -1569,6 +1728,16 @@ impl DawView {
     }
 }
 
+/// One colour per chord root, minor chords a little darker.
+fn chord_color(label: &str) -> Hsla {
+    const ROOTS: [&str; 12] = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"];
+    let minor = label.ends_with('m');
+    let root = label.trim_end_matches('m');
+    let index = ROOTS.iter().position(|r| *r == root).unwrap_or(0);
+    // Step through the circle of fifths so that related chords get neighbouring hues.
+    hsla((index * 7 % 12) as f32 / 12.0, 0.6, if minor { 0.45 } else { 0.6 }, 1.0)
+}
+
 fn capitalize(s: &str) -> String {
     let mut c = s.chars();
     match c.next() {
@@ -1618,6 +1787,9 @@ impl Render for DawView {
                 .child(self.render_ruler(&paint, cx))
                 .child(self.render_tempo_lane(&paint, cx))
                 .child(self.render_sections_lane(&paint, cx));
+            if !self.chords.is_empty() {
+                timeline = timeline.child(self.render_chords_lane(&paint, cx));
+            }
         }
         if ready {
             for i in 0..self.stems.len() {

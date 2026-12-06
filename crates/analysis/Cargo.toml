@@ -1,0 +1,12 @@
+[package]
+name = "stemsep-analysis"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+ort = "2.0.0-rc.15"
+realfft = "3.5.1"
+stemsep-audio = { version = "0.1.0", path = "../audio" }
+stemsep-core = { version = "0.1.0", path = "../core" }
+stemsep-separator = { version = "0.1.0", path = "../separator" }

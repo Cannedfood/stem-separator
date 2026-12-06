@@ -24,6 +24,7 @@ M0–M7 are implemented; M8 (polish, packaging) is not started.
 | M4 app shell + library | built | screenshot only |
 | M5 DAW view | built | screenshot only |
 | M6 tempo map + sections | built | screenshot of stored data only |
+| Song analysis (added later, see §8) | built | unit tests incl. parity with PyTorch for the beat model; CLI `analyze` on two real songs; app run checked through the database only |
 | M7 setup wizard | built | unattended run tested end to end in a sandbox (scan, model install from a folder, whole-library separation, warnings report); question pages checked by screenshot, their buttons and pickers not clicked |
 | Settings screen (next step 6, partly) | built | screenshot only; Save, Cancel, folder pickers and Remove not clicked |
 | Model picker + "Separate again" (next step 7, partly) | built | all three models exported and separated through the CLI; the DAW view loads the newest separation; the "Stems" dialog was checked by screenshot, its Show / Separate buttons not clicked |
@@ -93,6 +94,7 @@ Deviations from the plan below:
 | `crates/core` | Data model, SQLite store, settings, tempo map maths, scanner, job system | no |
 | `crates/audio` | Decoding, resampling, stem file I/O, peaks, playback engine | no |
 | `crates/separator` | Model management, download, Demucs inference | no |
+| `crates/analysis` | Beat tracking, tempo-map fitting, key, chords, sections, loudness, stem activity | no |
 | `crates/app` | gpui UI: wizard, library panel, DAW view | yes |
 
 Keeping everything except `app` UI-free makes the hard parts (tempo maths, inference,
@@ -422,12 +424,51 @@ then a hand-written `settings.toml` is enough for development.
 
 ---
 
+## 8. Song analysis
+
+`crates/analysis` detects, per song, and stores in the database (migration 2):
+
+| Data | How | Where it shows |
+|---|---|---|
+| Beats, downbeats | **Beat This!** (CPJKU, MIT) through ONNX Runtime; log-mel spectrogram and peak picking in Rust | fills the tempo map |
+| Tempo map, time signature | `tempo_fit`: bars counted off in beats, one tempo for as long as it keeps every bar line within 40 ms | bars ruler, tempo lane |
+| Key, tuning offset | chroma of the pitched stems, Krumhansl-Schmuckler profiles | transport bar |
+| Chords | chroma per beat against 24 major/minor triads, bass stem as a hint for the root, Viterbi smoothing | chords lane |
+| Sections | self-similarity of bars (harmony + stem levels), checkerboard novelty, repeats grouped as "Part A/B/…" | sections lane |
+| Loudness, peak | EBU R 128 integrated loudness, sample peak | transport bar |
+| Stem activity | level threshold per stem | strip along the top of each track |
+
+Only beat tracking uses a model; the rest is signal processing. Without stems the analysis
+runs on the mix (chords are then worse, there is no stem activity).
+
+* The app analyses a song the first time it is opened with stems. "Analyse" in the transport
+  bar runs it again.
+* The detected tempo map is written if the song has none; "Analyse" and `--overwrite` replace it.
+* Detected sections are marked `auto`. Editing one makes it the user's. A re-run replaces the
+  `auto` ones and adds none while the user has sections of their own.
+* The beat model is exported with `cd tools/export && uv run export_beat_this.py --reference`
+  and installed like a separation model: `cargo run -p stemsep-cli -- install-model models beat_this`
+  (or automatically from the configured model source). Without it everything else still runs,
+  and sections fall back to the existing tempo map.
+* CLI: `stemsep-cli analyze <track_id> [--overwrite]`.
+
+Known limits: chords are triads only (a seventh is reported as its triad); sections are
+letters, not "verse"/"chorus"; key detection is weak on modal songs (the confidence is stored
+and a low one is shown with a question mark); the peak is a sample peak, not a true peak;
+songs under 30 s are zero-padded for the beat model, which the reference implementation
+does not do.
+
+Not built, from the same investigation: lyrics (Whisper), notes/MIDI (Basic Pitch), vocal
+pitch curve, drum-hit transcription, tags/similarity (CLAP), song identification (Chromaprint).
+
+---
+
 # Next steps (not requested, likely wanted)
 
 Things outside the brief that the app will feel incomplete without, roughly by value:
 
-1. **Automatic BPM / downbeat detection** to pre-fill the tempo map (run on the drums stem,
-   which makes it far more reliable). Without it every song needs manual tempo entry.
+1. ~~Automatic BPM / downbeat detection~~ — done, see §8 (runs on the mix, as the model
+   was trained on mixes).
 2. **Tap tempo and "set downbeat here"** — the quickest manual way to align the grid.
 3. **Export** — selected stems or the current mix (optionally only the selected range) to
    WAV/FLAC; drag a stem out of the app into a DAW.
@@ -451,7 +492,8 @@ Things outside the brief that the app will feel incomplete without, roughly by v
 12. **Per-track pan and a master meter/limiter** — summed stems can clip when boosted.
 13. **Snap settings and keyboard navigation** — jump by bar/section, nudge selection,
     loop next/previous section.
-14. **Section presets/colours and automatic section detection.**
+14. **Section presets/colours.** Automatic section detection is done (§8), without names
+    like "verse"/"chorus".
 15. **Cover art and richer metadata** in the library; sorting and grouping by artist/album.
 16. **GPU acceleration for separation** — done on 2026-12-06 with ONNX Runtime's WebGPU
     provider (`ort` feature `webgpu`; Dawn on Vulkan/D3D12/Metal), so no vendor toolkit and no

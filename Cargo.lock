@@ -7123,6 +7123,19 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "gpui-kit",
+ "stemsep-analysis",
+ "stemsep-audio",
+ "stemsep-core",
+ "stemsep-separator",
+]
+
+[[package]]
+name = "stemsep-analysis"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ort",
+ "realfft",
  "stemsep-audio",
  "stemsep-core",
  "stemsep-separator",
@@ -7144,6 +7157,7 @@ name = "stemsep-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "stemsep-analysis",
  "stemsep-audio",
  "stemsep-core",
  "stemsep-separator",
