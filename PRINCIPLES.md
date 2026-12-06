@@ -41,6 +41,8 @@ You should not need technical knowledge to set it up.
 
 * **Non-destructive.** The user's music files are never modified.
 * **Open formats.** As much data as possible should be readable without the app. Audio should be stored as plain audio files, and metadata in a standard format like JSON, TOML or a easy to work with database format like SQLite.
+* **Longevity.** Stems and song data stay usable if the app is no longer developed, or no
+  longer runs: nothing needs the app, a server or a licence to be read.
 
 ## Accesibility and usability
 
@@ -66,3 +68,30 @@ This app is nothing more than a vibe-coded wrapper around other peoples amazing 
 * **Prominent attribution.** Core third-party pieces receive prominent attribution, whether
   they require it or not; ideally this would happen in the UI at every place where they can be selected. This is weighed
   against the UI getting too cluttered.
+
+## Prior work
+
+Other people's statements of the same ideas, which these principles lean on.
+
+Whole documents of this kind:
+
+* [Local-first software](https://www.inkandswitch.com/essay/local-first/) (Ink & Switch, 2019):
+  seven ideals for software that keeps data on the user's machine, among them speed, working
+  offline, privacy, longevity and user ownership.
+* [File over app](https://stephango.com/file-over-app) (Steph Ango): data should live in plain
+  files that outlast the program that made them.
+* [Syncthing's goals](https://github.com/syncthing/syncthing/blob/main/GOALS.md): a project's
+  goals in order of priority, so that a conflict between two has a defined winner.
+
+For single sections:
+
+* Freedom: [the Free Software Definition](https://www.gnu.org/philosophy/free-sw.html) (the
+  four freedoms), the [Debian Social Contract](https://www.debian.org/social_contract), the
+  [Mozilla Manifesto](https://www.mozilla.org/en-US/about/manifesto/) and the
+  [Small Technology Foundation's principles](https://small-tech.org/about/).
+* Analytics: [Transparent telemetry for open-source projects](https://research.swtch.com/telemetry-intro)
+  (Russ Cox, 2023), the [KDE Telemetry Policy](https://community.kde.org/Policies/Telemetry_Policy)
+  and Mozilla's [Lean Data Practices](https://www.mozilla.org/en-US/about/policy/lean-data/).
+* Accessibility and usability: [WCAG 1.4.1, Use of Color](https://www.w3.org/WAI/WCAG22/Understanding/use-of-color.html),
+  and the human interface guidelines of [GNOME](https://developer.gnome.org/hig/),
+  [elementary OS](https://docs.elementary.io/hig) and [KDE](https://develop.kde.org/hig/).
