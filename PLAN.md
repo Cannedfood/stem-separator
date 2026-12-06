@@ -469,8 +469,33 @@ and a low one is shown with a question mark); the peak is a sample peak, not a t
 songs under 30 s are zero-padded for the beat model, which the reference implementation
 does not do.
 
-Not built, from the same investigation: lyrics (Whisper), notes/MIDI (Basic Pitch), vocal
-pitch curve, drum-hit transcription, tags/similarity (CLAP), song identification (Chromaprint).
+### Candidates for further analysis (researched 2026-12-06, nothing built or tried)
+
+Licences are those of the code repositories; weight licences and ONNX exports are only
+confirmed where stated. None of the models was downloaded, converted or run.
+
+| Feature | Candidate | Licence | Notes |
+|---|---|---|---|
+| Bass / vocal melody as notes | **SwiftF0** (`lars76/swift-f0`) | MIT | ~96k parameters, runs on ONNX, reported ~42x faster than CREPE on the CPU. Both stems are monophonic. Without a model: `pyin` crate (MIT). Others: CREPE (MIT), RMVPE (Apache-2.0), PESTO (LGPL-3.0). |
+| Lyrics with word timing | **Whisper** on the vocal stem | MIT | Separating the vocals first is the published state of the art for open lyrics transcription. Word timing is the open part: Whisper gives segment times only. Either read word times from its attention (as `whisper-timestamped` does; that code is AGPL-3.0, so reimplement) or add an alignment model (WhisperX style). Parakeet v3 has word timestamps and a Rust crate (`parakeet-rs`, MIT), but is trained on speech and its weight licence is stated inconsistently. |
+| Drum transcription | **ADTOF** | CC BY-NC-SA 4.0 | The one feature without a cleanly licensed model (see below). Alternatives: YourMT3 (GPL-3.0, multi-instrument, large), Magenta OaF Drums (TensorFlow, weight licence unconfirmed), or no model: onsets on DrumSep's kick/snare/cymbal stems. |
+| Polyphonic notes to MIDI | **Basic Pitch** (Spotify) | Apache-2.0 | Ships an official ONNX file; best on one instrument at a time, which the stems provide. `midly` writes the MIDI file. Piano only: Transkun (MIT), MT3 (Apache-2.0), no ONNX export confirmed. |
+| Key and time-signature changes | no model | | Key analysis per window; signature from Beat This! downbeats (partly there in `tempo_fit`). |
+| Section names, repeats | no model | | Refine the existing self-similarity. `all-in-one` (MIT) needs madmom (non-commercial models); SongFormer pulls in two large foundation models with unclear weight licences. Neither is worth it. |
+| Finer drum separation | **DrumSep** (`inagoy/drumsep`, 4 stems) | MIT | Separation rather than analysis; an ONNX conversion exists. The better 5–6 stem MDX23C DrumSep weights are community-trained with unclear terms. |
+| Quality checks | no model | | Clipping, bleed between stems, hiding near-silent stems (stem activity covers part of it). |
+
+Suggested order: SwiftF0 (small, clean licence, no open question), then Basic Pitch, then
+lyrics once the word-timing route is chosen. Not researched: lead/backing vocal separation.
+Left out on purpose: tags/similarity (CLAP; helps browsing, not working on a song) and song
+identification (Chromaprint with an online lookup breaks "runs locally").
+
+**Licence rule for models** (the project is GPL-3.0-only): share-alike alone is fine (CC BY-SA
+4.0 is one-way compatible with GPLv3). Non-commercial licences (CC BY-NC-SA: ADTOF, madmom's
+models) are not GPL-compatible, so such a model can only ever be a separate, optional
+download labelled "non-commercial use only", never bundled and never a default; a converted
+file we host must itself be published under the model's licence. Everything the app does out
+of the box stays on MIT/Apache/GPL-compatible models.
 
 ---
 
@@ -530,6 +555,8 @@ Things outside the brief that the app will feel incomplete without, roughly by v
 18. **Licences/attribution screen** (Demucs MIT, model weights, ONNX Runtime, etc.).
 19. **Other separation models** (e.g. MDX / Roformer families) behind the same `Separator`
     trait.
+20. **More analysis**: notes for bass and vocals, MIDI export, lyrics, drum hits — see
+    "Candidates for further analysis" in §8.
 
 ---
 
