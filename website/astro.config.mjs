@@ -4,7 +4,8 @@ import { defineConfig } from 'astro/config';
 
 // Astro writes root-absolute URLs (`/_astro/...`), which break when the site is served from a
 // subfolder such as https://example.com/stems/. The site is a single page at the root of its
-// folder, so after the build every such URL is made relative.
+// folder, so after the build every such URL is made relative. Relative URLs only resolve into
+// the folder when its address ends in a slash, so the host has to redirect `/stems` to `/stems/`.
 const relativeUrls = {
   name: 'relative-urls',
   hooks: {

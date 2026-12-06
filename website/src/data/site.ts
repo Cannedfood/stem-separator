@@ -5,8 +5,8 @@ export const site = {
   tagline: 'Take any song apart, to sample, learn and play along.',
   description:
     'A free, open-source desktop app for musicians: split songs into drums, bass, vocals and more, to sample, learn a part or play along. Everything runs on your own computer.',
-  // TODO: the public repository, once there is one.
-  source: '#',
+  source: 'https://github.com/Cannedfood/stem-separator',
+  principles: 'https://github.com/Cannedfood/stem-separator/blob/main/PRINCIPLES.md',
   license: 'GPL-3.0-or-later',
 };
 

@@ -1,0 +1,27 @@
+# Stem Separator
+
+A free, open-source desktop app for musicians: split songs into drums, bass, vocals and more, to
+sample, learn a part or play along. Everything runs on your own computer.
+
+**Website and downloads: <https://aze.band/stems>**
+
+## Building from source
+
+You need [Rust](https://rustup.rs) for the app, and Node.js for the website.
+
+```bash
+cargo run --release -p stem-separator
+```
+
+- `tools/fetch-models.sh` exports or downloads the models into `models/`.
+- `tools/build.sh` builds the release app and the website.
+- `tools/bundle.sh` assembles `dist/site/`: the website, the app download and the models.
+
+## Principles
+
+[PRINCIPLES.md](PRINCIPLES.md) states the goal of the project and what every feature is decided
+by, including the goals that are not yet met.
+
+## Licence
+
+[GPL-3.0-or-later](LICENSE).
