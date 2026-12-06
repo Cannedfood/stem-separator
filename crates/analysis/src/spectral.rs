@@ -9,12 +9,18 @@ pub fn mono(audio: &AudioBuffer) -> Vec<f32> {
     if ch == 1 {
         return audio.samples.clone();
     }
-    audio.samples.chunks_exact(ch).map(|f| f.iter().sum::<f32>() / ch as f32).collect()
+    audio
+        .samples
+        .chunks_exact(ch)
+        .map(|f| f.iter().sum::<f32>() / ch as f32)
+        .collect()
 }
 
 /// Mean power per window of `hop` samples (non-overlapping).
 pub fn power_envelope(x: &[f32], hop: usize) -> Vec<f32> {
-    x.chunks(hop.max(1)).map(|c| c.iter().map(|v| v * v).sum::<f32>() / c.len() as f32).collect()
+    x.chunks(hop.max(1))
+        .map(|c| c.iter().map(|v| v * v).sum::<f32>() / c.len() as f32)
+        .collect()
 }
 
 pub fn power_to_db(p: f32) -> f32 {
@@ -39,8 +45,9 @@ impl Spectrogram {
 /// Hann-windowed STFT magnitudes; the signal is zero-padded at both ends.
 pub fn spectrogram(x: &[f32], sample_rate: u32, nfft: usize, hop: usize) -> Spectrogram {
     let fft = RealFftPlanner::<f32>::new().plan_fft_forward(nfft);
-    let window: Vec<f32> =
-        (0..nfft).map(|n| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * n as f32 / nfft as f32).cos()).collect();
+    let window: Vec<f32> = (0..nfft)
+        .map(|n| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * n as f32 / nfft as f32).cos())
+        .collect();
     let bins = nfft / 2 + 1;
     let frames = x.len() / hop + 1;
     let mut mag = vec![0f32; frames * bins];
@@ -52,14 +59,25 @@ pub fn spectrogram(x: &[f32], sample_rate: u32, nfft: usize, hop: usize) -> Spec
         let start = (t * hop) as isize - (nfft / 2) as isize;
         for n in 0..nfft {
             let i = start + n as isize;
-            buf[n] = if i >= 0 && (i as usize) < x.len() { x[i as usize] * window[n] } else { 0.0 };
+            buf[n] = if i >= 0 && (i as usize) < x.len() {
+                x[i as usize] * window[n]
+            } else {
+                0.0
+            };
         }
-        fft.process_with_scratch(&mut buf, &mut out, &mut scratch).unwrap();
+        fft.process_with_scratch(&mut buf, &mut out, &mut scratch)
+            .unwrap();
         for (m, c) in mag[t * bins..(t + 1) * bins].iter_mut().zip(&out) {
             *m = c.norm() * scale;
         }
     }
-    Spectrogram { bins, frames, hop_s: hop as f64 / sample_rate as f64, bin_hz: sample_rate as f64 / nfft as f64, mag }
+    Spectrogram {
+        bins,
+        frames,
+        hop_s: hop as f64 / sample_rate as f64,
+        bin_hz: sample_rate as f64 / nfft as f64,
+        mag,
+    }
 }
 
 /// Spectral peaks of one frame within `[fmin, fmax]`: `(frequency in Hz, magnitude)`, with the
@@ -80,7 +98,11 @@ fn peaks(spec: &Spectrogram, t: usize, fmin: f64, fmax: f64, out: &mut Vec<(f64,
         let (a, b, c) = (frame[k - 1], frame[k], frame[k + 1]);
         if b > a && b >= c && b > max * 0.05 {
             let denom = a - 2.0 * b + c;
-            let shift = if denom.abs() > 1e-12 { (0.5 * (a - c) / denom).clamp(-0.5, 0.5) } else { 0.0 };
+            let shift = if denom.abs() > 1e-12 {
+                (0.5 * (a - c) / denom).clamp(-0.5, 0.5)
+            } else {
+                0.0
+            };
             out.push(((k as f64 + shift as f64) * spec.bin_hz, b));
         }
     }
@@ -145,7 +167,10 @@ pub fn chroma(spec: &Spectrogram, fmin: f64, fmax: f64, tuning_cents: f64) -> Ch
         }
         frames.push(c);
     }
-    Chroma { hop_s: spec.hop_s, frames }
+    Chroma {
+        hop_s: spec.hop_s,
+        frames,
+    }
 }
 
 pub fn l2_normalize(v: &mut [f32]) -> f32 {

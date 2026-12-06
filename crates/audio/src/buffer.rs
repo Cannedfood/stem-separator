@@ -9,8 +9,12 @@ pub struct AudioBuffer {
 
 impl AudioBuffer {
     pub fn new(sample_rate: u32, channels: usize, samples: Vec<f32>) -> Self {
-        debug_assert!(channels > 0 && samples.len() % channels == 0);
-        Self { sample_rate, channels, samples }
+        debug_assert!(channels > 0 && samples.len().is_multiple_of(channels));
+        Self {
+            sample_rate,
+            channels,
+            samples,
+        }
     }
 
     pub fn frames(&self) -> usize {

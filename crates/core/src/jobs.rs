@@ -136,7 +136,11 @@ impl JobHandle {
             message: self.0.message.lock().clone(),
             done,
             total,
-            eta: if status == JobStatus::Running { self.0.eta.lock().eta(done, total, Instant::now()) } else { None },
+            eta: if status == JobStatus::Running {
+                self.0.eta.lock().eta(done, total, Instant::now())
+            } else {
+                None
+            },
             error: self.0.error.lock().clone(),
         }
     }
@@ -209,8 +213,14 @@ impl Jobs {
         let inner = Arc::new(Inner {
             next_id: AtomicU64::new(1),
             jobs: Mutex::new(Vec::new()),
-            io: Arc::new(LaneQueue { queue: Mutex::new(VecDeque::new()), wake: Condvar::new() }),
-            separation: Arc::new(LaneQueue { queue: Mutex::new(VecDeque::new()), wake: Condvar::new() }),
+            io: Arc::new(LaneQueue {
+                queue: Mutex::new(VecDeque::new()),
+                wake: Condvar::new(),
+            }),
+            separation: Arc::new(LaneQueue {
+                queue: Mutex::new(VecDeque::new()),
+                wake: Condvar::new(),
+            }),
             generation: AtomicU64::new(0),
         });
         for lane in [inner.io.clone(), inner.separation.clone()] {
@@ -235,7 +245,10 @@ impl Jobs {
                             *handle.0.status.lock() = JobStatus::Cancelled;
                         } else {
                             *handle.0.status.lock() = JobStatus::Running;
-                            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&handle)));
+                            let result =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    body(&handle)
+                                }));
                             let status = match result {
                                 _ if handle.is_cancelled() => JobStatus::Cancelled,
                                 Ok(Ok(())) => JobStatus::Done,
@@ -303,11 +316,21 @@ impl Jobs {
 
     /// The most recent job with this key, if any.
     pub fn find(&self, key: &str) -> Option<JobSnapshot> {
-        self.0.jobs.lock().iter().rev().find(|j| j.0.key == key).map(|j| j.snapshot())
+        self.0
+            .jobs
+            .lock()
+            .iter()
+            .rev()
+            .find(|j| j.0.key == key)
+            .map(|j| j.snapshot())
     }
 
     pub fn has_active(&self) -> bool {
-        self.0.jobs.lock().iter().any(|j| matches!(*j.0.status.lock(), JobStatus::Queued | JobStatus::Running))
+        self.0
+            .jobs
+            .lock()
+            .iter()
+            .any(|j| matches!(*j.0.status.lock(), JobStatus::Queued | JobStatus::Running))
     }
 
     pub fn generation(&self) -> u64 {
@@ -316,11 +339,16 @@ impl Jobs {
 
     /// Drops finished jobs from the list (failed ones are kept so the UI can show the error).
     pub fn prune_finished(&self) {
-        self.0.jobs.lock().retain(|j| !matches!(*j.0.status.lock(), JobStatus::Done | JobStatus::Cancelled));
+        self.0
+            .jobs
+            .lock()
+            .retain(|j| !matches!(*j.0.status.lock(), JobStatus::Done | JobStatus::Cancelled));
     }
 
     pub fn dismiss(&self, id: u64) {
-        self.0.jobs.lock().retain(|j| j.0.id != id || matches!(*j.0.status.lock(), JobStatus::Queued | JobStatus::Running));
+        self.0.jobs.lock().retain(|j| {
+            j.0.id != id || matches!(*j.0.status.lock(), JobStatus::Queued | JobStatus::Running)
+        });
     }
 }
 
@@ -369,7 +397,11 @@ mod tests {
                 h.set_total(1);
                 h.inc(1);
                 order.lock().push(i);
-                if i == 1 { anyhow::bail!("boom") } else { Ok(()) }
+                if i == 1 {
+                    anyhow::bail!("boom")
+                } else {
+                    Ok(())
+                }
             });
         }
         let deadline = Instant::now() + Duration::from_secs(5);

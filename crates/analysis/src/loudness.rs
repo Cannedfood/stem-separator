@@ -34,7 +34,11 @@ fn k_weighting(sample_rate: f64) -> [Biquad; 2] {
         let vb = vh.powf(0.4996667741545416);
         let a0 = 1.0 + k / q + k * k;
         Biquad {
-            b: [(vh + vb * k / q + k * k) / a0, 2.0 * (k * k - vh) / a0, (vh - vb * k / q + k * k) / a0],
+            b: [
+                (vh + vb * k / q + k * k) / a0,
+                2.0 * (k * k - vh) / a0,
+                (vh - vb * k / q + k * k) / a0,
+            ],
             a: [2.0 * (k * k - 1.0) / a0, (1.0 - k / q + k * k) / a0],
             z: [0.0; 2],
         }
@@ -43,7 +47,11 @@ fn k_weighting(sample_rate: f64) -> [Biquad; 2] {
         let k = (std::f64::consts::PI * 38.13547087602444 / sample_rate).tan();
         let q = 0.5003270373238773;
         let a0 = 1.0 + k / q + k * k;
-        Biquad { b: [1.0, -2.0, 1.0], a: [2.0 * (k * k - 1.0) / a0, (1.0 - k / q + k * k) / a0], z: [0.0; 2] }
+        Biquad {
+            b: [1.0, -2.0, 1.0],
+            a: [2.0 * (k * k - 1.0) / a0, (1.0 - k / q + k * k) / a0],
+            z: [0.0; 2],
+        }
     };
     [shelf, highpass]
 }
@@ -78,29 +86,52 @@ pub fn measure(audio: &AudioBuffer) -> Loudness {
     }
 
     // 400 ms blocks with 75 % overlap.
-    let blocks: Vec<f64> = step_power.windows(4).map(|w| w.iter().sum::<f64>() / 4.0).collect();
+    let blocks: Vec<f64> = step_power
+        .windows(4)
+        .map(|w| w.iter().sum::<f64>() / 4.0)
+        .collect();
     let lufs = |power: f64| -0.691 + 10.0 * power.log10();
-    let above_absolute: Vec<f64> = blocks.into_iter().filter(|p| *p > 0.0 && lufs(*p) > -70.0).collect();
+    let above_absolute: Vec<f64> = blocks
+        .into_iter()
+        .filter(|p| *p > 0.0 && lufs(*p) > -70.0)
+        .collect();
     if above_absolute.is_empty() {
-        return Loudness { integrated_lufs: None, peak_db };
+        return Loudness {
+            integrated_lufs: None,
+            peak_db,
+        };
     }
     let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
     let relative_gate = lufs(mean(&above_absolute)) - 10.0;
-    let gated: Vec<f64> = above_absolute.into_iter().filter(|p| lufs(*p) > relative_gate).collect();
+    let gated: Vec<f64> = above_absolute
+        .into_iter()
+        .filter(|p| lufs(*p) > relative_gate)
+        .collect();
     let integrated_lufs = (!gated.is_empty()).then(|| lufs(mean(&gated)));
-    Loudness { integrated_lufs, peak_db }
+    Loudness {
+        integrated_lufs,
+        peak_db,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sine(sample_rate: u32, freq: f64, peak_db: f64, seconds: f64, channels: usize) -> AudioBuffer {
+    fn sine(
+        sample_rate: u32,
+        freq: f64,
+        peak_db: f64,
+        seconds: f64,
+        channels: usize,
+    ) -> AudioBuffer {
         let amp = 10f64.powf(peak_db / 20.0);
         let n = (seconds * sample_rate as f64) as usize;
         let mut samples = Vec::with_capacity(n * channels);
         for i in 0..n {
-            let v = (amp * (2.0 * std::f64::consts::PI * freq * i as f64 / sample_rate as f64).sin()) as f32;
+            let v = (amp
+                * (2.0 * std::f64::consts::PI * freq * i as f64 / sample_rate as f64).sin())
+                as f32;
             for _ in 0..channels {
                 samples.push(v);
             }
@@ -123,7 +154,8 @@ mod tests {
     #[test]
     fn relative_gate_ignores_quiet_parts() {
         let mut a = sine(48000, 1000.0, -23.0, 10.0, 2);
-        a.samples.extend(sine(48000, 1000.0, -43.0, 30.0, 2).samples);
+        a.samples
+            .extend(sine(48000, 1000.0, -43.0, 30.0, 2).samples);
         let lufs = measure(&a).integrated_lufs.unwrap();
         assert!((lufs + 23.0).abs() < 0.2, "{lufs}");
     }

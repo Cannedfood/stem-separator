@@ -18,7 +18,12 @@ fn client() -> Result<reqwest::blocking::Client> {
 
 /// Downloads `<base_url>/<name>.json` and the files it lists into `models_dir`.
 /// Partial downloads are kept as `*.part` and resumed with HTTP range requests.
-pub fn download_model(models_dir: &Path, base_url: &str, name: &str, job: &JobHandle) -> Result<ModelManifest> {
+pub fn download_model(
+    models_dir: &Path,
+    base_url: &str,
+    name: &str,
+    job: &JobHandle,
+) -> Result<ModelManifest> {
     std::fs::create_dir_all(models_dir)?;
     let base = base_url.trim_end_matches('/');
     let client = client()?;
@@ -40,7 +45,9 @@ pub fn download_model(models_dir: &Path, base_url: &str, name: &str, job: &JobHa
         }
         let dest = models_dir.join(&f.file);
         let part = models_dir.join(format!("{}.part", f.file));
-        let complete = std::fs::metadata(&dest).map(|m| m.len() == f.size).unwrap_or(false);
+        let complete = std::fs::metadata(&dest)
+            .map(|m| m.len() == f.size)
+            .unwrap_or(false);
         if !complete {
             let mut have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
             if have > f.size {
@@ -53,18 +60,28 @@ pub fn download_model(models_dir: &Path, base_url: &str, name: &str, job: &JobHa
                 if have > 0 {
                     req = req.header("Range", format!("bytes={have}-"));
                 }
-                let mut resp = req.send().and_then(|r| r.error_for_status()).with_context(|| format!("downloading {}", f.file))?;
+                let mut resp = req
+                    .send()
+                    .and_then(|r| r.error_for_status())
+                    .with_context(|| format!("downloading {}", f.file))?;
                 if have > 0 && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
                     have = 0; // server ignored the range: start over
                 }
-                let mut out = std::fs::OpenOptions::new().create(true).write(true).truncate(have == 0).append(have > 0).open(&part)?;
+                let mut out = std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(have == 0)
+                    .append(have > 0)
+                    .open(&part)?;
                 let mut buf = vec![0u8; 1 << 16];
                 job.set_done(done_before + have);
                 loop {
                     if job.is_cancelled() {
                         bail!("cancelled");
                     }
-                    let n = resp.read(&mut buf).with_context(|| format!("downloading {}", f.file))?;
+                    let n = resp
+                        .read(&mut buf)
+                        .with_context(|| format!("downloading {}", f.file))?;
                     if n == 0 {
                         break;
                     }
@@ -77,7 +94,10 @@ pub fn download_model(models_dir: &Path, base_url: &str, name: &str, job: &JobHa
             let got = sha256_file(&part)?;
             if got != f.sha256 {
                 std::fs::remove_file(&part).ok();
-                return Err(anyhow!("checksum mismatch for {} (download removed, try again)", f.file));
+                return Err(anyhow!(
+                    "checksum mismatch for {} (download removed, try again)",
+                    f.file
+                ));
             }
             std::fs::rename(&part, &dest)?;
         }

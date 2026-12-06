@@ -2,9 +2,9 @@
 
 pub mod demucs;
 pub mod download;
+pub mod models;
 pub mod pipeline;
 pub mod setup;
-pub mod models;
 pub mod stft;
 
 pub use demucs::{Demucs, Device};

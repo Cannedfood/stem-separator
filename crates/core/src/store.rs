@@ -257,7 +257,9 @@ impl Store {
             tx.pragma_update(None, "user_version", (i + 1) as i64)?;
             tx.commit()?;
         }
-        Ok(Self { conn: Mutex::new(conn) })
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
     }
 
     // ---- tracks -------------------------------------------------------------------------
@@ -300,12 +302,21 @@ impl Store {
     pub fn track(&self, id: i64) -> Result<Option<Track>> {
         let conn = self.conn.lock();
         Ok(conn
-            .query_row(&format!("SELECT {TRACK_COLUMNS} FROM tracks t WHERE t.id = ?1"), [id], track_from_row)
+            .query_row(
+                &format!("SELECT {TRACK_COLUMNS} FROM tracks t WHERE t.id = ?1"),
+                [id],
+                track_from_row,
+            )
             .optional()?)
     }
 
     pub fn track_count(&self) -> Result<u64> {
-        Ok(self.conn.lock().query_row("SELECT count(*) FROM tracks WHERE missing = 0", [], |r| r.get::<_, i64>(0))? as u64)
+        Ok(self
+            .conn
+            .lock()
+            .query_row("SELECT count(*) FROM tracks WHERE missing = 0", [], |r| {
+                r.get::<_, i64>(0)
+            })? as u64)
     }
 
     /// Lists tracks matching `query` (prefix match on every word over title, artist and album);
@@ -314,33 +325,47 @@ impl Store {
         let conn = self.conn.lock();
         let terms: Vec<String> = query
             .split_whitespace()
-            .map(|w| w.chars().filter(|c| c.is_alphanumeric()).collect::<String>())
+            .map(|w| {
+                w.chars()
+                    .filter(|c| c.is_alphanumeric())
+                    .collect::<String>()
+            })
             .filter(|w| !w.is_empty())
             .map(|w| format!("\"{w}\"*"))
             .collect();
-        let order = "ORDER BY t.artist COLLATE NOCASE, t.album COLLATE NOCASE, t.title COLLATE NOCASE";
+        let order =
+            "ORDER BY t.artist COLLATE NOCASE, t.album COLLATE NOCASE, t.title COLLATE NOCASE";
         let rows = if terms.is_empty() {
-            let mut stmt = conn.prepare(&format!("SELECT {TRACK_COLUMNS} FROM tracks t WHERE t.missing = 0 {order}"))?;
-            stmt.query_map([], track_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {TRACK_COLUMNS} FROM tracks t WHERE t.missing = 0 {order}"
+            ))?;
+            stmt.query_map([], track_from_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
         } else {
             let mut stmt = conn.prepare(&format!(
                 "SELECT {TRACK_COLUMNS} FROM tracks t JOIN tracks_fts f ON f.rowid = t.id
                  WHERE tracks_fts MATCH ?1 AND t.missing = 0 {order}"
             ))?;
-            stmt.query_map([terms.join(" ")], track_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?
+            stmt.query_map([terms.join(" ")], track_from_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
         };
         Ok(rows)
     }
 
     /// Marks tracks below `folder` that are not in `seen` as missing. Returns how many.
-    pub fn mark_missing_except(&self, folder: &Path, seen: &std::collections::HashSet<PathBuf>) -> Result<usize> {
+    pub fn mark_missing_except(
+        &self,
+        folder: &Path,
+        seen: &std::collections::HashSet<PathBuf>,
+    ) -> Result<usize> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         let mut count = 0;
         {
             let mut stmt = tx.prepare("SELECT id, path FROM tracks WHERE missing = 0")?;
-            let rows: Vec<(i64, String)> =
-                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            let rows: Vec<(i64, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
             for (id, path) in rows {
                 let path = PathBuf::from(path);
                 if path.starts_with(folder) && !seen.contains(&path) {
@@ -361,8 +386,9 @@ impl Store {
         let mut count = 0;
         {
             let mut stmt = tx.prepare("SELECT id, path FROM tracks WHERE missing = 0")?;
-            let rows: Vec<(i64, String)> =
-                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            let rows: Vec<(i64, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
             for (id, path) in rows {
                 let path = PathBuf::from(path);
                 if !folders.iter().any(|f| path.starts_with(f)) {
@@ -379,10 +405,18 @@ impl Store {
 
     /// Records a finished separation, replacing earlier ones of the same track and model.
     /// `stems` is `(name, path)` in display order.
-    pub fn save_separation(&self, track_id: i64, model: &str, stems: &[(String, PathBuf)]) -> Result<i64> {
+    pub fn save_separation(
+        &self,
+        track_id: i64,
+        model: &str,
+        stems: &[(String, PathBuf)],
+    ) -> Result<i64> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        tx.execute("DELETE FROM separations WHERE track_id = ?1 AND model = ?2", params![track_id, model])?;
+        tx.execute(
+            "DELETE FROM separations WHERE track_id = ?1 AND model = ?2",
+            params![track_id, model],
+        )?;
         tx.execute(
             "INSERT INTO separations (track_id, model, status, finished_at) VALUES (?1, ?2, 'done', unixepoch())",
             params![track_id, model],
@@ -408,7 +442,9 @@ impl Store {
         let conn = self.conn.lock();
         let mut stmt =
             conn.prepare("SELECT model FROM separations WHERE track_id = ?1 AND status = 'done' ORDER BY id DESC")?;
-        let rows = stmt.query_map([track_id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+        let rows = stmt
+            .query_map([track_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
         Ok(rows)
     }
 
@@ -423,7 +459,9 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let Some((id, model)) = head else { return Ok(None) };
+        let Some((id, model)) = head else {
+            return Ok(None);
+        };
         let mut stmt = conn.prepare(
             "SELECT id, name, path, gain_db, muted, soloed FROM stems WHERE separation_id = ?1 ORDER BY sort_order",
         )?;
@@ -439,10 +477,21 @@ impl Store {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(Some(Separation { id, track_id, model, stems }))
+        Ok(Some(Separation {
+            id,
+            track_id,
+            model,
+            stems,
+        }))
     }
 
-    pub fn update_stem_mix(&self, stem_id: i64, gain_db: f64, muted: bool, soloed: bool) -> Result<()> {
+    pub fn update_stem_mix(
+        &self,
+        stem_id: i64,
+        gain_db: f64,
+        muted: bool,
+        soloed: bool,
+    ) -> Result<()> {
         self.conn.lock().execute(
             "UPDATE stems SET gain_db = ?2, muted = ?3, soloed = ?4 WHERE id = ?1",
             params![stem_id, gain_db, muted, soloed],
@@ -455,17 +504,33 @@ impl Store {
     pub fn load_tempo_map(&self, track_id: i64) -> Result<TempoMap> {
         let conn = self.conn.lock();
         let anchor: f64 = conn
-            .query_row("SELECT first_downbeat_s FROM grid_anchor WHERE track_id = ?1", [track_id], |r| r.get(0))
+            .query_row(
+                "SELECT first_downbeat_s FROM grid_anchor WHERE track_id = ?1",
+                [track_id],
+                |r| r.get(0),
+            )
             .optional()?
             .unwrap_or(0.0);
-        let mut stmt = conn.prepare("SELECT bar, bpm FROM tempo_events WHERE track_id = ?1 ORDER BY bar")?;
+        let mut stmt =
+            conn.prepare("SELECT bar, bpm FROM tempo_events WHERE track_id = ?1 ORDER BY bar")?;
         let tempos = stmt
-            .query_map([track_id], |r| Ok(TempoEvent { bar: r.get(0)?, bpm: r.get(1)? }))?
+            .query_map([track_id], |r| {
+                Ok(TempoEvent {
+                    bar: r.get(0)?,
+                    bpm: r.get(1)?,
+                })
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut stmt =
             conn.prepare("SELECT bar, numerator, denominator FROM signature_events WHERE track_id = ?1 ORDER BY bar")?;
         let signatures = stmt
-            .query_map([track_id], |r| Ok(SignatureEvent { bar: r.get(0)?, numerator: r.get(1)?, denominator: r.get(2)? }))?
+            .query_map([track_id], |r| {
+                Ok(SignatureEvent {
+                    bar: r.get(0)?,
+                    numerator: r.get(1)?,
+                    denominator: r.get(2)?,
+                })
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(TempoMap::from_events(anchor, tempos, signatures))
     }
@@ -474,9 +539,15 @@ impl Store {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM tempo_events WHERE track_id = ?1", [track_id])?;
-        tx.execute("DELETE FROM signature_events WHERE track_id = ?1", [track_id])?;
+        tx.execute(
+            "DELETE FROM signature_events WHERE track_id = ?1",
+            [track_id],
+        )?;
         for e in map.tempos() {
-            tx.execute("INSERT INTO tempo_events (track_id, bar, bpm) VALUES (?1, ?2, ?3)", params![track_id, e.bar, e.bpm])?;
+            tx.execute(
+                "INSERT INTO tempo_events (track_id, bar, bpm) VALUES (?1, ?2, ?3)",
+                params![track_id, e.bar, e.bpm],
+            )?;
         }
         for e in map.signatures() {
             tx.execute(
@@ -514,13 +585,27 @@ impl Store {
         Ok(rows)
     }
 
-    pub fn insert_section(&self, track_id: i64, name: &str, start_s: f64, end_s: f64, color: u32) -> Result<Section> {
+    pub fn insert_section(
+        &self,
+        track_id: i64,
+        name: &str,
+        start_s: f64,
+        end_s: f64,
+        color: u32,
+    ) -> Result<Section> {
         let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO sections (track_id, name, start_s, end_s, color) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![track_id, name, start_s, end_s, color],
         )?;
-        Ok(Section { id: conn.last_insert_rowid(), track_id, name: name.to_string(), start_s, end_s, color })
+        Ok(Section {
+            id: conn.last_insert_rowid(),
+            track_id,
+            name: name.to_string(),
+            start_s,
+            end_s,
+            color,
+        })
     }
 
     /// Saves an edited section. A detected section becomes the user's own by this, so a later
@@ -534,7 +619,9 @@ impl Store {
     }
 
     pub fn delete_section(&self, id: i64) -> Result<()> {
-        self.conn.lock().execute("DELETE FROM sections WHERE id = ?1", [id])?;
+        self.conn
+            .lock()
+            .execute("DELETE FROM sections WHERE id = ?1", [id])?;
         Ok(())
     }
 
@@ -543,8 +630,15 @@ impl Store {
     pub fn replace_auto_sections(&self, track_id: i64, sections: &[AutoSection]) -> Result<bool> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        tx.execute("DELETE FROM sections WHERE track_id = ?1 AND auto = 1", [track_id])?;
-        let manual: i64 = tx.query_row("SELECT count(*) FROM sections WHERE track_id = ?1", [track_id], |r| r.get(0))?;
+        tx.execute(
+            "DELETE FROM sections WHERE track_id = ?1 AND auto = 1",
+            [track_id],
+        )?;
+        let manual: i64 = tx.query_row(
+            "SELECT count(*) FROM sections WHERE track_id = ?1",
+            [track_id],
+            |r| r.get(0),
+        )?;
         if manual == 0 {
             for (name, start_s, end_s, color) in sections {
                 tx.execute(
@@ -562,7 +656,11 @@ impl Store {
     /// True once a tempo map was saved for the track, by the user or by the analysis.
     pub fn has_tempo_map(&self, track_id: i64) -> Result<bool> {
         let conn = self.conn.lock();
-        Ok(conn.query_row("SELECT EXISTS (SELECT 1 FROM grid_anchor WHERE track_id = ?1)", [track_id], |r| r.get(0))?)
+        Ok(conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM grid_anchor WHERE track_id = ?1)",
+            [track_id],
+            |r| r.get(0),
+        )?)
     }
 
     /// Stores the results of an analysis run, replacing those of an earlier run.
@@ -593,11 +691,14 @@ impl Store {
         tx.execute("DELETE FROM chords WHERE track_id = ?1", [track_id])?;
         tx.execute("DELETE FROM stem_activity WHERE track_id = ?1", [track_id])?;
         {
-            let mut stmt = tx.prepare("INSERT INTO beats (track_id, time_s, downbeat) VALUES (?1, ?2, ?3)")?;
+            let mut stmt =
+                tx.prepare("INSERT INTO beats (track_id, time_s, downbeat) VALUES (?1, ?2, ?3)")?;
             for b in beats {
                 stmt.execute(params![track_id, b.time_s, b.downbeat])?;
             }
-            let mut stmt = tx.prepare("INSERT INTO chords (track_id, start_s, end_s, label) VALUES (?1, ?2, ?3, ?4)")?;
+            let mut stmt = tx.prepare(
+                "INSERT INTO chords (track_id, start_s, end_s, label) VALUES (?1, ?2, ?3, ?4)",
+            )?;
             for c in chords {
                 stmt.execute(params![track_id, c.start_s, c.end_s, c.label])?;
             }
@@ -632,18 +733,32 @@ impl Store {
 
     pub fn beats(&self, track_id: i64) -> Result<Vec<Beat>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT time_s, downbeat FROM beats WHERE track_id = ?1 ORDER BY time_s")?;
+        let mut stmt =
+            conn.prepare("SELECT time_s, downbeat FROM beats WHERE track_id = ?1 ORDER BY time_s")?;
         let rows = stmt
-            .query_map([track_id], |r| Ok(Beat { time_s: r.get(0)?, downbeat: r.get(1)? }))?
+            .query_map([track_id], |r| {
+                Ok(Beat {
+                    time_s: r.get(0)?,
+                    downbeat: r.get(1)?,
+                })
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
     pub fn chords(&self, track_id: i64) -> Result<Vec<Chord>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT start_s, end_s, label FROM chords WHERE track_id = ?1 ORDER BY start_s")?;
+        let mut stmt = conn.prepare(
+            "SELECT start_s, end_s, label FROM chords WHERE track_id = ?1 ORDER BY start_s",
+        )?;
         let rows = stmt
-            .query_map([track_id], |r| Ok(Chord { start_s: r.get(0)?, end_s: r.get(1)?, label: r.get(2)? }))?
+            .query_map([track_id], |r| {
+                Ok(Chord {
+                    start_s: r.get(0)?,
+                    end_s: r.get(1)?,
+                    label: r.get(2)?,
+                })
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -653,7 +768,13 @@ impl Store {
         let mut stmt =
             conn.prepare("SELECT stem, start_s, end_s FROM stem_activity WHERE track_id = ?1 ORDER BY stem, start_s")?;
         let rows = stmt
-            .query_map([track_id], |r| Ok(StemActivity { stem: r.get(0)?, start_s: r.get(1)?, end_s: r.get(2)? }))?
+            .query_map([track_id], |r| {
+                Ok(StemActivity {
+                    stem: r.get(0)?,
+                    start_s: r.get(1)?,
+                    end_s: r.get(2)?,
+                })
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -664,14 +785,24 @@ mod tests {
     use super::*;
 
     fn track(path: &str, title: &str, artist: &str) -> NewTrack {
-        NewTrack { path: path.into(), title: title.into(), artist: artist.into(), duration_s: 180.0, ..Default::default() }
+        NewTrack {
+            path: path.into(),
+            title: title.into(),
+            artist: artist.into(),
+            duration_s: 180.0,
+            ..Default::default()
+        }
     }
 
     #[test]
     fn upsert_and_search() {
         let s = Store::open_in_memory().unwrap();
-        let a = s.upsert_track(&track("/m/a.mp3", "Blue Monday", "New Order")).unwrap();
-        let b = s.upsert_track(&track("/m/b.mp3", "Monday Morning", "Fleetwood Mac")).unwrap();
+        let a = s
+            .upsert_track(&track("/m/a.mp3", "Blue Monday", "New Order"))
+            .unwrap();
+        let b = s
+            .upsert_track(&track("/m/b.mp3", "Monday Morning", "Fleetwood Mac"))
+            .unwrap();
         assert_ne!(a, b);
         assert_eq!(s.search_tracks("").unwrap().len(), 2);
         assert_eq!(s.search_tracks("mond").unwrap().len(), 2);
@@ -680,7 +811,9 @@ mod tests {
         assert!(s.search_tracks("\"(*").unwrap().len() == 2); // punctuation only = empty query
 
         // re-scan with changed tags keeps the id and updates the index
-        let a2 = s.upsert_track(&track("/m/a.mp3", "Temptation", "New Order")).unwrap();
+        let a2 = s
+            .upsert_track(&track("/m/a.mp3", "Temptation", "New Order"))
+            .unwrap();
         assert_eq!(a, a2);
         assert_eq!(s.search_tracks("blue").unwrap().len(), 0);
         assert_eq!(s.search_tracks("tempt").unwrap().len(), 1);
@@ -708,21 +841,48 @@ mod tests {
         let id = s.upsert_track(&track("/m/a.mp3", "A", "")).unwrap();
         assert!(!s.track(id).unwrap().unwrap().separated);
         assert!(s.separation_for_track(id).unwrap().is_none());
-        let stems = vec![("drums".to_string(), PathBuf::from("/s/drums.flac")), ("bass".to_string(), PathBuf::from("/s/bass.flac"))];
+        let stems = vec![
+            ("drums".to_string(), PathBuf::from("/s/drums.flac")),
+            ("bass".to_string(), PathBuf::from("/s/bass.flac")),
+        ];
         s.save_separation(id, "htdemucs", &stems).unwrap();
         s.save_separation(id, "htdemucs", &stems).unwrap(); // replaces
         assert_eq!(s.separated_models(id).unwrap(), ["htdemucs"]);
         s.save_separation(id, "htdemucs_6s", &stems[..1]).unwrap();
         assert_eq!(s.separated_models(id).unwrap(), ["htdemucs_6s", "htdemucs"]);
-        assert_eq!(s.separation(id, None).unwrap().unwrap().model, "htdemucs_6s");
-        assert_eq!(s.separation(id, Some("htdemucs")).unwrap().unwrap().stems.len(), 2);
+        assert_eq!(
+            s.separation(id, None).unwrap().unwrap().model,
+            "htdemucs_6s"
+        );
+        assert_eq!(
+            s.separation(id, Some("htdemucs"))
+                .unwrap()
+                .unwrap()
+                .stems
+                .len(),
+            2
+        );
         assert!(s.separation(id, Some("htdemucs_ft")).unwrap().is_none());
         s.save_separation(id, "htdemucs", &stems).unwrap(); // most recent again
         let sep = s.separation_for_track(id).unwrap().unwrap();
-        assert_eq!(sep.stems.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["drums", "bass"]);
-        s.update_stem_mix(sep.stems[1].id, -6.0, true, false).unwrap();
+        assert_eq!(
+            sep.stems
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            ["drums", "bass"]
+        );
+        s.update_stem_mix(sep.stems[1].id, -6.0, true, false)
+            .unwrap();
         let sep = s.separation_for_track(id).unwrap().unwrap();
-        assert_eq!((sep.stems[1].gain_db, sep.stems[1].muted, sep.stems[1].soloed), (-6.0, true, false));
+        assert_eq!(
+            (
+                sep.stems[1].gain_db,
+                sep.stems[1].muted,
+                sep.stems[1].soloed
+            ),
+            (-6.0, true, false)
+        );
         assert!(s.track(id).unwrap().unwrap().separated);
     }
 
@@ -742,7 +902,10 @@ mod tests {
         sec.name = "Verse 1".into();
         s.update_section(&sec).unwrap();
         let list = s.sections(id).unwrap();
-        assert_eq!(list.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Intro", "Verse 1"]);
+        assert_eq!(
+            list.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["Intro", "Verse 1"]
+        );
         s.delete_section(sec.id).unwrap();
         assert_eq!(s.sections(id).unwrap().len(), 1);
     }
@@ -764,13 +927,45 @@ mod tests {
             peak_db: -0.1,
             bpm: Some(128.0),
         };
-        let beats = [Beat { time_s: 0.5, downbeat: true }, Beat { time_s: 1.0, downbeat: false }];
-        let chords = [Chord { start_s: 0.5, end_s: 2.5, label: "Am".into() }];
-        let activity = [StemActivity { stem: "vocals".into(), start_s: 10.0, end_s: 20.0 }];
-        s.save_analysis(id, &analysis, &beats, &chords, &activity).unwrap();
-        s.save_analysis(id, &Analysis { loudness_lufs: None, bpm: None, ..analysis.clone() }, &beats, &chords, &activity).unwrap();
+        let beats = [
+            Beat {
+                time_s: 0.5,
+                downbeat: true,
+            },
+            Beat {
+                time_s: 1.0,
+                downbeat: false,
+            },
+        ];
+        let chords = [Chord {
+            start_s: 0.5,
+            end_s: 2.5,
+            label: "Am".into(),
+        }];
+        let activity = [StemActivity {
+            stem: "vocals".into(),
+            start_s: 10.0,
+            end_s: 20.0,
+        }];
+        s.save_analysis(id, &analysis, &beats, &chords, &activity)
+            .unwrap();
+        s.save_analysis(
+            id,
+            &Analysis {
+                loudness_lufs: None,
+                bpm: None,
+                ..analysis.clone()
+            },
+            &beats,
+            &chords,
+            &activity,
+        )
+        .unwrap();
         let got = s.analysis(id).unwrap().unwrap();
-        assert_eq!((got.key.as_str(), got.loudness_lufs, got.bpm), ("A minor", None, None));
+        assert_eq!(
+            (got.key.as_str(), got.loudness_lufs, got.bpm),
+            ("A minor", None, None)
+        );
         assert_eq!(s.beats(id).unwrap(), beats);
         assert_eq!(s.chords(id).unwrap(), chords);
         assert_eq!(s.stem_activity(id).unwrap(), activity);
@@ -781,9 +976,23 @@ mod tests {
         let s = Store::open_in_memory().unwrap();
         let id = s.upsert_track(&track("/m/a.mp3", "A", "")).unwrap();
         let auto = |names: &[&str]| -> Vec<AutoSection> {
-            names.iter().enumerate().map(|(i, n)| (n.to_string(), i as f64 * 10.0, (i + 1) as f64 * 10.0, i as u32)).collect()
+            names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| {
+                    (
+                        n.to_string(),
+                        i as f64 * 10.0,
+                        (i + 1) as f64 * 10.0,
+                        i as u32,
+                    )
+                })
+                .collect()
         };
-        assert!(s.replace_auto_sections(id, &auto(&["A", "B", "A"])).unwrap());
+        assert!(
+            s.replace_auto_sections(id, &auto(&["A", "B", "A"]))
+                .unwrap()
+        );
         assert!(s.replace_auto_sections(id, &auto(&["A", "B"])).unwrap()); // a re-run replaces
         assert_eq!(s.sections(id).unwrap().len(), 2);
 
@@ -791,8 +1000,16 @@ mod tests {
         let mut first = s.sections(id).unwrap()[0].clone();
         first.name = "Intro".into();
         s.update_section(&first).unwrap();
-        assert!(!s.replace_auto_sections(id, &auto(&["A", "B", "C"])).unwrap());
-        let names: Vec<String> = s.sections(id).unwrap().into_iter().map(|x| x.name).collect();
+        assert!(
+            !s.replace_auto_sections(id, &auto(&["A", "B", "C"]))
+                .unwrap()
+        );
+        let names: Vec<String> = s
+            .sections(id)
+            .unwrap()
+            .into_iter()
+            .map(|x| x.name)
+            .collect();
         assert_eq!(names, ["Intro"]);
     }
 }

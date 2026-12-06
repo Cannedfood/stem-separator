@@ -57,7 +57,11 @@ fn bars(beats: &[f64], downbeats: &[f64]) -> (Vec<(f64, u32)>, u32) {
         .iter()
         .map(|d| {
             let i = beats.partition_point(|b| b < d);
-            if i > 0 && (i == beats.len() || d - beats[i - 1] < beats[i] - d) { i - 1 } else { i }
+            if i > 0 && (i == beats.len() || d - beats[i - 1] < beats[i] - d) {
+                i - 1
+            } else {
+                i
+            }
         })
         .collect();
     down.dedup();
@@ -77,7 +81,8 @@ fn bars(beats: &[f64], downbeats: &[f64]) -> (Vec<(f64, u32)>, u32) {
     // Is the count starting at downbeat `i` confirmed by the downbeats that follow?
     let confirmed = |i: usize| {
         let following = &down[i + 1..(i + 1 + CONFIRMATIONS).min(down.len())];
-        following.len() >= CONFIRMATIONS.min(2) && following.iter().all(|d| (d - down[i]) % num == 0)
+        following.len() >= CONFIRMATIONS.min(2)
+            && following.iter().all(|d| (d - down[i]).is_multiple_of(num))
     };
     let first = (0..down.len()).find(|i| confirmed(*i));
     let anchor = first.map(|i| down[i]).unwrap_or(0);
@@ -87,15 +92,21 @@ fn bars(beats: &[f64], downbeats: &[f64]) -> (Vec<(f64, u32)>, u32) {
     // is left to the grid instead of getting bars of its own.
     while starts[0] >= num && starts[0] + num < beats.len() {
         let first = starts[0];
-        let (before, after) = (beats[first] - beats[first - num], beats[first + num] - beats[first]);
+        let (before, after) = (
+            beats[first] - beats[first - num],
+            beats[first + num] - beats[first],
+        );
         if (before - after).abs() > 0.15 * after {
             break;
         }
         starts.insert(0, first - num);
     }
     let mut current = anchor;
-    for i in first.map(|i| i + 1).unwrap_or(down.len())..down.len() {
-        let d = down[i];
+    for (i, &d) in down
+        .iter()
+        .enumerate()
+        .skip(first.map(|i| i + 1).unwrap_or(down.len()))
+    {
         let (full, rest) = ((d - current) / num, (d - current) % num);
         if rest != 0 && !confirmed(i) {
             continue;
@@ -117,7 +128,15 @@ fn bars(beats: &[f64], downbeats: &[f64]) -> (Vec<(f64, u32)>, u32) {
     let mut lines: Vec<(f64, u32)> = starts
         .iter()
         .enumerate()
-        .map(|(j, &i)| (beats[i], starts.get(j + 1).map(|n| (n - i) as u32).unwrap_or(num as u32)))
+        .map(|(j, &i)| {
+            (
+                beats[i],
+                starts
+                    .get(j + 1)
+                    .map(|n| (n - i) as u32)
+                    .unwrap_or(num as u32),
+            )
+        })
         .collect();
 
     // Count bars from the start of the song: extend the grid backwards over an intro
@@ -156,12 +175,16 @@ fn fit_segment(x: &[f64], y: &[f64], s: usize, e: usize, start: Option<f64>) -> 
 
 /// Best start time for a given beat length (the pinned one, or the mean residual).
 fn start_for(x: &[f64], y: &[f64], s: usize, e: usize, start: Option<f64>, beat_s: f64) -> f64 {
-    start.unwrap_or_else(|| (s..=e).map(|j| y[j] - beat_s * (x[j] - x[s])).sum::<f64>() / (e - s + 1) as f64)
+    start.unwrap_or_else(|| {
+        (s..=e).map(|j| y[j] - beat_s * (x[j] - x[s])).sum::<f64>() / (e - s + 1) as f64
+    })
 }
 
 /// Largest deviation between detected bar lines `s..=e` and a constant beat length from `t_start`.
 fn max_error(x: &[f64], y: &[f64], s: usize, e: usize, t_start: f64, beat_s: f64) -> f64 {
-    (s..=e).map(|j| (t_start + beat_s * (x[j] - x[s]) - y[j]).abs()).fold(0.0, f64::max)
+    (s..=e)
+        .map(|j| (t_start + beat_s * (x[j] - x[s]) - y[j]).abs())
+        .fold(0.0, f64::max)
 }
 
 /// `None` if there are too few beats to say anything.
@@ -288,7 +311,11 @@ mod tests {
         // First detected downbeat after 4 bars of 2 s.
         let (beats, downbeats) = play(8.3, &[(40, 4, 120.0)]);
         let fit = fit_tempo_map(&beats, &downbeats).unwrap();
-        assert!((fit.map.first_downbeat_s() - 0.3).abs() < 0.03, "{}", fit.map.first_downbeat_s());
+        assert!(
+            (fit.map.first_downbeat_s() - 0.3).abs() < 0.03,
+            "{}",
+            fit.map.first_downbeat_s()
+        );
         assert_eq!(fit.map.tempos().len(), 1);
         assert_eq!(fit.map.tempos()[0].bpm, 120.0);
     }
@@ -299,16 +326,28 @@ mod tests {
         let fit = fit_tempo_map(&beats, &downbeats).unwrap();
         assert_eq!(fit.map.signatures()[0].numerator, 3);
         // Counted from the song start, so the first detected bar may not be bar 0.
-        let change = fit.map.tempos().iter().find(|e| (e.bpm - 140.0).abs() < 1.0).expect("no tempo event near 140");
+        let change = fit
+            .map
+            .tempos()
+            .iter()
+            .find(|e| (e.bpm - 140.0).abs() < 1.0)
+            .expect("no tempo event near 140");
         let change_time = fit.map.time_of_bar(change.bar as f64);
-        assert!((change_time - (1.0 + 24.0 * 3.0 * 60.0 / 90.0)).abs() < 0.05, "{change_time}");
+        assert!(
+            (change_time - (1.0 + 24.0 * 3.0 * 60.0 / 90.0)).abs() < 0.05,
+            "{change_time}"
+        );
         assert!(fit.map.tempos().iter().any(|e| (e.bpm - 90.0).abs() < 0.5));
         assert!(fit.map.tempos().len() <= 3, "{:?}", fit.map.tempos());
         // every detected downbeat is close to a bar line
         for d in &downbeats {
             let bar = fit.map.bar_at(*d);
             let on_grid = fit.map.time_of_bar(bar.round());
-            assert!((on_grid - d).abs() < 0.06, "downbeat {d} is {} s off", on_grid - d);
+            assert!(
+                (on_grid - d).abs() < 0.06,
+                "downbeat {d} is {} s off",
+                on_grid - d
+            );
         }
     }
 
@@ -316,7 +355,12 @@ mod tests {
     fn odd_bar_becomes_a_signature_change() {
         let (beats, downbeats) = play(0.0, &[(8, 4, 100.0), (1, 2, 100.0), (8, 4, 100.0)]);
         let fit = fit_tempo_map(&beats, &downbeats).unwrap();
-        let sigs: Vec<(u32, u32)> = fit.map.signatures().iter().map(|s| (s.bar, s.numerator)).collect();
+        let sigs: Vec<(u32, u32)> = fit
+            .map
+            .signatures()
+            .iter()
+            .map(|s| (s.bar, s.numerator))
+            .collect();
         assert_eq!(sigs, [(0, 4), (8, 2), (9, 4)]);
         assert_eq!(fit.map.tempos().len(), 1);
     }

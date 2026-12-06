@@ -36,7 +36,15 @@ impl Backend {
                 (None, t, Some(format!("{e:#}")))
             }
         };
-        Ok(Self { settings_path, settings: RefCell::new(settings), store, jobs: Jobs::new(), transport, audio_error, engine })
+        Ok(Self {
+            settings_path,
+            settings: RefCell::new(settings),
+            store,
+            jobs: Jobs::new(),
+            transport,
+            audio_error,
+            engine,
+        })
     }
 
     pub fn save_settings(&self) {
@@ -51,13 +59,14 @@ impl Backend {
             return;
         }
         let store = self.store.clone();
-        self.jobs.submit(Lane::Io, "scan", "Scanning library", move |job| {
-            let report = scanner::scan(&store, &folders, job)?;
-            for (path, why) in &report.skipped {
-                eprintln!("skipped {}: {why}", path.display());
-            }
-            Ok(())
-        });
+        self.jobs
+            .submit(Lane::Io, "scan", "Scanning library", move |job| {
+                let report = scanner::scan(&store, &folders, job)?;
+                for (path, why) in &report.skipped {
+                    eprintln!("skipped {}: {why}", path.display());
+                }
+                Ok(())
+            });
     }
 
     pub fn separation_key(track_id: i64) -> String {
@@ -72,9 +81,14 @@ impl Backend {
         let store = self.store.clone();
         let settings = self.settings.borrow().clone();
         let model = model.to_string();
-        self.jobs.submit(Lane::Separation, key, format!("Separating {title} with {model}"), move |job| {
-            pipeline::separate_track(&store, &settings, track_id, &model, job).map(|_| ())
-        });
+        self.jobs.submit(
+            Lane::Separation,
+            key,
+            format!("Separating {title} with {model}"),
+            move |job| {
+                pipeline::separate_track(&store, &settings, track_id, &model, job).map(|_| ())
+            },
+        );
     }
 
     pub fn analysis_key(track_id: i64) -> String {
@@ -91,13 +105,15 @@ impl Backend {
         let store = self.store.clone();
         let settings = self.settings.borrow().clone();
         // Not in the separation lane: a song being opened should not wait for a batch of separations.
-        self.jobs.submit(Lane::Io, key, format!("Analysing {title}"), move |job| {
-            let report = stemsep_analysis::analyze_track(&store, &settings, track_id, overwrite, job)?;
-            for w in &report.warnings {
-                eprintln!("analysis of track {track_id}: {w}");
-            }
-            Ok(())
-        });
+        self.jobs
+            .submit(Lane::Io, key, format!("Analysing {title}"), move |job| {
+                let report =
+                    stemsep_analysis::analyze_track(&store, &settings, track_id, overwrite, job)?;
+                for w in &report.warnings {
+                    eprintln!("analysis of track {track_id}: {w}");
+                }
+                Ok(())
+            });
     }
 
     pub fn housekeeping(&self) {

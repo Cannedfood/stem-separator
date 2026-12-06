@@ -16,26 +16,49 @@ pub fn ensure_model(settings: &Settings, model: &str, job: &JobHandle) -> Result
     if ModelManifest::is_installed(&dir, model) {
         return Ok(());
     }
-    match settings.separation.models_base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(url) if crate::models::is_url(url) => download_model(&dir, url, model, job).map(|_| ()),
+    match settings
+        .separation
+        .models_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(url) if crate::models::is_url(url) => {
+            download_model(&dir, url, model, job).map(|_| ())
+        }
         Some(folder) => {
             job.set_message(format!("Installing {model}"));
             crate::models::install_from_dir(std::path::Path::new(folder), &dir, model)
         }
-        None => Err(anyhow!("model '{model}' is not installed and no model source is configured")),
+        None => Err(anyhow!(
+            "model '{model}' is not installed and no model source is configured"
+        )),
     }
 }
 
-pub fn separate_track(store: &Store, settings: &Settings, track_id: i64, model: &str, job: &JobHandle) -> Result<Separation> {
-    let track = store.track(track_id)?.ok_or_else(|| anyhow!("track not found"))?;
+pub fn separate_track(
+    store: &Store,
+    settings: &Settings,
+    track_id: i64,
+    model: &str,
+    job: &JobHandle,
+) -> Result<Separation> {
+    let track = store
+        .track(track_id)?
+        .ok_or_else(|| anyhow!("track not found"))?;
     ensure_model(settings, model, job)?;
 
     job.set_total(0);
     job.set_message("Loading model");
-    let mut demucs = Demucs::load(&settings.models_dir(), model, Device::from_setting(&settings.separation.device))?;
+    let mut demucs = Demucs::load(
+        &settings.models_dir(),
+        model,
+        Device::from_setting(&settings.separation.device),
+    )?;
 
     job.set_message("Decoding audio");
-    let audio = decode::decode_file(&track.path).with_context(|| format!("decoding {}", track.path.display()))?;
+    let audio = decode::decode_file(&track.path)
+        .with_context(|| format!("decoding {}", track.path.display()))?;
     let audio = resample::resample(audio.into_stereo(), demucs.manifest.sample_rate);
     if job.is_cancelled() {
         bail!("cancelled");
@@ -70,5 +93,7 @@ pub fn separate_track(store: &Store, settings: &Settings, track_id: i64, model: 
     store.save_separation(track_id, model, &rows)?;
     job.set_fraction(1.0);
     job.set_message("Done");
-    store.separation_for_track(track_id)?.ok_or_else(|| anyhow!("separation was not saved"))
+    store
+        .separation_for_track(track_id)?
+        .ok_or_else(|| anyhow!("separation was not saved"))
 }

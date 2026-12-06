@@ -80,7 +80,9 @@ impl Default for SeparationSettings {
 
 impl Default for AudioSettings {
     fn default() -> Self {
-        Self { output_device: "default".into() }
+        Self {
+            output_device: "default".into(),
+        }
     }
 }
 
@@ -97,7 +99,9 @@ impl Settings {
     /// Loads settings, falling back to defaults if the file does not exist.
     pub fn load(path: &Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text).with_context(|| format!("parsing {}", path.display())),
+            Ok(text) => {
+                toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
         }
@@ -122,34 +126,14 @@ impl Settings {
     }
 
     pub fn stems_dir(&self) -> PathBuf {
-        self.stems_dir.clone().unwrap_or_else(|| self.data_dir.join("stems"))
+        self.stems_dir
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("stems"))
     }
 
     /// Directory holding the stems of one separation.
     pub fn stems_dir_for(&self, track_id: i64, model: &str) -> PathBuf {
         self.stems_dir().join(track_id.to_string()).join(model)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn roundtrip_and_partial_files() {
-        let dir = std::env::temp_dir().join(format!("stemsep-settings-{}", std::process::id()));
-        let path = dir.join("settings.toml");
-        let mut s = Settings::default();
-        s.library_folders.push("/music".into());
-        s.save(&path).unwrap();
-        let loaded = Settings::load(&path).unwrap();
-        assert_eq!(loaded.library_folders, s.library_folders);
-
-        std::fs::write(&path, "data_dir = \"/x\"\n").unwrap();
-        let partial = Settings::load(&path).unwrap();
-        assert_eq!(partial.data_dir, PathBuf::from("/x"));
-        assert_eq!(partial.separation.default_model, "htdemucs");
-        std::fs::remove_dir_all(&dir).ok();
     }
 }
 
@@ -173,4 +157,26 @@ pub fn is_writable_dir(dir: &Path) -> bool {
     let ok = std::fs::write(&probe, b"").is_ok();
     std::fs::remove_file(&probe).ok();
     ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_and_partial_files() {
+        let dir = std::env::temp_dir().join(format!("stemsep-settings-{}", std::process::id()));
+        let path = dir.join("settings.toml");
+        let mut s = Settings::default();
+        s.library_folders.push("/music".into());
+        s.save(&path).unwrap();
+        let loaded = Settings::load(&path).unwrap();
+        assert_eq!(loaded.library_folders, s.library_folders);
+
+        std::fs::write(&path, "data_dir = \"/x\"\n").unwrap();
+        let partial = Settings::load(&path).unwrap();
+        assert_eq!(partial.data_dir, PathBuf::from("/x"));
+        assert_eq!(partial.separation.default_model, "htdemucs");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

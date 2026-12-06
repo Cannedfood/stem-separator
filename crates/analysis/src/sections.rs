@@ -24,7 +24,11 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
     let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
     let na = a.iter().map(|x| x * x).sum::<f32>().sqrt();
     let nb = b.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if na < 1e-9 || nb < 1e-9 { 0.0 } else { dot / (na * nb) }
+    if na < 1e-9 || nb < 1e-9 {
+        0.0
+    } else {
+        dot / (na * nb)
+    }
 }
 
 /// `features[bar]` are equally long vectors. Returns nothing for songs too short to split.
@@ -53,7 +57,7 @@ pub fn detect_sections(features: &[Vec<f32>]) -> Vec<SectionSpan> {
     let l = KERNEL_BARS as isize;
     let taper = |d: isize| (-0.5 * (d as f32 / (l as f32 * 0.5)).powi(2)).exp();
     let mut novelty = vec![0f32; n];
-    for b in 1..n {
+    for (b, slot) in novelty.iter_mut().enumerate().skip(1) {
         let mut sum = 0f32;
         for i in -l..l {
             for j in -l..l {
@@ -63,11 +67,14 @@ pub fn detect_sections(features: &[Vec<f32>]) -> Vec<SectionSpan> {
                 }
                 let sign = if (i < 0) == (j < 0) { 1.0 } else { -1.0 };
                 // distance from the boundary: bars -1 and 0 are adjacent to it
-                let (di, dj) = (if i < 0 { -i - 1 } else { i }, if j < 0 { -j - 1 } else { j });
+                let (di, dj) = (
+                    if i < 0 { -i - 1 } else { i },
+                    if j < 0 { -j - 1 } else { j },
+                );
                 sum += sign * taper(di) * taper(dj) * sim[bi as usize * n + bj as usize];
             }
         }
-        novelty[b] = sum;
+        *slot = sum;
     }
 
     // Boundaries: the strongest local maxima, at least MIN_SECTION_BARS apart.
@@ -75,7 +82,11 @@ pub fn detect_sections(features: &[Vec<f32>]) -> Vec<SectionSpan> {
     let std = (novelty.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / n as f32).sqrt();
     let threshold = mean + 0.5 * std;
     let mut candidates: Vec<usize> = (MIN_SECTION_BARS..=n - MIN_SECTION_BARS)
-        .filter(|&b| novelty[b] > threshold && novelty[b] >= novelty[b - 1] && (b + 1 >= n || novelty[b] >= novelty[b + 1]))
+        .filter(|&b| {
+            novelty[b] > threshold
+                && novelty[b] >= novelty[b - 1]
+                && (b + 1 >= n || novelty[b] >= novelty[b + 1])
+        })
         .collect();
     candidates.sort_by(|a, b| novelty[*b].total_cmp(&novelty[*a]));
     let mut boundaries: Vec<usize> = vec![0, n];
@@ -111,8 +122,16 @@ pub fn detect_sections(features: &[Vec<f32>]) -> Vec<SectionSpan> {
         };
         // A boundary between two segments of the same part is no boundary.
         match out.last_mut() {
-            Some(SectionSpan { end_bar, group: last, .. }) if *last == group => *end_bar = w[1],
-            _ => out.push(SectionSpan { start_bar: w[0], end_bar: w[1], group }),
+            Some(SectionSpan {
+                end_bar,
+                group: last,
+                ..
+            }) if *last == group => *end_bar = w[1],
+            _ => out.push(SectionSpan {
+                start_bar: w[0],
+                end_bar: w[1],
+                group,
+            }),
         }
     }
     out
@@ -147,7 +166,10 @@ mod tests {
             }
         }
         let sections = detect_sections(&features);
-        let got: Vec<(usize, usize, usize)> = sections.iter().map(|s| (s.start_bar, s.end_bar, s.group)).collect();
+        let got: Vec<(usize, usize, usize)> = sections
+            .iter()
+            .map(|s| (s.start_bar, s.end_bar, s.group))
+            .collect();
         assert_eq!(got, [(0, 12, 0), (12, 20, 1), (20, 32, 0), (32, 40, 2)]);
         assert_eq!(group_name(0), "A");
         assert_eq!(group_name(27), "BB");

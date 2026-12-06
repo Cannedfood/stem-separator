@@ -52,20 +52,24 @@ pub struct Demucs {
 
 /// ONNX Runtime allows one environment per process; it is created on first use and shared.
 fn environment() -> ort::Result<&'static ort::environment::Environment> {
-    static ENV: std::sync::OnceLock<std::result::Result<ort::environment::Environment, String>> = std::sync::OnceLock::new();
+    static ENV: std::sync::OnceLock<std::result::Result<ort::environment::Environment, String>> =
+        std::sync::OnceLock::new();
     ENV.get_or_init(|| ort::init().build().map_err(|e| e.to_string()))
         .as_ref()
         .map_err(|e| ort::Error::new(format!("onnxruntime init: {e}")))
 }
 
 fn build_session(path: &Path, gpu: bool) -> ort::Result<Session> {
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
     let mut builder = Session::builder(environment()?)?
         .with_optimization_level(GraphOptimizationLevel::Level3)?
         .with_intra_threads(threads)?;
     if gpu {
         // Without `error_on_failure` a provider that cannot start is skipped silently.
-        builder = builder.with_execution_providers([WebGPU::default().build().error_on_failure()])?;
+        builder =
+            builder.with_execution_providers([WebGPU::default().build().error_on_failure()])?;
     }
     builder.commit_from_file(path)
 }
@@ -87,19 +91,29 @@ impl Demucs {
             manifest
                 .file_paths(models_dir)
                 .iter()
-                .map(|path| build_session(path, gpu).map_err(|e| anyhow!("loading {}: {e}", path.display())))
+                .map(|path| {
+                    build_session(path, gpu).map_err(|e| anyhow!("loading {}: {e}", path.display()))
+                })
                 .collect()
         };
         let (sessions, device) = match device {
             Device::Cpu => (load_on(false)?, Device::Cpu),
-            Device::Gpu => (load_on(true).context("the GPU cannot be used for separation")?, Device::Gpu),
+            Device::Gpu => (
+                load_on(true).context("the GPU cannot be used for separation")?,
+                Device::Gpu,
+            ),
             Device::Auto => match load_on(true) {
                 Ok(sessions) => (sessions, Device::Gpu),
                 Err(_) => (load_on(false)?, Device::Cpu),
             },
         };
         let stft = Stft::new(manifest.nfft, manifest.hop);
-        Ok(Self { manifest, sessions, stft, device })
+        Ok(Self {
+            manifest,
+            sessions,
+            stft,
+            device,
+        })
     }
 
     /// The device the model actually runs on: `Cpu` or `Gpu`, never `Auto`.
@@ -130,7 +144,13 @@ impl Demucs {
         let n_src = self.manifest.sources.len();
         let mut out = vec![vec![0f32; 2 * seg]; n_src];
         let weight_sum: Vec<f32> = (0..n_src)
-            .map(|s| self.manifest.files.iter().map(|f| f.weights[s]).sum::<f32>())
+            .map(|s| {
+                self.manifest
+                    .files
+                    .iter()
+                    .map(|f| f.weights[s])
+                    .sum::<f32>()
+            })
             .collect();
 
         for (i, session) in self.sessions.iter_mut().enumerate() {
@@ -140,8 +160,12 @@ impl Demucs {
                     "mag" => TensorRef::from_array_view(([1usize, 4, bins, frames], &mag[..])).map_err(|e| anyhow!("{e}"))?,
                 ])
                 .map_err(|e| anyhow!("inference failed: {e}"))?;
-            let (_, spec) = outputs["spec"].try_extract_tensor::<f32>().map_err(|e| anyhow!("{e}"))?;
-            let (_, wave) = outputs["wave"].try_extract_tensor::<f32>().map_err(|e| anyhow!("{e}"))?;
+            let (_, spec) = outputs["spec"]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| anyhow!("{e}"))?;
+            let (_, wave) = outputs["wave"]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| anyhow!("{e}"))?;
             if spec.len() != n_src * 4 * plane || wave.len() != n_src * 2 * seg {
                 bail!("unexpected model output shape");
             }
@@ -169,7 +193,11 @@ impl Demucs {
     /// Separates a whole song. `audio` must be stereo at the model's sample rate.
     /// Mirrors `demucs.apply.apply_model(split=True, overlap=0.25, shifts=0)`.
     /// `progress` is called after every segment; returning `false` cancels.
-    pub fn separate(&mut self, audio: &AudioBuffer, mut progress: impl FnMut(f32) -> bool) -> Result<Vec<AudioBuffer>> {
+    pub fn separate(
+        &mut self,
+        audio: &AudioBuffer,
+        mut progress: impl FnMut(f32) -> bool,
+    ) -> Result<Vec<AudioBuffer>> {
         if audio.channels != 2 || audio.sample_rate != self.manifest.sample_rate {
             bail!("input must be stereo at {} Hz", self.manifest.sample_rate);
         }
@@ -181,9 +209,16 @@ impl Demucs {
         let n_src = self.manifest.sources.len();
 
         // Normalise by the mono mixdown statistics, as demucs.separate does.
-        let mono: Vec<f32> = audio.samples.chunks_exact(2).map(|f| (f[0] + f[1]) * 0.5).collect();
+        let mono: Vec<f32> = audio
+            .samples
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|f| (f[0] + f[1]) * 0.5)
+            .collect();
         let mean = mono.iter().map(|x| *x as f64).sum::<f64>() / len as f64;
-        let var = mono.iter().map(|x| (*x as f64 - mean).powi(2)).sum::<f64>() / (len.max(2) - 1) as f64;
+        let var =
+            mono.iter().map(|x| (*x as f64 - mean).powi(2)).sum::<f64>() / (len.max(2) - 1) as f64;
         let std = var.sqrt().max(1e-8);
         let norm = |x: f32| ((x as f64 - mean) / std) as f32;
 
@@ -218,7 +253,9 @@ impl Demucs {
                 chunk[i] = l;
                 chunk[seg + i] = r;
             }
-            let outs = self.run_segment(&chunk).with_context(|| format!("segment {k}"))?;
+            let outs = self
+                .run_segment(&chunk)
+                .with_context(|| format!("segment {k}"))?;
             let trim = delta / 2;
             for (s, o) in outs.iter().enumerate() {
                 for i in 0..chunk_len {
@@ -238,7 +275,7 @@ impl Demucs {
         Ok(acc
             .into_iter()
             .map(|mut samples| {
-                for (i, f) in samples.chunks_exact_mut(2).enumerate() {
+                for (i, f) in samples.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                     let w = wsum[i];
                     f[0] = ((f[0] / w) as f64 * std + mean) as f32;
                     f[1] = ((f[1] / w) as f64 * std + mean) as f32;
@@ -282,10 +319,24 @@ mod tests {
         assert_ne!(auto.device(), Device::Auto);
         let mut cpu = Demucs::load(&dir, "htdemucs", Device::Cpu).unwrap();
         let seg = cpu.manifest.segment_samples;
-        let mix: Vec<f32> = (0..2 * seg).map(|i| ((i % 441) as f32 / 441.0 - 0.5) * 0.4).collect();
-        let (a, b) = (auto.run_segment(&mix).unwrap(), cpu.run_segment(&mix).unwrap());
-        let err = a.iter().flatten().zip(b.iter().flatten()).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
-        assert!(err < 2e-3, "{} differs from the CPU by {err}", auto.device().label());
+        let mix: Vec<f32> = (0..2 * seg)
+            .map(|i| ((i % 441) as f32 / 441.0 - 0.5) * 0.4)
+            .collect();
+        let (a, b) = (
+            auto.run_segment(&mix).unwrap(),
+            cpu.run_segment(&mix).unwrap(),
+        );
+        let err = a
+            .iter()
+            .flatten()
+            .zip(b.iter().flatten())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            err < 2e-3,
+            "{} differs from the CPU by {err}",
+            auto.device().label()
+        );
     }
 
     #[test]

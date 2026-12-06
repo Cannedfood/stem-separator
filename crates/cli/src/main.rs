@@ -13,7 +13,12 @@ use stemsep_separator::{Demucs, Device, models, pipeline};
 
 fn read_f32(path: &Path) -> Result<Vec<f32>> {
     let bytes = std::fs::read(path)?;
-    Ok(bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
+    Ok(bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect())
 }
 
 /// Compares the Rust pipeline on one segment with the PyTorch reference written by
@@ -21,7 +26,11 @@ fn read_f32(path: &Path) -> Result<Vec<f32>> {
 fn parity(models_dir: &Path, name: &str, device: Device) -> Result<()> {
     let t = Instant::now();
     let mut demucs = Demucs::load(models_dir, name, device)?;
-    println!("loaded on {} in {:.2}s", demucs.device().label(), t.elapsed().as_secs_f64());
+    println!(
+        "loaded on {} in {:.2}s",
+        demucs.device().label(),
+        t.elapsed().as_secs_f64()
+    );
     let mix = read_f32(&models_dir.join(format!("reference/{name}_mix.f32")))?;
     let reference = read_f32(&models_dir.join(format!("reference/{name}_out.f32")))?;
     let t = Instant::now();
@@ -57,7 +66,11 @@ fn parity(models_dir: &Path, name: &str, device: Device) -> Result<()> {
 fn bench(models_dir: &Path, name: &str, device: Device, seconds: f64) -> Result<()> {
     let t = Instant::now();
     let mut demucs = Demucs::load(models_dir, name, device)?;
-    println!("loaded on {} in {:.2}s", demucs.device().label(), t.elapsed().as_secs_f64());
+    println!(
+        "loaded on {} in {:.2}s",
+        demucs.device().label(),
+        t.elapsed().as_secs_f64()
+    );
     let rate = demucs.manifest.sample_rate;
     let mut state = 0x2545_f491u32;
     let samples: Vec<f32> = (0..(seconds * rate as f64) as usize * 2)
@@ -70,7 +83,10 @@ fn bench(models_dir: &Path, name: &str, device: Device, seconds: f64) -> Result<
     let t = Instant::now();
     demucs.separate(&audio, |_| true)?;
     let elapsed = t.elapsed().as_secs_f64();
-    println!("separated {seconds:.0}s of audio in {elapsed:.1}s ({:.1}x real time)", seconds / elapsed);
+    println!(
+        "separated {seconds:.0}s of audio in {elapsed:.1}s ({:.1}x real time)",
+        seconds / elapsed
+    );
     Ok(())
 }
 
@@ -81,7 +97,9 @@ fn open() -> Result<(Settings, Arc<Store>)> {
 }
 
 /// Runs `body` on a thread while printing the job's progress.
-fn with_progress<T: Send + 'static>(body: impl FnOnce(&JobHandle) -> Result<T> + Send + 'static) -> Result<T> {
+fn with_progress<T: Send + 'static>(
+    body: impl FnOnce(&JobHandle) -> Result<T> + Send + 'static,
+) -> Result<T> {
     let job = JobHandle::detached();
     let j = job.clone();
     let worker = std::thread::spawn(move || body(&j));
@@ -98,7 +116,9 @@ fn with_progress<T: Send + 'static>(body: impl FnOnce(&JobHandle) -> Result<T> +
 }
 
 fn load_song(store: &Store, track_id: i64, rate: u32) -> Result<Arc<Song>> {
-    let sep = store.separation_for_track(track_id)?.ok_or_else(|| anyhow!("track {track_id} has no stems"))?;
+    let sep = store
+        .separation_for_track(track_id)?
+        .ok_or_else(|| anyhow!("track {track_id} has no stems"))?;
     let paths: Vec<PathBuf> = sep.stems.iter().map(|s| s.path.clone()).collect();
     Ok(loader::load_song(&paths, rate)?.song)
 }
@@ -108,7 +128,11 @@ fn main() -> Result<()> {
     let strs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     match strs.as_slice() {
         ["parity", models_dir, name] => parity(&PathBuf::from(models_dir), name, Device::Auto),
-        ["parity", models_dir, name, device] => parity(&PathBuf::from(models_dir), name, Device::from_setting(device)),
+        ["parity", models_dir, name, device] => parity(
+            &PathBuf::from(models_dir),
+            name,
+            Device::from_setting(device),
+        ),
         ["bench", models_dir, name, rest @ ..] => {
             let device = Device::from_setting(rest.first().copied().unwrap_or("auto"));
             let seconds = rest.get(1).map(|s| s.parse()).transpose()?.unwrap_or(198.0);
@@ -155,10 +179,19 @@ fn main() -> Result<()> {
         ["separate", id, rest @ ..] => {
             let (settings, store) = open()?;
             let id: i64 = id.parse()?;
-            let model = rest.first().map(|m| m.to_string()).unwrap_or_else(|| settings.separation.default_model.clone());
+            let model = rest
+                .first()
+                .map(|m| m.to_string())
+                .unwrap_or_else(|| settings.separation.default_model.clone());
             let t = Instant::now();
-            let sep = with_progress(move |job| pipeline::separate_track(&store, &settings, id, &model, job))?;
-            println!("separated into {} stems in {:.1}s", sep.stems.len(), t.elapsed().as_secs_f64());
+            let sep = with_progress(move |job| {
+                pipeline::separate_track(&store, &settings, id, &model, job)
+            })?;
+            println!(
+                "separated into {} stems in {:.1}s",
+                sep.stems.len(),
+                t.elapsed().as_secs_f64()
+            );
             for s in &sep.stems {
                 println!("  {}", s.path.display());
             }
@@ -170,33 +203,73 @@ fn main() -> Result<()> {
             let overwrite = rest.contains(&"--overwrite");
             let t = Instant::now();
             let s = store.clone();
-            let report = with_progress(move |job| stemsep_analysis::analyze_track(&s, &settings, id, overwrite, job))?;
+            let report = with_progress(move |job| {
+                stemsep_analysis::analyze_track(&s, &settings, id, overwrite, job)
+            })?;
             let a = &report.analysis;
             println!("analysed in {:.1}s", t.elapsed().as_secs_f64());
-            println!("  key       {} (confidence {:.2}), tuning {:+.0} cents", if a.key.is_empty() { "unknown" } else { &a.key }, a.key_confidence, a.tuning_cents);
+            println!(
+                "  key       {} (confidence {:.2}), tuning {:+.0} cents",
+                if a.key.is_empty() { "unknown" } else { &a.key },
+                a.key_confidence,
+                a.tuning_cents
+            );
             match a.loudness_lufs {
                 Some(l) => println!("  loudness  {l:.1} LUFS, peak {:.1} dBFS", a.peak_db),
                 None => println!("  loudness  silent"),
             }
-            println!("  beats     {} ({} downbeats)", report.beats, report.downbeats);
+            println!(
+                "  beats     {} ({} downbeats)",
+                report.beats, report.downbeats
+            );
             let map = store.load_tempo_map(id)?;
             println!(
                 "  tempo     {}{}",
-                a.bpm.map(|b| format!("{b} BPM, {} tempo event(s)", report.tempo_events)).unwrap_or_else(|| "not detected".into()),
-                if report.tempo_written { "" } else { " (tempo map left as it was)" }
+                a.bpm
+                    .map(|b| format!("{b} BPM, {} tempo event(s)", report.tempo_events))
+                    .unwrap_or_else(|| "not detected".into()),
+                if report.tempo_written {
+                    ""
+                } else {
+                    " (tempo map left as it was)"
+                }
             );
             for e in map.tempos().iter().take(12) {
                 let sig = map.signature_at_bar(e.bar as i64);
-                println!("            bar {:>4}  {:>7.2} BPM  {}/{}  at {:.2}s", e.bar + 1, e.bpm, sig.numerator, sig.denominator, map.time_of_bar(e.bar as f64));
+                println!(
+                    "            bar {:>4}  {:>7.2} BPM  {}/{}  at {:.2}s",
+                    e.bar + 1,
+                    e.bpm,
+                    sig.numerator,
+                    sig.denominator,
+                    map.time_of_bar(e.bar as f64)
+                );
             }
-            println!("  sections  {}{}", report.sections, if report.sections_written { "" } else { " (not stored)" });
+            println!(
+                "  sections  {}{}",
+                report.sections,
+                if report.sections_written {
+                    ""
+                } else {
+                    " (not stored)"
+                }
+            );
             for sec in store.sections(id)? {
-                println!("            {:>7.2}s – {:>7.2}s  {}", sec.start_s, sec.end_s, sec.name);
+                println!(
+                    "            {:>7.2}s – {:>7.2}s  {}",
+                    sec.start_s, sec.end_s, sec.name
+                );
             }
             let chords = store.chords(id)?;
             println!("  chords    {}", report.chords);
             for line in chords.chunks(12).take(6) {
-                println!("            {}", line.iter().map(|c| c.label.as_str()).collect::<Vec<_>>().join(" "));
+                println!(
+                    "            {}",
+                    line.iter()
+                        .map(|c| c.label.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                );
             }
             let activity = store.stem_activity(id)?;
             let mut stems: Vec<&str> = activity.iter().map(|a| a.stem.as_str()).collect();
@@ -204,7 +277,10 @@ fn main() -> Result<()> {
             for stem in stems {
                 let regions: Vec<_> = activity.iter().filter(|a| a.stem == stem).collect();
                 let total: f64 = regions.iter().map(|r| r.end_s - r.start_s).sum();
-                println!("  {stem:<9} plays {total:.0}s in {} region(s)", regions.len());
+                println!(
+                    "  {stem:<9} plays {total:.0}s in {} region(s)",
+                    regions.len()
+                );
             }
             for w in &report.warnings {
                 println!("  warning: {w}");

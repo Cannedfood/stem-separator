@@ -33,7 +33,13 @@ impl LibraryPanel {
                 this.refresh(cx);
             }
         });
-        let mut this = Self { backend, search, tracks: Rc::new(Vec::new()), selected: None, _subscriptions: vec![sub] };
+        let mut this = Self {
+            backend,
+            search,
+            tracks: Rc::new(Vec::new()),
+            selected: None,
+            _subscriptions: vec![sub],
+        };
         this.refresh(cx);
         this
     }
@@ -75,18 +81,37 @@ impl LibraryPanel {
         .detach();
     }
 
-    fn render_rows(&mut self, range: Range<usize>, _: &mut Window, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
+    fn render_rows(
+        &mut self,
+        range: Range<usize>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Stateful<Div>> {
         let theme = cx.theme();
-        let (hover, active, muted_fg, primary) = (theme.list_hover, theme.list_active, theme.muted_foreground, theme.primary);
+        let (hover, active, muted_fg, primary) = (
+            theme.list_hover,
+            theme.list_active,
+            theme.muted_foreground,
+            theme.primary,
+        );
         let tracks = self.tracks.clone();
         range
             .filter_map(|i| tracks.get(i))
             .map(|t| {
                 let id = t.id;
-                let job = self.backend.jobs.find(&Backend::separation_key(id)).filter(|j| j.is_active());
+                let job = self
+                    .backend
+                    .jobs
+                    .find(&Backend::separation_key(id))
+                    .filter(|j| j.is_active());
                 let badge = match (&job, t.separated) {
-                    (Some(j), _) if j.status == JobStatus::Queued => Some(("queued".to_string(), muted_fg)),
-                    (Some(j), _) => Some((format!("{:.0}%", j.fraction().unwrap_or(0.0) * 100.0), primary)),
+                    (Some(j), _) if j.status == JobStatus::Queued => {
+                        Some(("queued".to_string(), muted_fg))
+                    }
+                    (Some(j), _) => Some((
+                        format!("{:.0}%", j.fraction().unwrap_or(0.0) * 100.0),
+                        primary,
+                    )),
                     (None, true) => Some(("●".to_string(), primary)),
                     (None, false) => None,
                 };
@@ -119,8 +144,17 @@ impl LibraryPanel {
                         div()
                             .h_flex()
                             .gap_2()
-                            .child(div().flex_1().min_w_0().truncate().text_sm().child(t.title.clone()))
-                            .children(badge.map(|(text, color)| div().text_xs().text_color(color).child(text))),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .child(t.title.clone()),
+                            )
+                            .children(badge.map(|(text, color)| {
+                                div().text_xs().text_color(color).child(text)
+                            })),
                     )
                     .child(
                         div()
@@ -162,7 +196,9 @@ impl Render for LibraryPanel {
                 }
                 text
             }
-            Some(j) if j.status == JobStatus::Failed => format!("Scan failed: {}", j.error.clone().unwrap_or_default()),
+            Some(j) if j.status == JobStatus::Failed => {
+                format!("Scan failed: {}", j.error.clone().unwrap_or_default())
+            }
             _ => format!("{count} songs"),
         };
 
@@ -185,13 +221,19 @@ impl Render for LibraryPanel {
                     .p_4()
                     .text_sm()
                     .text_color(muted_fg)
-                    .child(if has_folders { "No songs found" } else { "Your library is empty" })
+                    .child(if has_folders {
+                        "No songs found"
+                    } else {
+                        "Your library is empty"
+                    })
                     .into_any_element()
             } else {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .child(uniform_list("tracks", count, cx.processor(Self::render_rows)).size_full())
+                    .child(
+                        uniform_list("tracks", count, cx.processor(Self::render_rows)).size_full(),
+                    )
                     .into_any_element()
             })
             .child(
@@ -201,8 +243,21 @@ impl Render for LibraryPanel {
                     .p_2()
                     .border_t_1()
                     .border_color(border)
-                    .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted_fg).child(footer_text))
-                    .child(Button::new("add-folder").small().label("Add folder…").on_click(cx.listener(Self::add_folder))),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .child(footer_text),
+                    )
+                    .child(
+                        Button::new("add-folder")
+                            .small()
+                            .label("Add folder…")
+                            .on_click(cx.listener(Self::add_folder)),
+                    ),
             )
     }
 }

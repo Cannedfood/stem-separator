@@ -71,9 +71,21 @@ pub(crate) fn can_create_in(dir: &Path) -> bool {
 
 /// The choices for `separation.device`: setting value, label, explanation.
 pub(crate) const DEVICES: [(&str, &str, &str); 3] = [
-    ("auto", "Automatic", "Uses the graphics card when it works and the CPU otherwise."),
-    ("gpu", "Graphics card", "Always the graphics card; separation fails if it cannot be used."),
-    ("cpu", "CPU", "Always the CPU. Slower, but independent of the graphics driver."),
+    (
+        "auto",
+        "Automatic",
+        "Uses the graphics card when it works and the CPU otherwise.",
+    ),
+    (
+        "gpu",
+        "Graphics card",
+        "Always the graphics card; separation fails if it cannot be used.",
+    ),
+    (
+        "cpu",
+        "CPU",
+        "Always the CPU. Slower, but independent of the graphics driver.",
+    ),
 ];
 
 /// The `DEVICES` entry a stored setting stands for; unknown values mean automatic.
@@ -83,10 +95,17 @@ pub(crate) fn device_choice(setting: &str) -> &'static (&'static str, &'static s
 }
 
 impl Wizard {
-    pub fn new(settings_path: PathBuf, base: Settings, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        settings_path: PathBuf,
+        base: Settings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let source_text = base.separation.models_base_url.clone().unwrap_or_default();
         let source = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("https://… or a folder with exported models").default_value(source_text)
+            InputState::new(window, cx)
+                .placeholder("https://… or a folder with exported models")
+                .default_value(source_text)
         });
         cx.observe(&source, |_, _, cx| cx.notify()).detach();
         let mut models_now = BTreeSet::new();
@@ -113,7 +132,9 @@ impl Wizard {
         if let Ok(demo) = std::env::var("STEMSEP_WIZARD") {
             for part in demo.split(',') {
                 match part.split_once('=') {
-                    Some(("page", n)) => this.page = n.parse::<usize>().unwrap_or(0).min(PAGES.len() - 1),
+                    Some(("page", n)) => {
+                        this.page = n.parse::<usize>().unwrap_or(0).min(PAGES.len() - 1)
+                    }
                     _ if part == "all" => this.separate_library = true,
                     _ if part == "start" => {
                         this.page = PAGES.len() - 1;
@@ -151,8 +172,19 @@ impl Wizard {
         cx.notify();
     }
 
-    fn pick_folders(&mut self, prompt: &'static str, multiple: bool, cx: &mut Context<Self>, apply: fn(&mut Self, Vec<PathBuf>, &mut Context<Self>)) {
-        let rx = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple, prompt: Some(prompt.into()) });
+    fn pick_folders(
+        &mut self,
+        prompt: &'static str,
+        multiple: bool,
+        cx: &mut Context<Self>,
+        apply: fn(&mut Self, Vec<PathBuf>, &mut Context<Self>),
+    ) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple,
+            prompt: Some(prompt.into()),
+        });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 this.update(cx, |this, cx| {
@@ -178,7 +210,9 @@ impl Wizard {
     }
 
     fn stems_dir(&self) -> PathBuf {
-        self.stems_dir.clone().unwrap_or_else(|| self.data_dir.join("stems"))
+        self.stems_dir
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("stems"))
     }
 
     fn is_installed(&self, model: &str) -> bool {
@@ -187,11 +221,18 @@ impl Wizard {
 
     /// Bytes to download / copy for the models selected for "now".
     fn model_bytes(&self) -> u64 {
-        all_models().filter(|m| self.models_now.contains(m.name) && !self.is_installed(m.name)).map(|m| m.approx_size).sum()
+        all_models()
+            .filter(|m| self.models_now.contains(m.name) && !self.is_installed(m.name))
+            .map(|m| m.approx_size)
+            .sum()
     }
 
     fn stems_bytes(&self) -> u64 {
-        if self.separate_library { self.song_count() as u64 * STEMS_PER_SONG } else { 0 }
+        if self.separate_library {
+            self.song_count() as u64 * STEMS_PER_SONG
+        } else {
+            0
+        }
     }
 
     /// Things that would make the run fail or ask later. Start stays disabled while any exist.
@@ -203,14 +244,24 @@ impl Wizard {
             }
         }
         if !can_create_in(&self.data_dir) {
-            out.push(format!("Cannot write to the data folder: {}", self.data_dir.display()));
+            out.push(format!(
+                "Cannot write to the data folder: {}",
+                self.data_dir.display()
+            ));
         }
         if self.stems_dir.is_some() && !can_create_in(&self.stems_dir()) {
-            out.push(format!("Cannot write to the stems folder: {}", self.stems_dir().display()));
+            out.push(format!(
+                "Cannot write to the stems folder: {}",
+                self.stems_dir().display()
+            ));
         }
         let source = self.source_text(cx);
-        let to_install: Vec<&str> =
-            self.models_now.iter().map(|s| s.as_str()).filter(|m| !self.is_installed(m)).collect();
+        let to_install: Vec<&str> = self
+            .models_now
+            .iter()
+            .map(|s| s.as_str())
+            .filter(|m| !self.is_installed(m))
+            .collect();
         if !to_install.is_empty() {
             if source.is_empty() {
                 out.push("Models are selected for installation but no model source is set.".into());
@@ -223,14 +274,23 @@ impl Wizard {
             }
         }
         let default_model = &self.base.separation.default_model;
-        if self.separate_library && !self.models_now.contains(default_model) && !self.is_installed(default_model) {
-            out.push(format!("Separating the library needs the {default_model} model installed now."));
+        if self.separate_library
+            && !self.models_now.contains(default_model)
+            && !self.is_installed(default_model)
+        {
+            out.push(format!(
+                "Separating the library needs the {default_model} model installed now."
+            ));
         }
         let same_disk = self.stems_dir.is_none();
         if let Some(free) = free_space(&self.data_dir) {
             let need = self.model_bytes() + if same_disk { self.stems_bytes() } else { 0 };
             if need > free {
-                out.push(format!("Not enough space in the data folder: {} needed, {} free.", format_size(need), format_size(free)));
+                out.push(format!(
+                    "Not enough space in the data folder: {} needed, {} free.",
+                    format_size(need),
+                    format_size(free)
+                ));
             }
         }
         if !same_disk
@@ -253,8 +313,11 @@ impl Wizard {
         settings.stems_dir = self.stems_dir.clone();
         let source = self.source_text(cx);
         settings.separation.models_base_url = (!source.is_empty()).then_some(source);
-        settings.separation.download_models =
-            if self.models_now.len() == all_models().count() { "upfront".into() } else { "on_demand".into() };
+        settings.separation.download_models = if self.models_now.len() == all_models().count() {
+            "upfront".into()
+        } else {
+            "on_demand".into()
+        };
         SetupPlan {
             settings,
             settings_path: self.settings_path.clone(),
@@ -263,7 +326,8 @@ impl Wizard {
             // Songs separated during setup are analysed there too, unless analysis is off.
             analyze: (self.separate_library && self.base.analysis.auto).then(|| {
                 Analyzer(Arc::new(|store, settings, track_id, job| {
-                    stemsep_analysis::analyze_track(store, settings, track_id, false, job).map(|report| report.warnings)
+                    stemsep_analysis::analyze_track(store, settings, track_id, false, job)
+                        .map(|report| report.warnings)
                 }))
             }),
         }
@@ -278,7 +342,9 @@ impl Wizard {
         // Repaint while the run is going; it needs nothing else from the UI.
         cx.spawn_in(window, async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_millis(120)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
                 let running = run.state() == RunState::Running;
                 if this.update(cx, |_, cx| cx.notify()).is_err() || !running {
                     break;
@@ -296,10 +362,23 @@ impl Wizard {
             .v_flex()
             .gap_1()
             .child(div().text_xl().child(title))
-            .child(div().text_sm().text_color(cx.theme().muted_foreground).child(text))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(text),
+            )
     }
 
-    fn path_row(&self, id: &'static str, label: &'static str, path: &Path, note: String, cx: &mut Context<Self>, on_change: fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>)) -> Div {
+    fn path_row(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        path: &Path,
+        note: String,
+        cx: &mut Context<Self>,
+        on_change: fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>),
+    ) -> Div {
         let theme = cx.theme();
         div()
             .v_flex()
@@ -322,9 +401,18 @@ impl Wizard {
                             .truncate()
                             .child(path.display().to_string()),
                     )
-                    .child(Button::new(id).label("Change…").on_click(cx.listener(on_change))),
+                    .child(
+                        Button::new(id)
+                            .label("Change…")
+                            .on_click(cx.listener(on_change)),
+                    ),
             )
-            .child(div().text_xs().text_color(theme.muted_foreground).child(note))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(note),
+            )
     }
 
     fn page_library(&self, cx: &mut Context<Self>) -> Div {
@@ -347,61 +435,130 @@ impl Wizard {
                     .py_2()
                     .border_b_1()
                     .border_color(border)
-                    .child(div().flex_1().min_w_0().truncate().text_sm().child(folder.display().to_string()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .child(folder.display().to_string()),
+                    )
                     .child(div().text_xs().text_color(muted_fg).child(count))
-                    .child(Button::new(("remove-folder", i)).xsmall().label("Remove").on_click(cx.listener(move |this, _, _, cx| {
-                        this.folders.retain(|f| f != &folder);
-                        this.counts.remove(&folder);
-                        cx.notify();
-                    })))
+                    .child(
+                        Button::new(("remove-folder", i))
+                            .xsmall()
+                            .label("Remove")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.folders.retain(|f| f != &folder);
+                                this.counts.remove(&folder);
+                                cx.notify();
+                            })),
+                    )
             })
             .collect();
         div()
             .v_flex()
             .gap_4()
-            .child(Self::heading("Which folders hold your music?", "Songs in these folders appear in the library. Files are only read, never changed.", cx))
-            .child(div().v_flex().rounded_md().border_1().border_color(border).children(rows).when(self.folders.is_empty(), |d| {
-                d.child(div().p_4().text_sm().text_color(muted_fg).child("No folders yet. You can also add folders later."))
-            }))
-            .child(div().h_flex().child(Button::new("add-folder").label("Add folder…").on_click(cx.listener(|this, _, _, cx| {
-                this.pick_folders("Add to library", true, cx, |this, paths, cx| {
-                    for p in paths {
-                        this.add_folder(p, cx);
-                    }
-                });
-            }))))
+            .child(Self::heading(
+                "Which folders hold your music?",
+                "Songs in these folders appear in the library. Files are only read, never changed.",
+                cx,
+            ))
+            .child(
+                div()
+                    .v_flex()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(border)
+                    .children(rows)
+                    .when(self.folders.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .p_4()
+                                .text_sm()
+                                .text_color(muted_fg)
+                                .child("No folders yet. You can also add folders later."),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .child(
+                        Button::new("add-folder")
+                            .label("Add folder…")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pick_folders("Add to library", true, cx, |this, paths, cx| {
+                                    for p in paths {
+                                        this.add_folder(p, cx);
+                                    }
+                                });
+                            })),
+                    ),
+            )
     }
 
     fn page_storage(&self, cx: &mut Context<Self>) -> Div {
-        let free = |p: &Path| free_space(p).map(|b| format!("{} free", format_size(b))).unwrap_or_else(|| "free space unknown".into());
+        let free = |p: &Path| {
+            free_space(p)
+                .map(|b| format!("{} free", format_size(b)))
+                .unwrap_or_else(|| "free space unknown".into())
+        };
         let data_note = format!("Library database and models. {}.", free(&self.data_dir));
-        let stems_note = format!("Separated stems, roughly {} per song. {}.", format_size(STEMS_PER_SONG), free(&self.stems_dir()));
+        let stems_note = format!(
+            "Separated stems, roughly {} per song. {}.",
+            format_size(STEMS_PER_SONG),
+            free(&self.stems_dir())
+        );
         let custom = self.stems_dir.is_some();
         div()
             .v_flex()
             .gap_5()
-            .child(Self::heading("Where should the app keep its data?", "Stems take the most space; put them on a larger disk if you like.", cx))
-            .child(self.path_row("change-data", "Data folder", &self.data_dir.clone(), data_note, cx, |this, _, _, cx| {
-                this.pick_folders("Use as data folder", false, cx, |this, mut paths, _| {
-                    if let Some(p) = paths.pop() {
-                        this.data_dir = p;
-                    }
-                });
-            }))
-            .child(self.path_row("change-stems", "Stems folder", &self.stems_dir(), stems_note, cx, |this, _, _, cx| {
-                this.pick_folders("Use as stems folder", false, cx, |this, mut paths, _| {
-                    if let Some(p) = paths.pop() {
-                        this.stems_dir = Some(p);
-                    }
-                });
-            }))
+            .child(Self::heading(
+                "Where should the app keep its data?",
+                "Stems take the most space; put them on a larger disk if you like.",
+                cx,
+            ))
+            .child(self.path_row(
+                "change-data",
+                "Data folder",
+                &self.data_dir.clone(),
+                data_note,
+                cx,
+                |this, _, _, cx| {
+                    this.pick_folders("Use as data folder", false, cx, |this, mut paths, _| {
+                        if let Some(p) = paths.pop() {
+                            this.data_dir = p;
+                        }
+                    });
+                },
+            ))
+            .child(self.path_row(
+                "change-stems",
+                "Stems folder",
+                &self.stems_dir(),
+                stems_note,
+                cx,
+                |this, _, _, cx| {
+                    this.pick_folders("Use as stems folder", false, cx, |this, mut paths, _| {
+                        if let Some(p) = paths.pop() {
+                            this.stems_dir = Some(p);
+                        }
+                    });
+                },
+            ))
             .when(custom, |d| {
-                d.child(div().h_flex().child(Button::new("stems-default").small().label("Keep stems inside the data folder").on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.stems_dir = None;
-                        cx.notify();
-                    }),
-                )))
+                d.child(
+                    div().h_flex().child(
+                        Button::new("stems-default")
+                            .small()
+                            .label("Keep stems inside the data folder")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.stems_dir = None;
+                                cx.notify();
+                            })),
+                    ),
+                )
             })
     }
 
@@ -428,20 +585,29 @@ impl Wizard {
                     .py_2()
                     .border_b_1()
                     .border_color(border)
-                    .child(Checkbox::new(name).checked(checked).disabled(installed).on_click(cx.listener(move |this, on: &bool, _, cx| {
-                        if *on {
-                            this.models_now.insert(name.to_string());
-                        } else {
-                            this.models_now.remove(name);
-                        }
-                        cx.notify();
-                    })))
+                    .child(
+                        Checkbox::new(name)
+                            .checked(checked)
+                            .disabled(installed)
+                            .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                                if *on {
+                                    this.models_now.insert(name.to_string());
+                                } else {
+                                    this.models_now.remove(name);
+                                }
+                                cx.notify();
+                            })),
+                    )
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .v_flex()
-                            .child(div().text_sm().child(if name == default_model { format!("{name} (default)") } else { name.to_string() }))
+                            .child(div().text_sm().child(if name == default_model {
+                                format!("{name} (default)")
+                            } else {
+                                name.to_string()
+                            }))
                             .child(div().text_xs().text_color(muted_fg).child(m.description)),
                     )
                     .child(div().text_xs().text_color(muted_fg).child(state))
@@ -512,7 +678,12 @@ impl Wizard {
         let theme = cx.theme();
         let (border, primary, muted_fg) = (theme.border, theme.primary, theme.muted_foreground);
         let songs = self.song_count();
-        let option = |id: &'static str, on: bool, selected: bool, title: &'static str, text: String, cx: &mut Context<Self>| {
+        let option = |id: &'static str,
+                      on: bool,
+                      selected: bool,
+                      title: &'static str,
+                      text: String,
+                      cx: &mut Context<Self>| {
             div()
                 .id(id)
                 .v_flex()
@@ -579,34 +750,68 @@ impl Wizard {
         let theme = cx.theme();
         let (border, muted_fg, danger) = (theme.border, theme.muted_foreground, theme.danger);
         let counting = self.counts.values().any(|c| c.is_none());
-        let to_install: Vec<String> =
-            self.models_now.iter().filter(|m| !self.is_installed(m)).cloned().collect();
+        let to_install: Vec<String> = self
+            .models_now
+            .iter()
+            .filter(|m| !self.is_installed(m))
+            .cloned()
+            .collect();
         let mut lines = vec![
-            ("Library".to_string(), match (self.folders.len(), counting) {
-                (0, _) => "No folders; add them later from the library panel".to_string(),
-                (n, true) => format!("{n} folder(s), still counting files"),
-                (n, false) => format!("{n} folder(s), {} audio files", self.song_count()),
-            }),
-            ("Data folder".to_string(), self.data_dir.display().to_string()),
-            ("Stems folder".to_string(), self.stems_dir().display().to_string()),
-            ("Models now".to_string(), if to_install.is_empty() {
-                "Nothing to install".to_string()
-            } else {
-                format!("{} (about {})", to_install.join(", "), format_size(self.model_bytes()))
-            }),
-            ("Separation".to_string(), if self.separate_library {
-                format!(
-                    "All {} songs during setup (about {} of stems){}",
-                    self.song_count(),
-                    format_size(self.stems_bytes()),
-                    if self.base.analysis.auto { ", then analysed" } else { "" }
-                )
-            } else {
-                "When a song is opened".to_string()
-            }),
+            (
+                "Library".to_string(),
+                match (self.folders.len(), counting) {
+                    (0, _) => "No folders; add them later from the library panel".to_string(),
+                    (n, true) => format!("{n} folder(s), still counting files"),
+                    (n, false) => format!("{n} folder(s), {} audio files", self.song_count()),
+                },
+            ),
+            (
+                "Data folder".to_string(),
+                self.data_dir.display().to_string(),
+            ),
+            (
+                "Stems folder".to_string(),
+                self.stems_dir().display().to_string(),
+            ),
+            (
+                "Models now".to_string(),
+                if to_install.is_empty() {
+                    "Nothing to install".to_string()
+                } else {
+                    format!(
+                        "{} (about {})",
+                        to_install.join(", "),
+                        format_size(self.model_bytes())
+                    )
+                },
+            ),
+            (
+                "Separation".to_string(),
+                if self.separate_library {
+                    format!(
+                        "All {} songs during setup (about {} of stems){}",
+                        self.song_count(),
+                        format_size(self.stems_bytes()),
+                        if self.base.analysis.auto {
+                            ", then analysed"
+                        } else {
+                            ""
+                        }
+                    )
+                } else {
+                    "When a song is opened".to_string()
+                },
+            ),
         ];
         let source = self.source_text(cx);
-        lines.push(("Model source".to_string(), if source.is_empty() { "Not set".to_string() } else { source }));
+        lines.push((
+            "Model source".to_string(),
+            if source.is_empty() {
+                "Not set".to_string()
+            } else {
+                source
+            },
+        ));
         let problems = self.problems(cx);
         div()
             .v_flex()
@@ -630,8 +835,13 @@ impl Wizard {
 
     fn render_run(&self, run: &Arc<SetupRun>, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme();
-        let (border, muted_fg, primary, warning, success) =
-            (theme.border, theme.muted_foreground, theme.primary, theme.warning, theme.success);
+        let (border, muted_fg, primary, warning, success) = (
+            theme.border,
+            theme.muted_foreground,
+            theme.primary,
+            theme.warning,
+            theme.success,
+        );
         let state = run.state();
         let steps = run.steps.lock();
         let mut warnings: Vec<String> = Vec::new();
@@ -653,7 +863,10 @@ impl Wizard {
                 // Progress of the step: its own fraction, refined by the current item.
                 let mut fraction = job.fraction();
                 if let (Some(i), true) = (&item, job.total > 0) {
-                    fraction = Some(((job.done as f32 + i.fraction().unwrap_or(0.0)) / job.total as f32).min(1.0));
+                    fraction = Some(
+                        ((job.done as f32 + i.fraction().unwrap_or(0.0)) / job.total as f32)
+                            .min(1.0),
+                    );
                 } else if let (Some(i), None) = (&item, fraction) {
                     fraction = i.fraction();
                 }
@@ -694,10 +907,27 @@ impl Wizard {
                             .h_flex()
                             .gap_3()
                             .child(div().w(px(16.0)).text_color(color).child(mark))
-                            .child(div().w(px(220.0)).flex_shrink_0().text_sm().child(step.title.clone()))
-                            .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted_fg).child(detail))
+                            .child(
+                                div()
+                                    .w(px(220.0))
+                                    .flex_shrink_0()
+                                    .text_sm()
+                                    .child(step.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(muted_fg)
+                                    .child(detail),
+                            )
                             .children((running && fraction.is_some()).then(|| {
-                                div().text_xs().text_color(muted_fg).child(format!("{:.0}%", fraction.unwrap_or(0.0) * 100.0))
+                                div()
+                                    .text_xs()
+                                    .text_color(muted_fg)
+                                    .child(format!("{:.0}%", fraction.unwrap_or(0.0) * 100.0))
                             })),
                     )
                     .children(running.then(|| {
@@ -713,16 +943,35 @@ impl Wizard {
         drop(steps);
 
         let (title, text) = match state {
-            RunState::Running => ("Setting up…", "This runs on its own. You do not need to stay here."),
-            RunState::Finished if warnings.is_empty() => ("Setup complete", "Everything went through."),
-            RunState::Finished => ("Setup complete, with warnings", "Setup finished; the items below were skipped."),
-            RunState::Cancelled => ("Setup cancelled", "Nothing was lost: finished downloads and scanned songs are kept."),
+            RunState::Running => (
+                "Setting up…",
+                "This runs on its own. You do not need to stay here.",
+            ),
+            RunState::Finished if warnings.is_empty() => {
+                ("Setup complete", "Everything went through.")
+            }
+            RunState::Finished => (
+                "Setup complete, with warnings",
+                "Setup finished; the items below were skipped.",
+            ),
+            RunState::Cancelled => (
+                "Setup cancelled",
+                "Nothing was lost: finished downloads and scanned songs are kept.",
+            ),
         };
         let mut page = div().v_flex().gap_4().child(Self::heading(title, text, cx));
         if state == RunState::Running {
-            page = page.child(Progress::new("overall").value((finished_steps / total * 100.0).min(100.0)));
+            page = page
+                .child(Progress::new("overall").value((finished_steps / total * 100.0).min(100.0)));
         }
-        page = page.child(div().v_flex().rounded_md().border_1().border_color(border).children(rows));
+        page = page.child(
+            div()
+                .v_flex()
+                .rounded_md()
+                .border_1()
+                .border_color(border)
+                .children(rows),
+        );
         if !warnings.is_empty() {
             page = page.child(
                 div()
@@ -747,67 +996,120 @@ impl Wizard {
 impl Render for Wizard {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (bg, fg, border, muted_fg, primary) =
-            (theme.background, theme.foreground, theme.border, theme.muted_foreground, theme.primary);
+        let (bg, fg, border, muted_fg, primary) = (
+            theme.background,
+            theme.foreground,
+            theme.border,
+            theme.muted_foreground,
+            theme.primary,
+        );
 
-        let (body, footer) = if let Some(run) = self.run.clone() {
-            let state = run.state();
-            let footer = div().h_flex().gap_2().justify_end().child(match state {
-                RunState::Running => Button::new("cancel").label("Cancel").on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(run) = &this.run {
-                        run.cancel();
-                    }
-                    cx.notify();
-                })),
-                RunState::Finished => Button::new("open").primary().label("Open library").on_click(cx.listener(|_, _, _, cx| {
-                    cx.emit(SetupFinished);
-                })),
-                RunState::Cancelled => Button::new("back-to-options").label("Back to options").on_click(cx.listener(|this, _, _, cx| {
-                    this.run = None;
-                    this.page = PAGES.len() - 1;
-                    cx.notify();
-                })),
-            });
-            (self.render_run(&run, cx), footer)
-        } else {
-            let body = match self.page {
-                0 => self.page_library(cx),
-                1 => self.page_storage(cx),
-                2 => self.page_models(cx),
-                3 => self.page_processing(cx),
-                _ => self.page_summary(cx),
-            };
-            let last = self.page == PAGES.len() - 1;
-            let blocked = last && !self.problems(cx).is_empty();
-            let footer = div()
-                .h_flex()
-                .gap_2()
-                .child(div().flex_1().h_flex().gap_3().children(PAGES.iter().enumerate().map(|(i, name)| {
-                    div().text_xs().text_color(if i == self.page { primary } else { muted_fg }).child(format!("{}  {name}", i + 1))
-                })))
-                .child(Button::new("back").label("Back").disabled(self.page == 0).on_click(cx.listener(|this, _, _, cx| {
-                    this.page = this.page.saturating_sub(1);
-                    cx.notify();
-                })))
-                .child(if last {
-                    Button::new("start").primary().label("Start").disabled(blocked).on_click(cx.listener(|this, _, window, cx| this.start(window, cx)))
-                } else {
-                    Button::new("next").primary().label("Next").on_click(cx.listener(|this, _, _, cx| {
-                        this.page += 1;
-                        cx.notify();
-                    }))
+        let (body, footer) =
+            if let Some(run) = self.run.clone() {
+                let state = run.state();
+                let footer = div().h_flex().gap_2().justify_end().child(match state {
+                    RunState::Running => Button::new("cancel").label("Cancel").on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(run) = &this.run {
+                                run.cancel();
+                            }
+                            cx.notify();
+                        }),
+                    ),
+                    RunState::Finished => Button::new("open")
+                        .primary()
+                        .label("Open library")
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            cx.emit(SetupFinished);
+                        })),
+                    RunState::Cancelled => Button::new("back-to-options")
+                        .label("Back to options")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.run = None;
+                            this.page = PAGES.len() - 1;
+                            cx.notify();
+                        })),
                 });
-            (body, footer)
-        };
+                (self.render_run(&run, cx), footer)
+            } else {
+                let body = match self.page {
+                    0 => self.page_library(cx),
+                    1 => self.page_storage(cx),
+                    2 => self.page_models(cx),
+                    3 => self.page_processing(cx),
+                    _ => self.page_summary(cx),
+                };
+                let last = self.page == PAGES.len() - 1;
+                let blocked = last && !self.problems(cx).is_empty();
+                let footer =
+                    div()
+                        .h_flex()
+                        .gap_2()
+                        .child(div().flex_1().h_flex().gap_3().children(
+                            PAGES.iter().enumerate().map(|(i, name)| {
+                                div()
+                                    .text_xs()
+                                    .text_color(if i == self.page { primary } else { muted_fg })
+                                    .child(format!("{}  {name}", i + 1))
+                            }),
+                        ))
+                        .child(
+                            Button::new("back")
+                                .label("Back")
+                                .disabled(self.page == 0)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.page = this.page.saturating_sub(1);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(if last {
+                            Button::new("start")
+                                .primary()
+                                .label("Start")
+                                .disabled(blocked)
+                                .on_click(cx.listener(|this, _, window, cx| this.start(window, cx)))
+                        } else {
+                            Button::new("next")
+                                .primary()
+                                .label("Next")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.page += 1;
+                                    cx.notify();
+                                }))
+                        });
+                (body, footer)
+            };
 
-        div().flex_1().min_h_0().h_flex().justify_center().bg(bg).text_color(fg).child(
-            div()
-                .w(px(760.0))
-                .max_w_full()
-                .h_full()
-                .v_flex()
-                .child(div().id("wizard-body").flex_1().min_h_0().overflow_y_scroll().p_8().child(body))
-                .child(div().px_8().py_4().border_t_1().border_color(border).child(footer)),
-        )
+        div()
+            .flex_1()
+            .min_h_0()
+            .h_flex()
+            .justify_center()
+            .bg(bg)
+            .text_color(fg)
+            .child(
+                div()
+                    .w(px(760.0))
+                    .max_w_full()
+                    .h_full()
+                    .v_flex()
+                    .child(
+                        div()
+                            .id("wizard-body")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .p_8()
+                            .child(body),
+                    )
+                    .child(
+                        div()
+                            .px_8()
+                            .py_4()
+                            .border_t_1()
+                            .border_color(border)
+                            .child(footer),
+                    ),
+            )
     }
 }

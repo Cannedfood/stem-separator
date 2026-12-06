@@ -12,10 +12,14 @@ use stemsep_core::{Settings, Store, scanner};
 use crate::models::ModelManifest;
 use crate::pipeline;
 
-/// Analyses one song and returns the warnings of the run. Passed in by the caller because
-/// the analysis lives in a crate that builds on this one.
+/// Analyses the track with the given id and returns the warnings of the run.
+type AnalyzeFn =
+    dyn Fn(&Store, &Settings, i64, &JobHandle) -> anyhow::Result<Vec<String>> + Send + Sync;
+
+/// How setup analyses a song. Passed in by the caller because the analysis lives in a crate
+/// that builds on this one.
 #[derive(Clone)]
-pub struct Analyzer(pub Arc<dyn Fn(&Store, &Settings, i64, &JobHandle) -> anyhow::Result<Vec<String>> + Send + Sync>);
+pub struct Analyzer(pub Arc<AnalyzeFn>);
 
 impl std::fmt::Debug for Analyzer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -69,7 +73,8 @@ pub struct SetupRun {
 
 impl SetupRun {
     pub fn cancel(&self) {
-        self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         for step in self.steps.lock().iter() {
             step.job.cancel();
             if let Some(item) = &step.item {
@@ -106,7 +111,11 @@ impl SetupRun {
         let mut steps = self.steps.lock();
         let step = &mut steps[i];
         step.item = None;
-        step.status = if step.warnings.is_empty() { StepStatus::Done } else { StepStatus::DoneWithWarnings };
+        step.status = if step.warnings.is_empty() {
+            StepStatus::Done
+        } else {
+            StepStatus::DoneWithWarnings
+        };
     }
 
     fn skip(&self, i: usize) {
@@ -145,7 +154,11 @@ pub fn start(plan: SetupPlan) -> Arc<SetupRun> {
         .name("stemsep-setup".into())
         .spawn(move || {
             execute(&plan, &r);
-            *r.state.lock() = if r.cancelled() { RunState::Cancelled } else { RunState::Finished };
+            *r.state.lock() = if r.cancelled() {
+                RunState::Cancelled
+            } else {
+                RunState::Finished
+            };
         })
         .expect("spawning setup thread");
     run
@@ -211,8 +224,11 @@ fn execute(plan: &SetupPlan, run: &SetupRun) {
     if run.cancelled() {
         return;
     }
-    let wanted: Vec<&String> =
-        plan.models_now.iter().filter(|m| !ModelManifest::is_installed(&settings.models_dir(), m)).collect();
+    let wanted: Vec<&String> = plan
+        .models_now
+        .iter()
+        .filter(|m| !ModelManifest::is_installed(&settings.models_dir(), m))
+        .collect();
     if wanted.is_empty() {
         run.skip(STEP_MODELS);
     } else {
@@ -231,7 +247,10 @@ fn execute(plan: &SetupPlan, run: &SetupRun) {
                 run.warn(STEP_MODELS, format!("{model}: {e:#}"));
             }
         }
-        job.set_message(format!("{} installed", wanted.len() - run.steps.lock()[STEP_MODELS].warnings.len()));
+        job.set_message(format!(
+            "{} installed",
+            wanted.len() - run.steps.lock()[STEP_MODELS].warnings.len()
+        ));
         run.finish(STEP_MODELS);
     }
 
@@ -240,7 +259,12 @@ fn execute(plan: &SetupPlan, run: &SetupRun) {
         return;
     }
     let todo: Vec<_> = if plan.separate_library {
-        store.search_tracks("").unwrap_or_default().into_iter().filter(|t| !t.separated).collect()
+        store
+            .search_tracks("")
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| !t.separated)
+            .collect()
     } else {
         Vec::new()
     };
@@ -266,7 +290,11 @@ fn execute(plan: &SetupPlan, run: &SetupRun) {
             }
             job.set_done(i as u64 + 1);
         }
-        job.set_message(format!("{} of {} songs separated", todo.len() - run.steps.lock()[STEP_SEPARATE].warnings.len(), todo.len()));
+        job.set_message(format!(
+            "{} of {} songs separated",
+            todo.len() - run.steps.lock()[STEP_SEPARATE].warnings.len(),
+            todo.len()
+        ));
         run.finish(STEP_SEPARATE);
     }
 
@@ -298,7 +326,9 @@ fn execute(plan: &SetupPlan, run: &SetupRun) {
             run.steps.lock()[STEP_ANALYSE].item = Some(item.clone());
             match (analyzer.0)(&store, settings, track.id, &item) {
                 // Parts of an analysis can be skipped (no beat model, say); report them too.
-                Ok(warnings) => warnings.into_iter().for_each(|w| run.warn(STEP_ANALYSE, format!("{}: {w}", track.title))),
+                Ok(warnings) => warnings
+                    .into_iter()
+                    .for_each(|w| run.warn(STEP_ANALYSE, format!("{}: {w}", track.title))),
                 Err(_) if run.cancelled() => {}
                 Err(e) => {
                     failed += 1;
@@ -307,7 +337,11 @@ fn execute(plan: &SetupPlan, run: &SetupRun) {
             }
             job.set_done(i as u64 + 1);
         }
-        job.set_message(format!("{} of {} songs analysed", todo.len() - failed, todo.len()));
+        job.set_message(format!(
+            "{} of {} songs analysed",
+            todo.len() - failed,
+            todo.len()
+        ));
         run.finish(STEP_ANALYSE);
     } else {
         run.skip(STEP_ANALYSE);
@@ -355,7 +389,13 @@ mod tests {
         let statuses: Vec<_> = run.steps.lock().iter().map(|s| s.status).collect();
         assert_eq!(
             statuses,
-            [StepStatus::Done, StepStatus::DoneWithWarnings, StepStatus::DoneWithWarnings, StepStatus::Skipped, StepStatus::Skipped]
+            [
+                StepStatus::Done,
+                StepStatus::DoneWithWarnings,
+                StepStatus::DoneWithWarnings,
+                StepStatus::Skipped,
+                StepStatus::Skipped
+            ]
         );
         assert_eq!(run.warning_count(), 2);
         let saved = Settings::load(&settings_path).unwrap();

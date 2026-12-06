@@ -36,7 +36,13 @@ impl Stft {
         let window = (0..nfft)
             .map(|n| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * n as f32 / nfft as f32).cos())
             .collect();
-        Self { nfft, hop, window, fwd: planner.plan_fft_forward(nfft), inv: planner.plan_fft_inverse(nfft) }
+        Self {
+            nfft,
+            hop,
+            window,
+            fwd: planner.plan_fft_forward(nfft),
+            inv: planner.plan_fft_inverse(nfft),
+        }
     }
 
     /// Number of frequency bins kept (the Nyquist bin is dropped).
@@ -81,7 +87,9 @@ impl Stft {
             for n in 0..nfft {
                 buf[n] = sample(start + n as isize) * self.window[n];
             }
-            self.fwd.process_with_scratch(&mut buf, &mut spec, &mut scratch).unwrap();
+            self.fwd
+                .process_with_scratch(&mut buf, &mut spec, &mut scratch)
+                .unwrap();
             for f in 0..bins {
                 re[f * frames + t] = spec[f].re * scale;
                 im[f * frames + t] = spec[f].im * scale;
@@ -111,7 +119,9 @@ impl Stft {
             }
             spec[0].im = 0.0;
             spec[bins] = Complex32::new(0.0, 0.0);
-            self.inv.process_with_scratch(&mut spec, &mut buf, &mut scratch).unwrap();
+            self.inv
+                .process_with_scratch(&mut spec, &mut buf, &mut scratch)
+                .unwrap();
             let start = (t * hop) as isize - offset as isize;
             for n in 0..nfft {
                 let idx = start + n as isize;
@@ -131,7 +141,9 @@ mod tests {
     fn roundtrip_reconstructs_signal() {
         let stft = Stft::new(4096, 1024);
         let len = 1024 * 40;
-        let x: Vec<f32> = (0..len).map(|n| ((n as f32) * 0.01).sin() * 0.5 + ((n as f32) * 0.37).cos() * 0.2).collect();
+        let x: Vec<f32> = (0..len)
+            .map(|n| ((n as f32) * 0.01).sin() * 0.5 + ((n as f32) * 0.37).cos() * 0.2)
+            .collect();
         let frames = stft.frames_for(len);
         let mut re = vec![0.0; stft.bins() * frames];
         let mut im = vec![0.0; stft.bins() * frames];
@@ -140,7 +152,11 @@ mod tests {
         stft.inverse_add(&re, &im, &mut y, 1.0);
         // The edges are not reconstructed (Demucs drops the outermost frames), and the Nyquist
         // bin is dropped, so compare the interior with a tolerance.
-        let err = x[4096..len - 4096].iter().zip(&y[4096..len - 4096]).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        let err = x[4096..len - 4096]
+            .iter()
+            .zip(&y[4096..len - 4096])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
         assert!(err < 1e-2, "max err {err}");
     }
 }

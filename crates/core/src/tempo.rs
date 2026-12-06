@@ -68,15 +68,31 @@ impl TempoMap {
         Self {
             first_downbeat_s,
             tempos: vec![TempoEvent { bar: 0, bpm }],
-            signatures: vec![SignatureEvent { bar: 0, numerator, denominator }],
+            signatures: vec![SignatureEvent {
+                bar: 0,
+                numerator,
+                denominator,
+            }],
         }
     }
 
     /// Builds a map from stored events; missing bar-0 events are filled with defaults.
-    pub fn from_events(first_downbeat_s: f64, tempos: Vec<TempoEvent>, signatures: Vec<SignatureEvent>) -> Self {
-        let mut map = Self { first_downbeat_s, tempos: Vec::new(), signatures: Vec::new() };
+    pub fn from_events(
+        first_downbeat_s: f64,
+        tempos: Vec<TempoEvent>,
+        signatures: Vec<SignatureEvent>,
+    ) -> Self {
+        let mut map = Self {
+            first_downbeat_s,
+            tempos: Vec::new(),
+            signatures: Vec::new(),
+        };
         map.tempos.push(TempoEvent { bar: 0, bpm: 120.0 });
-        map.signatures.push(SignatureEvent { bar: 0, numerator: 4, denominator: 4 });
+        map.signatures.push(SignatureEvent {
+            bar: 0,
+            numerator: 4,
+            denominator: 4,
+        });
         for t in tempos {
             map.set_tempo(t.bar, t.bpm);
         }
@@ -114,10 +130,27 @@ impl TempoMap {
     /// Adds or replaces the signature event at `bar`.
     pub fn set_signature(&mut self, bar: u32, numerator: u32, denominator: u32) {
         let numerator = numerator.clamp(1, 64);
-        let denominator = if denominator.is_power_of_two() { denominator.clamp(1, 64) } else { 4 };
+        let denominator = if denominator.is_power_of_two() {
+            denominator.clamp(1, 64)
+        } else {
+            4
+        };
         match self.signatures.binary_search_by_key(&bar, |e| e.bar) {
-            Ok(i) => self.signatures[i] = SignatureEvent { bar, numerator, denominator },
-            Err(i) => self.signatures.insert(i, SignatureEvent { bar, numerator, denominator }),
+            Ok(i) => {
+                self.signatures[i] = SignatureEvent {
+                    bar,
+                    numerator,
+                    denominator,
+                }
+            }
+            Err(i) => self.signatures.insert(
+                i,
+                SignatureEvent {
+                    bar,
+                    numerator,
+                    denominator,
+                },
+            ),
         }
     }
 
@@ -132,18 +165,33 @@ impl TempoMap {
 
     /// Bars at which a tempo or signature event exists, ascending.
     pub fn event_bars(&self) -> Vec<u32> {
-        let mut bars: Vec<u32> = self.tempos.iter().map(|e| e.bar).chain(self.signatures.iter().map(|e| e.bar)).collect();
+        let mut bars: Vec<u32> = self
+            .tempos
+            .iter()
+            .map(|e| e.bar)
+            .chain(self.signatures.iter().map(|e| e.bar))
+            .collect();
         bars.sort_unstable();
         bars.dedup();
         bars
     }
 
     pub fn tempo_at_bar(&self, bar: i64) -> f64 {
-        self.tempos.iter().rev().find(|e| e.bar as i64 <= bar).unwrap_or(&self.tempos[0]).bpm
+        self.tempos
+            .iter()
+            .rev()
+            .find(|e| e.bar as i64 <= bar)
+            .unwrap_or(&self.tempos[0])
+            .bpm
     }
 
     pub fn signature_at_bar(&self, bar: i64) -> SignatureEvent {
-        *self.signatures.iter().rev().find(|e| e.bar as i64 <= bar).unwrap_or(&self.signatures[0])
+        *self
+            .signatures
+            .iter()
+            .rev()
+            .find(|e| e.bar as i64 <= bar)
+            .unwrap_or(&self.signatures[0])
     }
 
     fn segments(&self) -> Vec<Segment> {
@@ -174,25 +222,40 @@ impl TempoMap {
     /// Time in seconds of a (fractional) bar position.
     pub fn time_of_bar(&self, bar: f64) -> f64 {
         let segs = self.segments();
-        let seg = segs.iter().rev().find(|s| s.start_bar as f64 <= bar).unwrap_or(&segs[0]);
+        let seg = segs
+            .iter()
+            .rev()
+            .find(|s| s.start_bar as f64 <= bar)
+            .unwrap_or(&segs[0]);
         seg.start_time + (bar - seg.start_bar as f64) * seg.bar_dur
     }
 
     /// Fractional bar position at a time in seconds.
     pub fn bar_at(&self, time: f64) -> f64 {
         let segs = self.segments();
-        let seg = segs.iter().rev().find(|s| s.start_time <= time).unwrap_or(&segs[0]);
+        let seg = segs
+            .iter()
+            .rev()
+            .find(|s| s.start_time <= time)
+            .unwrap_or(&segs[0]);
         seg.start_bar as f64 + (time - seg.start_time) / seg.bar_dur
     }
 
     pub fn position_at(&self, time: f64) -> Position {
         let segs = self.segments();
-        let seg = segs.iter().rev().find(|s| s.start_time <= time).unwrap_or(&segs[0]);
+        let seg = segs
+            .iter()
+            .rev()
+            .find(|s| s.start_time <= time)
+            .unwrap_or(&segs[0]);
         let bars = (time - seg.start_time) / seg.bar_dur;
         // Guard against landing a hair below a bar line through rounding.
         let whole = (bars + 1e-9).floor();
         let beat = ((bars - whole) * seg.beats_per_bar as f64).max(0.0);
-        Position { bar: seg.start_bar + whole as i64, beat }
+        Position {
+            bar: seg.start_bar + whole as i64,
+            beat,
+        }
     }
 
     pub fn time_of(&self, pos: Position) -> f64 {
@@ -211,8 +274,15 @@ impl TempoMap {
         let segs = self.segments();
         let mut lines = Vec::new();
         for (i, seg) in segs.iter().enumerate() {
-            let seg_start = if i == 0 { f64::NEG_INFINITY } else { seg.start_time };
-            let seg_end = segs.get(i + 1).map(|n| n.start_time).unwrap_or(f64::INFINITY);
+            let seg_start = if i == 0 {
+                f64::NEG_INFINITY
+            } else {
+                seg.start_time
+            };
+            let seg_end = segs
+                .get(i + 1)
+                .map(|n| n.start_time)
+                .unwrap_or(f64::INFINITY);
             let lo = t0.max(seg_start);
             let hi = t1.min(seg_end);
             if lo > hi {
@@ -222,7 +292,9 @@ impl TempoMap {
             let bar_px = seg.bar_dur * px_per_second;
             let first_bar = seg.start_bar + ((lo - seg.start_time) / seg.bar_dur).floor() as i64;
             let last_bar = seg.start_bar + ((hi - seg.start_time) / seg.bar_dur).ceil() as i64;
-            let in_range = |t: f64| t >= lo - 1e-9 && t <= hi + 1e-9 && (t < seg_end - 1e-9 || seg_end.is_infinite());
+            let in_range = |t: f64| {
+                t >= lo - 1e-9 && t <= hi + 1e-9 && (t < seg_end - 1e-9 || seg_end.is_infinite())
+            };
 
             // Subdivisions per beat (0 = bars only).
             let subs: u32 = if beat_px / 4.0 >= min_px {
@@ -243,7 +315,11 @@ impl TempoMap {
                 while bar <= last_bar {
                     let t = seg.start_time + (bar - seg.start_bar) as f64 * seg.bar_dur;
                     if in_range(t) {
-                        lines.push(GridLine { time: t, kind: GridKind::Bar, bar });
+                        lines.push(GridLine {
+                            time: t,
+                            kind: GridKind::Bar,
+                            bar,
+                        });
                     }
                     bar += step;
                 }
@@ -276,10 +352,12 @@ impl TempoMap {
         let mut window = window;
         for _ in 0..12 {
             let lines = self.grid_lines(time - window, time + window, px_per_second, min_px);
-            if let Some(best) = lines
-                .iter()
-                .min_by(|a, b| (a.time - time).abs().partial_cmp(&(b.time - time).abs()).unwrap())
-            {
+            if let Some(best) = lines.iter().min_by(|a, b| {
+                (a.time - time)
+                    .abs()
+                    .partial_cmp(&(b.time - time).abs())
+                    .unwrap()
+            }) {
                 return best.time;
             }
             window *= 4.0;
@@ -290,7 +368,11 @@ impl TempoMap {
     /// Step in bars between bar-number labels so that they are at least `min_px` apart.
     pub fn label_step(&self, time: f64, px_per_second: f64, min_px: f64) -> i64 {
         let segs = self.segments();
-        let seg = segs.iter().rev().find(|s| s.start_time <= time).unwrap_or(&segs[0]);
+        let seg = segs
+            .iter()
+            .rev()
+            .find(|s| s.start_time <= time)
+            .unwrap_or(&segs[0]);
         let bar_px = seg.bar_dur * px_per_second;
         let mut step = 1i64;
         while bar_px * (step as f64) < min_px && step < 1 << 20 {
@@ -380,7 +462,11 @@ mod tests {
         assert_eq!(lines.len(), 5);
         // 1 px/s: bar = 2 px -> every 8 bars (16 px)
         let lines = m.grid_lines(0.0, 64.0, 1.0, 12.0);
-        assert!(lines.iter().all(|l| l.kind == GridKind::Bar && l.bar % 8 == 0));
+        assert!(
+            lines
+                .iter()
+                .all(|l| l.kind == GridKind::Bar && l.bar % 8 == 0)
+        );
         assert_eq!(lines.len(), 5);
     }
 

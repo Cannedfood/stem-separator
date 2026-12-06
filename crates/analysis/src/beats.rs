@@ -38,13 +38,21 @@ pub struct Beats {
 fn hz_to_mel(f: f64) -> f64 {
     // Slaney scale: linear below 1 kHz, logarithmic above.
     let f_sp = 200.0 / 3.0;
-    if f >= 1000.0 { 1000.0 / f_sp + (f / 1000.0).ln() / (6.4f64.ln() / 27.0) } else { f / f_sp }
+    if f >= 1000.0 {
+        1000.0 / f_sp + (f / 1000.0).ln() / (6.4f64.ln() / 27.0)
+    } else {
+        f / f_sp
+    }
 }
 
 fn mel_to_hz(m: f64) -> f64 {
     let f_sp = 200.0 / 3.0;
     let min_log_mel = 1000.0 / f_sp;
-    if m >= min_log_mel { 1000.0 * ((6.4f64.ln() / 27.0) * (m - min_log_mel)).exp() } else { m * f_sp }
+    if m >= min_log_mel {
+        1000.0 * ((6.4f64.ln() / 27.0) * (m - min_log_mel)).exp()
+    } else {
+        m * f_sp
+    }
 }
 
 /// Triangular mel filters as `torchaudio.functional.melscale_fbanks(norm=None, mel_scale="slaney")`
@@ -52,7 +60,9 @@ fn mel_to_hz(m: f64) -> f64 {
 fn mel_filters() -> Vec<(usize, Vec<f32>)> {
     let bins = NFFT / 2 + 1;
     let (m_lo, m_hi) = (hz_to_mel(F_MIN), hz_to_mel(F_MAX));
-    let points: Vec<f64> = (0..MELS + 2).map(|i| mel_to_hz(m_lo + (m_hi - m_lo) * i as f64 / (MELS + 1) as f64)).collect();
+    let points: Vec<f64> = (0..MELS + 2)
+        .map(|i| mel_to_hz(m_lo + (m_hi - m_lo) * i as f64 / (MELS + 1) as f64))
+        .collect();
     let nyquist = (SAMPLE_RATE / 2) as f64;
     (0..MELS)
         .map(|m| {
@@ -94,8 +104,9 @@ pub fn log_mel(audio: &[f32]) -> Vec<f32> {
         return Vec::new();
     }
     let fft = RealFftPlanner::<f32>::new().plan_fft_forward(NFFT);
-    let window: Vec<f32> =
-        (0..NFFT).map(|n| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * n as f32 / NFFT as f32).cos()).collect();
+    let window: Vec<f32> = (0..NFFT)
+        .map(|n| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * n as f32 / NFFT as f32).cos())
+        .collect();
     let filters = mel_filters();
     let frames = audio.len() / HOP + 1;
     let scale = 1.0 / (NFFT as f32).sqrt();
@@ -109,7 +120,8 @@ pub fn log_mel(audio: &[f32]) -> Vec<f32> {
         for n in 0..NFFT {
             buf[n] = audio[reflect(start + n as isize, audio.len())] * window[n];
         }
-        fft.process_with_scratch(&mut buf, &mut spec, &mut scratch).unwrap();
+        fft.process_with_scratch(&mut buf, &mut spec, &mut scratch)
+            .unwrap();
         for (m, c) in mag.iter_mut().zip(&spec) {
             *m = c.norm() * scale;
         }
@@ -124,8 +136,10 @@ pub fn log_mel(audio: &[f32]) -> Vec<f32> {
 /// Chunk start frames as `beat_this.inference.split_piece` picks them (may be negative).
 fn chunk_starts(frames: usize, chunk: usize) -> Vec<isize> {
     let stride = chunk - 2 * BORDER;
-    let mut starts: Vec<isize> =
-        (0..).map(|k| k as isize * stride as isize - BORDER as isize).take_while(|s| *s < frames as isize - BORDER as isize).collect();
+    let mut starts: Vec<isize> = (0..)
+        .map(|k| k as isize * stride as isize - BORDER as isize)
+        .take_while(|s| *s < frames as isize - BORDER as isize)
+        .collect();
     if starts.is_empty() {
         starts.push(-(BORDER as isize));
     }
@@ -150,13 +164,24 @@ impl BeatTracker {
         if manifest.sample_rate != SAMPLE_RATE || manifest.nfft != NFFT || manifest.hop != HOP {
             bail!("unexpected beat model parameters");
         }
-        let path = manifest.file_paths(models_dir).into_iter().next().ok_or_else(|| anyhow!("beat model has no file"))?;
-        Ok(Self { session: load_session(&path)?, chunk: manifest.segment_samples })
+        let path = manifest
+            .file_paths(models_dir)
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("beat model has no file"))?;
+        Ok(Self {
+            session: load_session(&path)?,
+            chunk: manifest.segment_samples,
+        })
     }
 
     /// Beat and downbeat logits per frame for a spectrogram from [`log_mel`].
     /// `progress` is called after every chunk; returning `false` cancels.
-    pub fn logits(&mut self, mel: &[f32], mut progress: impl FnMut(f32) -> bool) -> Result<(Vec<f32>, Vec<f32>)> {
+    pub fn logits(
+        &mut self,
+        mel: &[f32],
+        mut progress: impl FnMut(f32) -> bool,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
         let frames = mel.len() / MELS;
         let chunk = self.chunk;
         let starts = chunk_starts(frames, chunk);
@@ -168,7 +193,8 @@ impl BeatTracker {
                 let src = start + i as isize;
                 if src >= 0 && (src as usize) < frames {
                     let src = src as usize;
-                    input[i * MELS..(i + 1) * MELS].copy_from_slice(&mel[src * MELS..(src + 1) * MELS]);
+                    input[i * MELS..(i + 1) * MELS]
+                        .copy_from_slice(&mel[src * MELS..(src + 1) * MELS]);
                 }
             }
             let outputs = self
@@ -177,8 +203,12 @@ impl BeatTracker {
                     "spectrogram" => TensorRef::from_array_view(([1usize, chunk, MELS], &input[..])).map_err(|e| anyhow!("{e}"))?,
                 ])
                 .map_err(|e| anyhow!("beat inference failed: {e}"))?;
-            let (_, beat) = outputs["beat"].try_extract_tensor::<f32>().map_err(|e| anyhow!("{e}"))?;
-            let (_, down) = outputs["downbeat"].try_extract_tensor::<f32>().map_err(|e| anyhow!("{e}"))?;
+            let (_, beat) = outputs["beat"]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| anyhow!("{e}"))?;
+            let (_, down) = outputs["downbeat"]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| anyhow!("{e}"))?;
             if beat.len() != chunk || down.len() != chunk {
                 bail!("unexpected beat model output shape");
             }
@@ -217,7 +247,11 @@ fn peaks(logits: &[f32]) -> Vec<f64> {
     let mut frames: Vec<usize> = Vec::new();
     for i in 0..n {
         let v = logits[i];
-        if v > 0.0 && logits[i.saturating_sub(3)..(i + 4).min(n)].iter().all(|x| *x <= v) {
+        if v > 0.0
+            && logits[i.saturating_sub(3)..(i + 4).min(n)]
+                .iter()
+                .all(|x| *x <= v)
+        {
             frames.push(i);
         }
     }
@@ -245,14 +279,23 @@ fn peaks(logits: &[f32]) -> Vec<f64> {
 /// Turns frame logits into beat times; downbeats are moved onto the nearest beat.
 pub fn pick_beats(beat_logits: &[f32], downbeat_logits: &[f32]) -> Beats {
     let beats: Vec<f64> = peaks(beat_logits).into_iter().map(|f| f / FPS).collect();
-    let mut downbeats: Vec<f64> = peaks(downbeat_logits).into_iter().map(|f| f / FPS).collect();
+    let mut downbeats: Vec<f64> = peaks(downbeat_logits)
+        .into_iter()
+        .map(|f| f / FPS)
+        .collect();
     if !beats.is_empty() {
         for d in downbeats.iter_mut() {
             let i = beats.partition_point(|b| b < d);
             let after = beats.get(i).copied();
             let before = i.checked_sub(1).map(|j| beats[j]);
             *d = match (before, after) {
-                (Some(a), Some(b)) => if *d - a <= b - *d { a } else { b },
+                (Some(a), Some(b)) => {
+                    if *d - a <= b - *d {
+                        a
+                    } else {
+                        b
+                    }
+                }
                 (Some(a), None) => a,
                 (None, Some(b)) => b,
                 (None, None) => *d,
@@ -269,7 +312,14 @@ mod tests {
 
     fn read_f32(path: &Path) -> Option<Vec<f32>> {
         let bytes = std::fs::read(path).ok()?;
-        Some(bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
+        Some(
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect(),
+        )
     }
 
     fn models_dir() -> std::path::PathBuf {
@@ -297,9 +347,17 @@ mod tests {
         down[11] = 2.0; // snaps to the beat at frame 10
         down[108] = 2.0;
         let b = pick_beats(&beat, &down);
-        let frames: Vec<f64> = b.beats.iter().map(|t| (t * FPS * 10.0).round() / 10.0).collect();
+        let frames: Vec<f64> = b
+            .beats
+            .iter()
+            .map(|t| (t * FPS * 10.0).round() / 10.0)
+            .collect();
         assert_eq!(frames, [10.0, 60.5, 110.0, 160.0]);
-        let frames: Vec<f64> = b.downbeats.iter().map(|t| (t * FPS * 10.0).round() / 10.0).collect();
+        let frames: Vec<f64> = b
+            .downbeats
+            .iter()
+            .map(|t| (t * FPS * 10.0).round() / 10.0)
+            .collect();
         assert_eq!(frames, [10.0, 110.0]);
     }
 
@@ -307,14 +365,20 @@ mod tests {
     #[test]
     fn spectrogram_matches_the_python_reference() {
         let dir = models_dir().join("reference");
-        let (Some(audio), Some(reference)) = (read_f32(&dir.join("beat_this_audio.f32")), read_f32(&dir.join("beat_this_mel.f32")))
-        else {
+        let (Some(audio), Some(reference)) = (
+            read_f32(&dir.join("beat_this_audio.f32")),
+            read_f32(&dir.join("beat_this_mel.f32")),
+        ) else {
             eprintln!("skipped: no reference tensors");
             return;
         };
         let mel = log_mel(&audio);
         assert_eq!(mel.len(), reference.len());
-        let err = mel.iter().zip(&reference).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        let err = mel
+            .iter()
+            .zip(&reference)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
         assert!(err < 2e-3, "max abs err {err}");
     }
 
@@ -338,17 +402,37 @@ mod tests {
         let mut tracker = BeatTracker::load(&dir).unwrap();
         let (beat, down) = tracker.logits(&log_mel(&audio), |_| true).unwrap();
         assert_eq!(beat.len(), ref_beat.len());
-        let err = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
-        assert!(err(&beat, &ref_beat) < 0.05, "beat logits differ by {}", err(&beat, &ref_beat));
-        assert!(err(&down, &ref_down) < 0.05, "downbeat logits differ by {}", err(&down, &ref_down));
+        let err = |a: &[f32], b: &[f32]| {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0, f32::max)
+        };
+        assert!(
+            err(&beat, &ref_beat) < 0.05,
+            "beat logits differ by {}",
+            err(&beat, &ref_beat)
+        );
+        assert!(
+            err(&down, &ref_down) < 0.05,
+            "downbeat logits differ by {}",
+            err(&down, &ref_down)
+        );
 
         let found = pick_beats(&beat, &down);
         let period = 60.0 / 112.0;
         let expected = ((audio.len() as f64 / SAMPLE_RATE as f64 - 0.6) / period) as usize;
-        assert!(found.beats.len().abs_diff(expected) <= 3, "{} beats, expected about {expected}", found.beats.len());
+        assert!(
+            found.beats.len().abs_diff(expected) <= 3,
+            "{} beats, expected about {expected}",
+            found.beats.len()
+        );
         for b in &found.beats {
             let phase = ((b - 0.4) / period).rem_euclid(1.0);
-            assert!(phase.min(1.0 - phase) * period < 0.04, "beat at {b:.3} s is off the click");
+            assert!(
+                phase.min(1.0 - phase) * period < 0.04,
+                "beat at {b:.3} s is off the click"
+            );
         }
     }
 }

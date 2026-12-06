@@ -1,9 +1,15 @@
 //! Musical key from the overall pitch-class distribution (Krumhansl-Schmuckler).
 
-pub const NOTE_NAMES: [&str; 12] = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"];
+pub const NOTE_NAMES: [&str; 12] = [
+    "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B",
+];
 
-const MAJOR: [f32; 12] = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88];
-const MINOR: [f32; 12] = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17];
+const MAJOR: [f32; 12] = [
+    6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88,
+];
+const MINOR: [f32; 12] = [
+    6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17,
+];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Key {
@@ -16,7 +22,11 @@ pub struct Key {
 
 impl Key {
     pub fn name(&self) -> String {
-        format!("{} {}", NOTE_NAMES[self.tonic], if self.minor { "minor" } else { "major" })
+        format!(
+            "{} {}",
+            NOTE_NAMES[self.tonic],
+            if self.minor { "minor" } else { "major" }
+        )
     }
 }
 
@@ -31,7 +41,11 @@ fn correlation(a: &[f32; 12], b: &[f32; 12], shift: usize) -> f32 {
         da += x * x;
         db += y * y;
     }
-    if da <= 0.0 || db <= 0.0 { 0.0 } else { num / (da * db).sqrt() }
+    if da <= 0.0 || db <= 0.0 {
+        0.0
+    } else {
+        num / (da * db).sqrt()
+    }
 }
 
 /// `chroma` is the pitch-class energy summed over the whole song. `None` for silence.
@@ -46,7 +60,11 @@ pub fn detect_key(chroma: &[f32; 12]) -> Option<Key> {
     }
     scores.sort_by(|a, b| b.0.total_cmp(&a.0));
     let (best, tonic, minor) = scores[0];
-    Some(Key { tonic, minor, confidence: best - scores[1].0 })
+    Some(Key {
+        tonic,
+        minor,
+        confidence: best - scores[1].0,
+    })
 }
 
 #[cfg(test)]

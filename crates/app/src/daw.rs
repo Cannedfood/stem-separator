@@ -92,7 +92,11 @@ fn typing(window: &Window) -> bool {
 /// Attaches the song shortcuts to `el` (which needs the key context `Workspace`), so they
 /// work wherever the focus is in the main window, except while typing in a text field.
 pub fn bind_shortcuts(mut el: Div, daw: &Entity<DawView>) -> Div {
-    fn on<A: Action>(el: Div, daw: &Entity<DawView>, run: fn(&mut DawView, &mut Window, &mut Context<DawView>)) -> Div {
+    fn on<A: Action>(
+        el: Div,
+        daw: &Entity<DawView>,
+        run: fn(&mut DawView, &mut Window, &mut Context<DawView>),
+    ) -> Div {
         let daw = daw.clone();
         el.on_action(move |_: &A, window, cx| {
             if typing(window) {
@@ -173,12 +177,21 @@ fn stem_color(name: &str, index: usize) -> Hsla {
 
 /// A volume the way it is shown and typed: `+1.5`, `-12.0`, `-∞` at the bottom of the range.
 fn gain_text(db: f64) -> String {
-    if db <= MIN_GAIN_DB as f64 { "-∞".to_string() } else { format!("{db:+.1}") }
+    if db <= MIN_GAIN_DB as f64 {
+        "-∞".to_string()
+    } else {
+        format!("{db:+.1}")
+    }
 }
 
 /// Reads what `gain_text` writes, plus the usual variations (`3`, `-4,5 dB`, `-inf`).
 fn parse_gain(text: &str) -> Option<f64> {
-    let t = text.trim().to_lowercase().replace("db", "").replace(',', ".").replace('−', "-");
+    let t = text
+        .trim()
+        .to_lowercase()
+        .replace("db", "")
+        .replace(',', ".")
+        .replace('−', "-");
     let t = t.trim();
     if matches!(t, "-∞" | "-inf" | "-infinity" | "∞") {
         return Some(MIN_GAIN_DB as f64);
@@ -216,8 +229,16 @@ enum LoadState {
 
 enum Drag {
     /// Dragging out a time range, either as the selection or as a new section.
-    Range { anchor_x: f32, anchor_s: f64, moved: bool, new_section: bool },
-    SectionEdge { id: i64, start_edge: bool },
+    Range {
+        anchor_x: f32,
+        anchor_s: f64,
+        moved: bool,
+        new_section: bool,
+    },
+    SectionEdge {
+        id: i64,
+        start_edge: bool,
+    },
 }
 
 /// Everything a lane needs to paint itself; cloned into the canvas closures.
@@ -249,10 +270,16 @@ impl LanePaint {
         let x0 = self.x(0.0).clamp(0.0, w);
         let x1 = self.x(self.duration_s).clamp(0.0, w);
         if x0 > 0.0 {
-            window.paint_quad(fill(Bounds::new(bounds.origin, size(px(x0), h)), self.outside));
+            window.paint_quad(fill(
+                Bounds::new(bounds.origin, size(px(x0), h)),
+                self.outside,
+            ));
         }
         if x1 < w {
-            window.paint_quad(fill(Bounds::new(point(ox + px(x1), oy), size(px(w - x1), h)), self.outside));
+            window.paint_quad(fill(
+                Bounds::new(point(ox + px(x1), oy), size(px(w - x1), h)),
+                self.outside,
+            ));
         }
         if grid {
             for line in self.lines.iter() {
@@ -276,12 +303,18 @@ impl LanePaint {
         if let Some((a, b)) = self.selection {
             let (xa, xb) = (self.x(a).clamp(0.0, w), self.x(b).clamp(0.0, w));
             if xb > xa {
-                window.paint_quad(fill(Bounds::new(point(ox + px(xa), oy), size(px(xb - xa), h)), self.selection_color));
+                window.paint_quad(fill(
+                    Bounds::new(point(ox + px(xa), oy), size(px(xb - xa), h)),
+                    self.selection_color,
+                ));
             }
         }
         let xp = self.x(self.playhead_s);
         if xp >= 0.0 && xp <= w {
-            window.paint_quad(fill(Bounds::new(point(ox + px(xp.floor()), oy), size(px(1.5), h)), self.playhead_color));
+            window.paint_quad(fill(
+                Bounds::new(point(ox + px(xp.floor()), oy), size(px(1.5), h)),
+                self.playhead_color,
+            ));
         }
     }
 }
@@ -336,23 +369,36 @@ impl DawView {
         let bpm_input = cx.new(|cx| InputState::new(window, cx).placeholder("BPM"));
         let signature_input = cx.new(|cx| InputState::new(window, cx).placeholder("4/4"));
         let section_input = cx.new(|cx| InputState::new(window, cx).placeholder("Section name"));
-        let commit = |event: &InputEvent| matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur);
+        let commit =
+            |event: &InputEvent| matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur);
         let subs = vec![
-            cx.subscribe_in(&bpm_input, window, move |this, _, event: &InputEvent, _, cx| {
-                if commit(event) {
-                    this.commit_event_inputs(cx);
-                }
-            }),
-            cx.subscribe_in(&signature_input, window, move |this, _, event: &InputEvent, _, cx| {
-                if commit(event) {
-                    this.commit_event_inputs(cx);
-                }
-            }),
-            cx.subscribe_in(&section_input, window, move |this, _, event: &InputEvent, _, cx| {
-                if commit(event) {
-                    this.commit_section_name(cx);
-                }
-            }),
+            cx.subscribe_in(
+                &bpm_input,
+                window,
+                move |this, _, event: &InputEvent, _, cx| {
+                    if commit(event) {
+                        this.commit_event_inputs(cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &signature_input,
+                window,
+                move |this, _, event: &InputEvent, _, cx| {
+                    if commit(event) {
+                        this.commit_event_inputs(cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &section_input,
+                window,
+                move |this, _, event: &InputEvent, _, cx| {
+                    if commit(event) {
+                        this.commit_section_name(cx);
+                    }
+                },
+            ),
         ];
         Self {
             backend,
@@ -397,7 +443,13 @@ impl DawView {
     }
 
     /// Opens a song showing the stems made with `model` (`None`: the most recent ones).
-    fn open(&mut self, track_id: i64, model: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    fn open(
+        &mut self,
+        track_id: i64,
+        model: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let t = &self.backend.transport;
         t.pause();
         t.load(None);
@@ -430,7 +482,14 @@ impl DawView {
         self.separated_models = store.separated_models(track_id).unwrap_or_default();
         self.model = model
             .or_else(|| self.separated_models.first().cloned())
-            .unwrap_or_else(|| self.backend.settings.borrow().separation.default_model.clone());
+            .unwrap_or_else(|| {
+                self.backend
+                    .settings
+                    .borrow()
+                    .separation
+                    .default_model
+                    .clone()
+            });
 
         let separation = match store.separation(track_id, Some(&self.model)) {
             Ok(Some(s)) => s,
@@ -478,7 +537,9 @@ impl DawView {
             // Follow the loader: growing waveforms, the loaded part, and its end or failure.
             let Some(load) = load else { return };
             loop {
-                cx.background_executor().timer(std::time::Duration::from_millis(40)).await;
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(40))
+                    .await;
                 let done = load.is_done();
                 let current = this
                     .update(cx, |this, cx| {
@@ -507,7 +568,10 @@ impl DawView {
     }
 
     /// Shows a song whose audio is still arriving: mixer, waveforms as far as known, playable.
-    fn show_loading_song(&mut self, separation: &stemsep_core::store::Separation, load: &Arc<loader::SongLoad>,
+    fn show_loading_song(
+        &mut self,
+        separation: &stemsep_core::store::Separation,
+        load: &Arc<loader::SongLoad>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -525,32 +589,43 @@ impl DawView {
                         .step(0.5)
                         .default_value((stem.gain_db as f32).clamp(MIN_GAIN_DB, MAX_GAIN_DB))
                 });
-                let gain_input = cx.new(|cx| InputState::new(window, cx).default_value(gain_text(stem.gain_db)));
-                self.stem_subscriptions.push(cx.subscribe_in(&slider, window, move |this, _, event: &SliderEvent, window, cx| {
-                    let (value, release) = match event {
-                        SliderEvent::Change(v) => (v.start(), false),
-                        SliderEvent::Release(v) => (v.start(), true),
-                    };
-                    if let Some(stem) = this.stems.get_mut(i) {
-                        stem.gain_db = value as f64;
-                        stem.gain_input.update(cx, |input, cx| input.set_value(gain_text(value as f64), window, cx));
-                    }
-                    this.apply_mix(release.then_some(i));
-                    cx.notify();
-                }));
-                self.stem_subscriptions.push(cx.subscribe_in(&gain_input, window, move |this, input, event: &InputEvent, window, cx| {
-                    let enter = matches!(event, InputEvent::PressEnter { .. });
-                    if !enter && !matches!(event, InputEvent::Blur) {
-                        return;
-                    }
-                    // Anything that is not a number puts the current value back.
-                    let typed = parse_gain(&input.read(cx).value());
-                    let current = this.stems.get(i).map(|s| s.gain_db).unwrap_or(0.0);
-                    this.set_gain(i, typed.unwrap_or(current), window, cx);
-                    if enter {
-                        this.focus.focus(window, cx); // back to the transport shortcuts
-                    }
-                }));
+                let gain_input =
+                    cx.new(|cx| InputState::new(window, cx).default_value(gain_text(stem.gain_db)));
+                self.stem_subscriptions.push(cx.subscribe_in(
+                    &slider,
+                    window,
+                    move |this, _, event: &SliderEvent, window, cx| {
+                        let (value, release) = match event {
+                            SliderEvent::Change(v) => (v.start(), false),
+                            SliderEvent::Release(v) => (v.start(), true),
+                        };
+                        if let Some(stem) = this.stems.get_mut(i) {
+                            stem.gain_db = value as f64;
+                            stem.gain_input.update(cx, |input, cx| {
+                                input.set_value(gain_text(value as f64), window, cx)
+                            });
+                        }
+                        this.apply_mix(release.then_some(i));
+                        cx.notify();
+                    },
+                ));
+                self.stem_subscriptions.push(cx.subscribe_in(
+                    &gain_input,
+                    window,
+                    move |this, input, event: &InputEvent, window, cx| {
+                        let enter = matches!(event, InputEvent::PressEnter { .. });
+                        if !enter && !matches!(event, InputEvent::Blur) {
+                            return;
+                        }
+                        // Anything that is not a number puts the current value back.
+                        let typed = parse_gain(&input.read(cx).value());
+                        let current = this.stems.get(i).map(|s| s.gain_db).unwrap_or(0.0);
+                        this.set_gain(i, typed.unwrap_or(current), window, cx);
+                        if enter {
+                            this.focus.focus(window, cx); // back to the transport shortcuts
+                        }
+                    },
+                ));
                 StemUi {
                     id: stem.id,
                     name: stem.name.clone(),
@@ -597,7 +672,13 @@ impl DawView {
         self.chords = store.chords(track.id).unwrap_or_default();
         let activity = store.stem_activity(track.id).unwrap_or_default();
         for stem in &mut self.stems {
-            stem.active = Rc::new(activity.iter().filter(|a| a.stem == stem.name).map(|a| (a.start_s, a.end_s)).collect());
+            stem.active = Rc::new(
+                activity
+                    .iter()
+                    .filter(|a| a.stem == stem.name)
+                    .map(|a| (a.start_s, a.end_s))
+                    .collect(),
+            );
         }
     }
 
@@ -606,7 +687,14 @@ impl DawView {
     fn analyze_if_new(&mut self) {
         let Some(track) = &self.track else { return };
         let auto = self.backend.settings.borrow().analysis.auto;
-        if auto && self.analysis.is_none() && self.backend.jobs.find(&Backend::analysis_key(track.id)).is_none() {
+        if auto
+            && self.analysis.is_none()
+            && self
+                .backend
+                .jobs
+                .find(&Backend::analysis_key(track.id))
+                .is_none()
+        {
             self.backend.analyze(track.id, &track.title, false);
         }
     }
@@ -628,12 +716,23 @@ impl DawView {
         }
         let Some(track) = &self.track else { return };
         let id = track.id;
-        let status = self.backend.jobs.find(&Backend::separation_key(id)).map(|j| j.status);
-        let waiting = self.reload_on_done || matches!(self.state, LoadState::NoStems | LoadState::Error(_));
+        let status = self
+            .backend
+            .jobs
+            .find(&Backend::separation_key(id))
+            .map(|j| j.status);
+        let waiting =
+            self.reload_on_done || matches!(self.state, LoadState::NoStems | LoadState::Error(_));
         match status {
             Some(JobStatus::Done) if waiting => {
                 self.reload_on_done = false;
-                let has_stems = self.backend.store.separation(id, Some(&self.model)).ok().flatten().is_some();
+                let has_stems = self
+                    .backend
+                    .store
+                    .separation(id, Some(&self.model))
+                    .ok()
+                    .flatten()
+                    .is_some();
                 if has_stems {
                     self.open(id, Some(self.model.clone()), window, cx);
                 }
@@ -654,7 +753,9 @@ impl DawView {
 
     /// Separates the open song with `model`, switching the view to that model first.
     fn separate_with(&mut self, model: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.track.as_ref().map(|t| t.id) else { return };
+        let Some(id) = self.track.as_ref().map(|t| t.id) else {
+            return;
+        };
         if self.model != model {
             self.open(id, Some(model.to_string()), window, cx);
         }
@@ -668,7 +769,9 @@ impl DawView {
         let title = format!("Song data · {}", track.title);
         let view = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _, cx| {
-            let body = view.upgrade().map(|v| v.read(cx).stems_dialog_body(view.clone(), cx));
+            let body = view
+                .upgrade()
+                .map(|v| v.read(cx).stems_dialog_body(view.clone(), cx));
             dialog.title(title.clone()).w(px(620.0)).children(body)
         });
     }
@@ -676,7 +779,10 @@ impl DawView {
     fn stems_dialog_body(&self, view: WeakEntity<Self>, cx: &App) -> AnyElement {
         let theme = cx.theme();
         let (border, muted_fg, danger) = (theme.border, theme.muted_foreground, theme.danger);
-        let job = self.track.as_ref().and_then(|t| self.backend.jobs.find(&Backend::separation_key(t.id)));
+        let job = self
+            .track
+            .as_ref()
+            .and_then(|t| self.backend.jobs.find(&Backend::separation_key(t.id)));
         let busy = job.as_ref().is_some_and(|j| j.is_active());
 
         let mut rows = div().v_flex().border_1().border_color(border).rounded_md();
@@ -689,10 +795,15 @@ impl DawView {
                 Some(j) if j.status == JobStatus::Queued => ("Queued".to_string(), muted_fg),
                 Some(j) if j.status == JobStatus::Running => {
                     let pct = j.fraction().unwrap_or(0.0) * 100.0;
-                    let eta = j.eta.map(|e| format!(" · {}", format_eta(e))).unwrap_or_default();
+                    let eta = j
+                        .eta
+                        .map(|e| format!(" · {}", format_eta(e)))
+                        .unwrap_or_default();
                     (format!("Separating… {pct:.0}%{eta}"), muted_fg)
                 }
-                Some(j) if j.status == JobStatus::Failed && !self.reload_on_done => ("Failed".to_string(), danger),
+                Some(j) if j.status == JobStatus::Failed && !self.reload_on_done => {
+                    ("Failed".to_string(), danger)
+                }
                 _ if current && has_stems => ("Showing".to_string(), muted_fg),
                 _ if has_stems => ("Separated".to_string(), muted_fg),
                 _ => ("Not separated".to_string(), muted_fg),
@@ -700,24 +811,33 @@ impl DawView {
 
             let show = (has_stems && !current).then(|| {
                 let view = view.clone();
-                Button::new(("stems-show", i)).small().label("Show").disabled(busy).on_click(move |_, window, cx| {
-                    view.update(cx, |this, cx| {
-                        if let Some(id) = this.track.as_ref().map(|t| t.id) {
-                            this.open(id, Some(name.to_string()), window, cx);
-                        }
+                Button::new(("stems-show", i))
+                    .small()
+                    .label("Show")
+                    .disabled(busy)
+                    .on_click(move |_, window, cx| {
+                        view.update(cx, |this, cx| {
+                            if let Some(id) = this.track.as_ref().map(|t| t.id) {
+                                this.open(id, Some(name.to_string()), window, cx);
+                            }
+                        })
+                        .ok();
+                        window.close_dialog(cx);
                     })
-                    .ok();
-                    window.close_dialog(cx);
-                })
             });
             let separate = {
                 let view = view.clone();
                 let b = Button::new(("stems-separate", i))
                     .small()
-                    .label(if has_stems { "Separate again" } else { "Separate" })
+                    .label(if has_stems {
+                        "Separate again"
+                    } else {
+                        "Separate"
+                    })
                     .disabled(busy)
                     .on_click(move |_, window, cx| {
-                        view.update(cx, |this, cx| this.separate_with(name, window, cx)).ok();
+                        view.update(cx, |this, cx| this.separate_with(name, window, cx))
+                            .ok();
                     });
                 if has_stems { b } else { b.primary() }
             };
@@ -744,14 +864,25 @@ impl DawView {
         }
 
         // ---- analysis ----
-        let analysis_job = self.track.as_ref().and_then(|t| self.backend.jobs.find(&Backend::analysis_key(t.id)));
+        let analysis_job = self
+            .track
+            .as_ref()
+            .and_then(|t| self.backend.jobs.find(&Backend::analysis_key(t.id)));
         let analysing = analysis_job.as_ref().is_some_and(|j| j.is_active());
         let facts = self.analysis_facts();
         let (analysis_status, analysis_color) = match &analysis_job {
-            Some(j) if analysing => {
-                (format!("Analysing…{}", j.fraction().map(|f| format!(" {:.0}%", f * 100.0)).unwrap_or_default()), muted_fg)
+            Some(j) if analysing => (
+                format!(
+                    "Analysing…{}",
+                    j.fraction()
+                        .map(|f| format!(" {:.0}%", f * 100.0))
+                        .unwrap_or_default()
+                ),
+                muted_fg,
+            ),
+            Some(j) if j.status == JobStatus::Failed => {
+                ("The last analysis failed".to_string(), danger)
             }
-            Some(j) if j.status == JobStatus::Failed => ("The last analysis failed".to_string(), danger),
             _ if self.analysis.is_some() => ("Analysed".to_string(), muted_fg),
             _ => ("Not analysed yet".to_string(), muted_fg),
         };
@@ -837,10 +968,14 @@ impl DawView {
     /// Sets a stem's volume from outside the slider (typed value, reset) and saves it.
     fn set_gain(&mut self, i: usize, db: f64, window: &mut Window, cx: &mut Context<Self>) {
         let db = db.clamp(MIN_GAIN_DB as f64, MAX_GAIN_DB as f64);
-        let Some(stem) = self.stems.get_mut(i) else { return };
+        let Some(stem) = self.stems.get_mut(i) else {
+            return;
+        };
         stem.gain_db = db;
-        stem.slider.update(cx, |slider, cx| slider.set_value(db as f32, window, cx));
-        stem.gain_input.update(cx, |input, cx| input.set_value(gain_text(db), window, cx));
+        stem.slider
+            .update(cx, |slider, cx| slider.set_value(db as f32, window, cx));
+        stem.gain_input
+            .update(cx, |input, cx| input.set_value(gain_text(db), window, cx));
         self.apply_mix(Some(i));
         cx.notify();
     }
@@ -849,7 +984,17 @@ impl DawView {
         let states: Vec<(f64, bool, bool)> = self
             .stems
             .iter()
-            .map(|s| (if s.gain_db <= MIN_GAIN_DB as f64 { f64::NEG_INFINITY } else { s.gain_db }, s.muted, s.soloed))
+            .map(|s| {
+                (
+                    if s.gain_db <= MIN_GAIN_DB as f64 {
+                        f64::NEG_INFINITY
+                    } else {
+                        s.gain_db
+                    },
+                    s.muted,
+                    s.soloed,
+                )
+            })
             .collect();
         for (i, g) in effective_gains(&states).into_iter().enumerate() {
             self.backend.transport.set_gain(i, g);
@@ -857,7 +1002,10 @@ impl DawView {
         if let Some(which) = persist {
             for (i, s) in self.stems.iter().enumerate() {
                 if (which == usize::MAX || which == i)
-                    && let Err(e) = self.backend.store.update_stem_mix(s.id, s.gain_db, s.muted, s.soloed)
+                    && let Err(e) = self
+                        .backend
+                        .store
+                        .update_stem_mix(s.id, s.gain_db, s.muted, s.soloed)
                 {
                     eprintln!("could not save mixer state: {e:#}");
                 }
@@ -887,7 +1035,11 @@ impl DawView {
     }
 
     fn snapped(&self, t: f64, modifiers: &Modifiers) -> f64 {
-        let t = if modifiers.shift { t } else { self.tempo.snap(t, self.pps, MIN_GRID_PX) };
+        let t = if modifiers.shift {
+            t
+        } else {
+            self.tempo.snap(t, self.pps, MIN_GRID_PX)
+        };
         t.clamp(0.0, self.duration_s.max(0.0))
     }
 
@@ -924,7 +1076,11 @@ impl DawView {
             return;
         }
         let t = &self.backend.transport;
-        if t.is_playing() { t.pause() } else { t.play() }
+        if t.is_playing() {
+            t.pause()
+        } else {
+            t.play()
+        }
         cx.notify();
     }
 
@@ -939,8 +1095,14 @@ impl DawView {
 
     /// Flips mute (or solo) of stem `i`; does nothing if the song has fewer stems.
     fn toggle_stem(&mut self, i: usize, solo: bool, cx: &mut Context<Self>) {
-        let Some(stem) = self.stems.get_mut(i) else { return };
-        if solo { stem.soloed = !stem.soloed } else { stem.muted = !stem.muted }
+        let Some(stem) = self.stems.get_mut(i) else {
+            return;
+        };
+        if solo {
+            stem.soloed = !stem.soloed
+        } else {
+            stem.muted = !stem.muted
+        }
         self.apply_mix(Some(i));
         cx.notify();
     }
@@ -969,17 +1131,31 @@ impl DawView {
         self.selected_section = None;
         let bpm = self.tempo.tempo_at_bar(bar as i64);
         let sig = self.tempo.signature_at_bar(bar as i64);
-        let bpm_text = if bpm.fract() == 0.0 { format!("{bpm:.0}") } else { format!("{bpm:.2}") };
-        self.bpm_input.update(cx, |input, cx| input.set_value(bpm_text, window, cx));
-        self.signature_input
-            .update(cx, |input, cx| input.set_value(format!("{}/{}", sig.numerator, sig.denominator), window, cx));
+        let bpm_text = if bpm.fract() == 0.0 {
+            format!("{bpm:.0}")
+        } else {
+            format!("{bpm:.2}")
+        };
+        self.bpm_input
+            .update(cx, |input, cx| input.set_value(bpm_text, window, cx));
+        self.signature_input.update(cx, |input, cx| {
+            input.set_value(format!("{}/{}", sig.numerator, sig.denominator), window, cx)
+        });
         cx.notify();
     }
 
     fn commit_event_inputs(&mut self, cx: &mut Context<Self>) {
-        let Some(bar) = self.selected_event_bar else { return };
+        let Some(bar) = self.selected_event_bar else {
+            return;
+        };
         let mut changed = false;
-        if let Ok(bpm) = self.bpm_input.read(cx).value().trim().replace(',', ".").parse::<f64>()
+        if let Ok(bpm) = self
+            .bpm_input
+            .read(cx)
+            .value()
+            .trim()
+            .replace(',', ".")
+            .parse::<f64>()
             && bpm > 0.0
             && (bpm - self.tempo.tempo_at_bar(bar as i64)).abs() > 1e-9
         {
@@ -1007,7 +1183,8 @@ impl DawView {
     fn add_event_at(&mut self, t: f64, window: &mut Window, cx: &mut Context<Self>) {
         let bar = self.tempo.nearest_bar(t);
         if !self.tempo.event_bars().contains(&bar) {
-            self.tempo.set_tempo(bar, self.tempo.tempo_at_bar(bar as i64));
+            self.tempo
+                .set_tempo(bar, self.tempo.tempo_at_bar(bar as i64));
             self.save_tempo();
         }
         self.select_event(bar, window, cx);
@@ -1022,7 +1199,8 @@ impl DawView {
     }
 
     fn set_downbeat_at_playhead(&mut self, cx: &mut Context<Self>) {
-        self.tempo.set_first_downbeat(self.backend.transport.position_s());
+        self.tempo
+            .set_first_downbeat(self.backend.transport.position_s());
         self.save_tempo();
         cx.notify();
     }
@@ -1030,16 +1208,22 @@ impl DawView {
     // ---- sections -------------------------------------------------------------------------
 
     fn select_section(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(section) = self.sections.iter().find(|s| s.id == id).cloned() else { return };
+        let Some(section) = self.sections.iter().find(|s| s.id == id).cloned() else {
+            return;
+        };
         self.selected_section = Some(id);
         self.selected_event_bar = None;
         self.set_selection(Some((section.start_s, section.end_s)));
-        self.section_input.update(cx, |input, cx| input.set_value(section.name.clone(), window, cx));
+        self.section_input.update(cx, |input, cx| {
+            input.set_value(section.name.clone(), window, cx)
+        });
         cx.notify();
     }
 
     fn commit_section_name(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.selected_section else { return };
+        let Some(id) = self.selected_section else {
+            return;
+        };
         let name = self.section_input.read(cx).value().trim().to_string();
         if let Some(section) = self.sections.iter_mut().find(|s| s.id == id)
             && !name.is_empty()
@@ -1053,15 +1237,26 @@ impl DawView {
         }
     }
 
-    fn create_section(&mut self, start: f64, end: f64, window: &mut Window, cx: &mut Context<Self>) {
+    fn create_section(
+        &mut self,
+        start: f64,
+        end: f64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(track) = &self.track else { return };
         let n = self.sections.len();
         let name = format!("Section {}", n + 1);
-        match self.backend.store.insert_section(track.id, &name, start, end, n as u32) {
+        match self
+            .backend
+            .store
+            .insert_section(track.id, &name, start, end, n as u32)
+        {
             Ok(section) => {
                 let id = section.id;
                 self.sections.push(section);
-                self.sections.sort_by(|a, b| a.start_s.total_cmp(&b.start_s));
+                self.sections
+                    .sort_by(|a, b| a.start_s.total_cmp(&b.start_s));
                 self.select_section(id, window, cx);
             }
             Err(e) => eprintln!("could not create section: {e:#}"),
@@ -1081,25 +1276,50 @@ impl DawView {
 
     // ---- mouse ----------------------------------------------------------------------------
 
-    fn begin_range_drag(&mut self, event: &MouseDownEvent, new_section: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn begin_range_drag(
+        &mut self,
+        event: &MouseDownEvent,
+        new_section: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.focus.focus(window, cx);
         let x = self.lane_x(event.position);
-        self.drag = Some(Drag::Range { anchor_x: x, anchor_s: self.snapped(self.time_at(x), &event.modifiers), moved: false, new_section });
+        self.drag = Some(Drag::Range {
+            anchor_x: x,
+            anchor_s: self.snapped(self.time_at(x), &event.modifiers),
+            moved: false,
+            new_section,
+        });
     }
 
-    fn on_section_mouse_down(&mut self, id: i64, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_section_mouse_down(
+        &mut self,
+        id: i64,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         cx.stop_propagation();
         self.focus.focus(window, cx);
-        let Some(section) = self.sections.iter().find(|s| s.id == id) else { return };
+        let Some(section) = self.sections.iter().find(|s| s.id == id) else {
+            return;
+        };
         let x = self.lane_x(event.position);
         let xs = ((section.start_s - self.scroll_s) * self.pps) as f32;
         let xe = ((section.end_s - self.scroll_s) * self.pps) as f32;
         let wide_enough = xe - xs > EDGE_GRAB_PX * 3.0;
         self.select_section(id, window, cx);
         if wide_enough && (x - xs).abs() <= EDGE_GRAB_PX {
-            self.drag = Some(Drag::SectionEdge { id, start_edge: true });
+            self.drag = Some(Drag::SectionEdge {
+                id,
+                start_edge: true,
+            });
         } else if wide_enough && (x - xe).abs() <= EDGE_GRAB_PX {
-            self.drag = Some(Drag::SectionEdge { id, start_edge: false });
+            self.drag = Some(Drag::SectionEdge {
+                id,
+                start_edge: false,
+            });
         }
     }
 
@@ -1115,7 +1335,12 @@ impl DawView {
         let x = self.lane_x(event.position);
         let t = self.snapped(self.time_at(x), &event.modifiers);
         match self.drag.as_mut() {
-            Some(Drag::Range { anchor_x, anchor_s, moved, .. }) => {
+            Some(Drag::Range {
+                anchor_x,
+                anchor_s,
+                moved,
+                ..
+            }) => {
                 if !*moved && (x - *anchor_x).abs() < 4.0 {
                     return;
                 }
@@ -1142,19 +1367,29 @@ impl DawView {
 
     fn on_mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         match self.drag.take() {
-            Some(Drag::Range { moved: false, new_section, .. }) => {
+            Some(Drag::Range {
+                moved: false,
+                new_section,
+                ..
+            }) => {
                 if new_section {
                     // Click on empty section lane: deselect.
                     self.selected_section = None;
                 } else {
                     // Plain click: move the playhead, drop the selection.
-                    let t = self.time_at(self.lane_x(event.position)).clamp(0.0, self.duration_s);
+                    let t = self
+                        .time_at(self.lane_x(event.position))
+                        .clamp(0.0, self.duration_s);
                     self.selected_section = None;
                     self.set_selection(None);
                     self.backend.transport.seek(t);
                 }
             }
-            Some(Drag::Range { moved: true, new_section, .. }) => {
+            Some(Drag::Range {
+                moved: true,
+                new_section,
+                ..
+            }) => {
                 let range = self.selection.filter(|(a, b)| b - a > 0.02);
                 if new_section {
                     self.set_selection(None);
@@ -1173,7 +1408,8 @@ impl DawView {
                     let range = (section.start_s, section.end_s);
                     self.set_selection(Some(range));
                 }
-                self.sections.sort_by(|a, b| a.start_s.total_cmp(&b.start_s));
+                self.sections
+                    .sort_by(|a, b| a.start_s.total_cmp(&b.start_s));
             }
             None => return,
         }
@@ -1199,7 +1435,12 @@ impl DawView {
     fn lane_paint(&self, cx: &App) -> LanePaint {
         let theme = cx.theme();
         let visible = self.lane_width() as f64 / self.pps;
-        let lines = self.tempo.grid_lines(self.scroll_s, self.scroll_s + visible, self.pps, MIN_GRID_PX);
+        let lines = self.tempo.grid_lines(
+            self.scroll_s,
+            self.scroll_s + visible,
+            self.pps,
+            MIN_GRID_PX,
+        );
         LanePaint {
             lines: Rc::new(lines),
             scroll_s: self.scroll_s,
@@ -1233,7 +1474,11 @@ impl DawView {
     fn render_ruler(&self, paint: &LanePaint, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (muted_fg, border) = (theme.muted_foreground, theme.border);
-        let step = self.tempo.label_step(self.scroll_s.max(self.tempo.first_downbeat_s()), self.pps, MIN_LABEL_PX);
+        let step = self.tempo.label_step(
+            self.scroll_s.max(self.tempo.first_downbeat_s()),
+            self.pps,
+            MIN_LABEL_PX,
+        );
         let labels: Vec<_> = paint
             .lines
             .iter()
@@ -1263,11 +1508,19 @@ impl DawView {
                     .border_b_1()
                     .border_color(border)
                     .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, w, cx| this.begin_range_drag(e, false, w, cx)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, e: &MouseDownEvent, w, cx| {
+                            this.begin_range_drag(e, false, w, cx)
+                        }),
+                    )
                     .child(
-                        canvas(move |bounds, _, _| bounds_cell.set(bounds), move |bounds, _, window, _| p.paint(bounds, window, true, true))
-                            .absolute()
-                            .size_full(),
+                        canvas(
+                            move |bounds, _, _| bounds_cell.set(bounds),
+                            move |bounds, _, window, _| p.paint(bounds, window, true, true),
+                        )
+                        .absolute()
+                        .size_full(),
                     )
                     .children(labels),
             )
@@ -1275,8 +1528,13 @@ impl DawView {
 
     fn render_tempo_lane(&self, paint: &LanePaint, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (border, fg, secondary, primary, primary_fg) =
-            (theme.border, theme.foreground, theme.secondary, theme.primary, theme.primary_foreground);
+        let (border, fg, secondary, primary, primary_fg) = (
+            theme.border,
+            theme.foreground,
+            theme.secondary,
+            theme.primary,
+            theme.primary_foreground,
+        );
         let width = self.lane_width();
         let markers: Vec<_> = self
             .tempo
@@ -1289,7 +1547,11 @@ impl DawView {
                 }
                 let mut parts = Vec::new();
                 if let Some(e) = self.tempo.tempos().iter().find(|e| e.bar == bar) {
-                    parts.push(if e.bpm.fract() == 0.0 { format!("{:.0}", e.bpm) } else { format!("{:.1}", e.bpm) });
+                    parts.push(if e.bpm.fract() == 0.0 {
+                        format!("{:.0}", e.bpm)
+                    } else {
+                        format!("{:.1}", e.bpm)
+                    });
                 }
                 if let Some(e) = self.tempo.signatures().iter().find(|e| e.bar == bar) {
                     parts.push(format!("{}/{}", e.numerator, e.denominator));
@@ -1345,7 +1607,14 @@ impl DawView {
                             }
                         }),
                     )
-                    .child(canvas(|_, _, _| {}, move |bounds, _, window, _| p.paint(bounds, window, false, false)).absolute().size_full())
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| p.paint(bounds, window, false, false),
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
                     .children(markers),
             )
     }
@@ -1386,7 +1655,9 @@ impl DawView {
                         .cursor_pointer()
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, e: &MouseDownEvent, window, cx| this.on_section_mouse_down(id, e, window, cx)),
+                            cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                                this.on_section_mouse_down(id, e, window, cx)
+                            }),
                         )
                         .child(div().truncate().child(s.name.clone())),
                 )
@@ -1405,8 +1676,20 @@ impl DawView {
                     .overflow_hidden()
                     .border_b_1()
                     .border_color(border)
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, w, cx| this.begin_range_drag(e, true, w, cx)))
-                    .child(canvas(|_, _, _| {}, move |bounds, _, window, _| p.paint(bounds, window, false, false)).absolute().size_full())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, e: &MouseDownEvent, w, cx| {
+                            this.begin_range_drag(e, true, w, cx)
+                        }),
+                    )
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| p.paint(bounds, window, false, false),
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
                     .children(blocks),
             )
     }
@@ -1428,7 +1711,13 @@ impl DawView {
                 // a row of tiny boxes.
                 if x1 - x0 < MIN_CHORD_LABEL_PX {
                     return Some(
-                        div().absolute().left(px(x0)).bottom(px(4.0)).w(px(x1 - x0)).h(px(4.0)).bg(color.opacity(0.45)),
+                        div()
+                            .absolute()
+                            .left(px(x0))
+                            .bottom(px(4.0))
+                            .w(px(x1 - x0))
+                            .h(px(4.0))
+                            .bg(color.opacity(0.45)),
                     );
                 }
                 let block = div()
@@ -1460,25 +1749,53 @@ impl DawView {
                     .overflow_hidden()
                     .border_b_1()
                     .border_color(border)
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, w, cx| this.begin_range_drag(e, false, w, cx)))
-                    .child(canvas(|_, _, _| {}, move |bounds, _, window, _| p.paint(bounds, window, false, false)).absolute().size_full())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, e: &MouseDownEvent, w, cx| {
+                            this.begin_range_drag(e, false, w, cx)
+                        }),
+                    )
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| p.paint(bounds, window, false, false),
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
                     .children(blocks),
             )
     }
 
     /// What the analysis found about the open song, as label and value.
     fn analysis_facts(&self) -> Vec<(&'static str, String)> {
-        let Some(a) = &self.analysis else { return Vec::new() };
+        let Some(a) = &self.analysis else {
+            return Vec::new();
+        };
         let mut out = Vec::new();
         if !a.key.is_empty() {
             // A weak lead over the runner-up is shown as a guess.
-            out.push(("Key", if a.key_confidence < 0.1 { format!("{}?", a.key) } else { a.key.clone() }));
+            out.push((
+                "Key",
+                if a.key_confidence < 0.1 {
+                    format!("{}?", a.key)
+                } else {
+                    a.key.clone()
+                },
+            ));
         }
         if a.tuning_cents.abs() >= 10.0 {
             out.push(("Tuning", format!("{:+.0} cents", a.tuning_cents)));
         }
         if let Some(bpm) = a.bpm {
-            out.push(("Detected tempo", if bpm.fract() == 0.0 { format!("{bpm:.0} BPM") } else { format!("{bpm:.1} BPM") }));
+            out.push((
+                "Detected tempo",
+                if bpm.fract() == 0.0 {
+                    format!("{bpm:.0} BPM")
+                } else {
+                    format!("{bpm:.1} BPM")
+                },
+            ));
         }
         if let Some(lufs) = a.loudness_lufs {
             out.push(("Loudness", format!("{lufs:.1} LUFS")));
@@ -1490,17 +1807,30 @@ impl DawView {
         out
     }
 
-    fn render_track(&self, i: usize, paint: &LanePaint, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_track(
+        &self,
+        i: usize,
+        paint: &LanePaint,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme();
         let (border, muted_fg, bg) = (theme.border, theme.muted_foreground, theme.background);
         let stem = &self.stems[i];
         let audible = self.is_audible(i);
-        let color = if audible { stem.color } else { stem.color.opacity(0.3) };
+        let color = if audible {
+            stem.color
+        } else {
+            stem.color.opacity(0.3)
+        };
         let peaks = stem.peaks.clone();
         // Peaks count frames at the rate of the stem file, which need not be the engine's.
         let rate = peaks.sample_rate.max(1) as f64;
         // While loading: where this stem's audio ends so far, in seconds.
-        let loaded_s = self.loading.as_ref().filter(|l| i < l.stem_count()).map(|l| l.loaded_frames(i) as f64 / l.song.sample_rate as f64);
+        let loaded_s = self
+            .loading
+            .as_ref()
+            .filter(|l| i < l.stem_count())
+            .map(|l| l.loaded_frames(i) as f64 / l.song.sample_rate as f64);
         let active = stem.active.clone();
         let p = paint.clone();
 
@@ -1520,26 +1850,43 @@ impl DawView {
                     .h_flex()
                     .gap_2()
                     .child(div().size(px(10.0)).rounded_full().bg(stem.color))
-                    .child(div().flex_1().min_w_0().truncate().text_sm().child(capitalize(&stem.name)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .child(capitalize(&stem.name)),
+                    )
                     .child({
-                        let b = Button::new(("mute", i)).xsmall().label("M").tooltip(format!("Mute ({})", i + 1));
-                        (if stem.muted { b.warning() } else { b }).on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(s) = this.stems.get_mut(i) {
-                                s.muted = !s.muted;
-                            }
-                            this.apply_mix(Some(i));
-                            cx.notify();
-                        }))
+                        let b = Button::new(("mute", i))
+                            .xsmall()
+                            .label("M")
+                            .tooltip(format!("Mute ({})", i + 1));
+                        (if stem.muted { b.warning() } else { b }).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                if let Some(s) = this.stems.get_mut(i) {
+                                    s.muted = !s.muted;
+                                }
+                                this.apply_mix(Some(i));
+                                cx.notify();
+                            },
+                        ))
                     })
                     .child({
-                        let b = Button::new(("solo", i)).xsmall().label("S").tooltip(format!("Solo (Alt+{})", i + 1));
-                        (if stem.soloed { b.primary() } else { b }).on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(s) = this.stems.get_mut(i) {
-                                s.soloed = !s.soloed;
-                            }
-                            this.apply_mix(Some(i));
-                            cx.notify();
-                        }))
+                        let b = Button::new(("solo", i))
+                            .xsmall()
+                            .label("S")
+                            .tooltip(format!("Solo (Alt+{})", i + 1));
+                        (if stem.soloed { b.primary() } else { b }).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                if let Some(s) = this.stems.get_mut(i) {
+                                    s.soloed = !s.soloed;
+                                }
+                                this.apply_mix(Some(i));
+                                cx.notify();
+                            },
+                        ))
                     }),
             )
             .child(
@@ -1550,17 +1897,28 @@ impl DawView {
                         div()
                             .id(("gain-slider", i))
                             .flex_1()
-                            .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Double-click to reset to 0 dB").build(window, cx))
+                            .tooltip(|window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(
+                                    "Double-click to reset to 0 dB",
+                                )
+                                .build(window, cx)
+                            })
                             // Seen before the slider gets the click, so a double-click never drags.
-                            .capture_any_mouse_down(cx.listener(move |this, e: &MouseDownEvent, window, cx| {
-                                if e.button == MouseButton::Left && e.click_count == 2 {
-                                    this.set_gain(i, 0.0, window, cx);
-                                    cx.stop_propagation();
-                                }
-                            }))
+                            .capture_any_mouse_down(cx.listener(
+                                move |this, e: &MouseDownEvent, window, cx| {
+                                    if e.button == MouseButton::Left && e.click_count == 2 {
+                                        this.set_gain(i, 0.0, window, cx);
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            ))
                             .child(Slider::new(&stem.slider)),
                     )
-                    .child(div().w(px(58.0)).child(Input::new(&stem.gain_input).small()))
+                    .child(
+                        div()
+                            .w(px(58.0))
+                            .child(Input::new(&stem.gain_input).small()),
+                    )
                     .child(div().text_xs().text_color(muted_fg).child("dB")),
             );
 
@@ -1573,7 +1931,12 @@ impl DawView {
             .border_b_1()
             .border_color(border)
             .bg(bg)
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, w, cx| this.begin_range_drag(e, false, w, cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, e: &MouseDownEvent, w, cx| {
+                    this.begin_range_drag(e, false, w, cx)
+                }),
+            )
             .child(
                 canvas(
                     |_, _, _| {},
@@ -1590,7 +1953,10 @@ impl DawView {
                             let (xa, xb) = (p.x(*start).clamp(0.0, w), p.x(*end).clamp(0.0, w));
                             if xb > xa {
                                 window.paint_quad(fill(
-                                    Bounds::new(point(bounds.origin.x + px(xa), bounds.origin.y), size(px(xb - xa), px(2.0))),
+                                    Bounds::new(
+                                        point(bounds.origin.x + px(xa), bounds.origin.y),
+                                        size(px(xb - xa), px(2.0)),
+                                    ),
                                     color.opacity(0.7),
                                 ));
                             }
@@ -1598,12 +1964,17 @@ impl DawView {
                         let mut x = 0.0f32;
                         while x < w {
                             let f0 = (p.scroll_s + x as f64 / p.pps) * rate;
-                            if let Some((lo, hi)) = peaks.range(f0, f0 + frames_per_px, frames_per_px) {
+                            if let Some((lo, hi)) =
+                                peaks.range(f0, f0 + frames_per_px, frames_per_px)
+                            {
                                 let top = -hi.clamp(-1.0, 1.0) * half;
                                 let bottom = -lo.clamp(-1.0, 1.0) * half;
                                 let height = (bottom - top).max(1.0);
                                 window.paint_quad(fill(
-                                    Bounds::new(point(bounds.origin.x + px(x), mid + px(top)), size(px(1.0), px(height))),
+                                    Bounds::new(
+                                        point(bounds.origin.x + px(x), mid + px(top)),
+                                        size(px(1.0), px(height)),
+                                    ),
                                     color,
                                 ));
                             }
@@ -1614,7 +1985,10 @@ impl DawView {
                             let x0 = (((loaded_s - p.scroll_s) * p.pps) as f32).clamp(0.0, w);
                             if x0 < w {
                                 window.paint_quad(fill(
-                                    Bounds::new(point(bounds.origin.x + px(x0), bounds.origin.y), size(px(w - x0), px(h))),
+                                    Bounds::new(
+                                        point(bounds.origin.x + px(x0), bounds.origin.y),
+                                        size(px(w - x0), px(h)),
+                                    ),
                                     bg.opacity(0.6),
                                 ));
                             }
@@ -1625,7 +1999,13 @@ impl DawView {
                 .size_full(),
             );
 
-        div().h_flex().flex_1().min_h(px(56.0)).max_h(px(180.0)).child(header).child(lane)
+        div()
+            .h_flex()
+            .flex_1()
+            .min_h(px(56.0))
+            .max_h(px(180.0))
+            .child(header)
+            .child(lane)
     }
 
     fn render_transport(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1638,7 +2018,13 @@ impl DawView {
         let title = self
             .track
             .as_ref()
-            .map(|t| if t.artist.is_empty() { t.title.clone() } else { format!("{} — {}", t.title, t.artist) })
+            .map(|t| {
+                if t.artist.is_empty() {
+                    t.title.clone()
+                } else {
+                    format!("{} — {}", t.title, t.artist)
+                }
+            })
             .unwrap_or_default();
         // The detected key rides along with the title; the rest is in the song data dialog
         // (the tempo is in the tempo lane, where it can differ from the detected one).
@@ -1664,75 +2050,146 @@ impl DawView {
                     .disabled(!ready)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_play(cx))),
             )
-            .child(Button::new("rewind").small().label("Rewind").tooltip("Back to start (Home)").disabled(!ready).on_click(cx.listener(
-                |this, _, _, cx| {
-                    this.backend.transport.seek(this.selection.map(|s| s.0).unwrap_or(0.0));
-                    cx.notify();
-                },
-            )))
+            .child(
+                Button::new("rewind")
+                    .small()
+                    .label("Rewind")
+                    .tooltip("Back to start (Home)")
+                    .disabled(!ready)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.backend
+                            .transport
+                            .seek(this.selection.map(|s| s.0).unwrap_or(0.0));
+                        cx.notify();
+                    })),
+            )
             .child(div().w(px(64.0)).text_sm().child(format_time(pos)))
             .child(
                 div()
                     .w(px(72.0))
                     .text_sm()
                     .text_color(muted_fg)
-                    .child(format!("{}.{}", musical.bar + 1, musical.beat.floor() as i64 + 1)),
+                    .child(format!(
+                        "{}.{}",
+                        musical.bar + 1,
+                        musical.beat.floor() as i64 + 1
+                    )),
             )
-            .child(Button::new("zoom-out").small().label("−").tooltip("Zoom out (-)").on_click(cx.listener(|this, _, _, cx| {
-                this.zoom_by(1.0 / 1.5, this.lane_width() / 2.0);
-                cx.notify();
-            })))
-            .child(Button::new("zoom-in").small().label("+").tooltip("Zoom in (+)").on_click(cx.listener(|this, _, _, cx| {
-                this.zoom_by(1.5, this.lane_width() / 2.0);
-                cx.notify();
-            })))
-            .child(Button::new("zoom-fit").small().label("Fit").tooltip("Show the whole song (F)").on_click(cx.listener(|this, _, _, cx| {
-                this.zoom_fit();
-                cx.notify();
-            })));
+            .child(
+                Button::new("zoom-out")
+                    .small()
+                    .label("−")
+                    .tooltip("Zoom out (-)")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.zoom_by(1.0 / 1.5, this.lane_width() / 2.0);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("zoom-in")
+                    .small()
+                    .label("+")
+                    .tooltip("Zoom in (+)")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.zoom_by(1.5, this.lane_width() / 2.0);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("zoom-fit")
+                    .small()
+                    .label("Fit")
+                    .tooltip("Show the whole song (F)")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.zoom_fit();
+                        cx.notify();
+                    })),
+            );
 
         if let Some((a, b)) = self.selection {
-            bar = bar.child(
-                div().text_xs().text_color(muted_fg).child(format!("Loop {} – {}", format_time(a), format_time(b))),
-            );
+            bar = bar.child(div().text_xs().text_color(muted_fg).child(format!(
+                "Loop {} – {}",
+                format_time(a),
+                format_time(b)
+            )));
         }
-        bar = bar.child(div().flex_1().min_w_0().truncate().text_sm().text_color(muted_fg).child(title));
+        bar = bar.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_sm()
+                .text_color(muted_fg)
+                .child(title),
+        );
         // One slot for what is going on in the background, then the door to everything that
         // is derived from the song (stems, analysis), which lives in a dialog.
         if let Some(track) = &self.track {
             let separation = self.backend.jobs.find(&Backend::separation_key(track.id));
             let analysis = self.backend.jobs.find(&Backend::analysis_key(track.id));
-            let percent = |j: &stemsep_core::jobs::JobSnapshot| j.fraction().map(|f| format!(" {:.0}%", f * 100.0)).unwrap_or_default();
+            let percent = |j: &stemsep_core::jobs::JobSnapshot| {
+                j.fraction()
+                    .map(|f| format!(" {:.0}%", f * 100.0))
+                    .unwrap_or_default()
+            };
             let status = if let Some(l) = &self.loading {
-                Some((format!("Loading stems… {:.0}%", l.fraction() * 100.0), muted_fg))
+                Some((
+                    format!("Loading stems… {:.0}%", l.fraction() * 100.0),
+                    muted_fg,
+                ))
             } else {
                 match (&separation, &analysis) {
-                    (Some(j), _) if j.status == JobStatus::Queued => Some(("Separation queued".to_string(), muted_fg)),
-                    (Some(j), _) if j.status == JobStatus::Running => Some((format!("Separating…{}", percent(j)), muted_fg)),
-                    (_, Some(j)) if j.is_active() => Some((format!("Analysing…{}", percent(j)), muted_fg)),
+                    (Some(j), _) if j.status == JobStatus::Queued => {
+                        Some(("Separation queued".to_string(), muted_fg))
+                    }
+                    (Some(j), _) if j.status == JobStatus::Running => {
+                        Some((format!("Separating…{}", percent(j)), muted_fg))
+                    }
+                    (_, Some(j)) if j.is_active() => {
+                        Some((format!("Analysing…{}", percent(j)), muted_fg))
+                    }
                     (Some(j), _) if j.status == JobStatus::Failed && !self.reload_on_done => {
                         Some(("Separation failed".to_string(), theme.danger))
                     }
-                    (_, Some(j)) if j.status == JobStatus::Failed => Some(("Analysis failed".to_string(), theme.danger)),
+                    (_, Some(j)) if j.status == JobStatus::Failed => {
+                        Some(("Analysis failed".to_string(), theme.danger))
+                    }
                     _ => None,
                 }
             };
-            bar = bar.children(status.map(|(text, color)| div().flex_shrink_0().text_xs().text_color(color).child(text)));
+            bar = bar.children(status.map(|(text, color)| {
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(color)
+                    .child(text)
+            }));
             bar = bar.child(
                 Button::new("stems-dialog")
                     .small()
                     .label("Song data")
                     .tooltip("Stems and analysis: switch model, separate, analyse (Ctrl+R)")
-                    .on_click(cx.listener(|this, _, window, cx| this.open_stems_dialog(window, cx))),
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.open_stems_dialog(window, cx)),
+                    ),
             );
         }
 
         // Inspector for the selected tempo event / section.
         if let Some(event_bar) = self.selected_event_bar {
             bar = bar
-                .child(div().text_xs().text_color(muted_fg).child(format!("Bar {}", event_bar + 1)))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted_fg)
+                        .child(format!("Bar {}", event_bar + 1)),
+                )
                 .child(div().w(px(76.0)).child(Input::new(&self.bpm_input).small()))
-                .child(div().w(px(64.0)).child(Input::new(&self.signature_input).small()))
+                .child(
+                    div()
+                        .w(px(64.0))
+                        .child(Input::new(&self.signature_input).small()),
+                )
                 .child(
                     Button::new("delete-event")
                         .small()
@@ -1742,8 +2199,17 @@ impl DawView {
                 );
         } else if self.selected_section.is_some() {
             bar = bar
-                .child(div().w(px(180.0)).child(Input::new(&self.section_input).small()))
-                .child(Button::new("delete-section").small().label("Delete").on_click(cx.listener(|this, _, _, cx| this.delete_selected_section(cx))));
+                .child(
+                    div()
+                        .w(px(180.0))
+                        .child(Input::new(&self.section_input).small()),
+                )
+                .child(
+                    Button::new("delete-section")
+                        .small()
+                        .label("Delete")
+                        .on_click(cx.listener(|this, _, _, cx| this.delete_selected_section(cx))),
+                );
         }
         bar.child(
             Button::new("downbeat")
@@ -1758,42 +2224,69 @@ impl DawView {
     fn render_placeholder(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let muted_fg = theme.muted_foreground;
-        let base = div().flex_1().v_flex().items_center().justify_center().gap_3().text_sm().text_color(muted_fg);
+        let base = div()
+            .flex_1()
+            .v_flex()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .text_sm()
+            .text_color(muted_fg);
         match &self.state {
-            LoadState::NoTrack => base.child("Select a song from the library").into_any_element(),
+            LoadState::NoTrack => base
+                .child("Select a song from the library")
+                .into_any_element(),
             LoadState::Loading => base.child("Loading stems…").into_any_element(),
             LoadState::Error(e) => base.child(e.clone()).into_any_element(),
             LoadState::Ready => base.into_any_element(),
             LoadState::NoStems => {
-                let Some(track) = self.track.clone() else { return base.into_any_element() };
+                let Some(track) = self.track.clone() else {
+                    return base.into_any_element();
+                };
                 let job = self.backend.jobs.find(&Backend::separation_key(track.id));
                 match job {
                     Some(j) if j.is_active() => {
-                        let mut status = if j.status == JobStatus::Queued { "Waiting for other songs…".to_string() } else { j.message.clone() };
+                        let mut status = if j.status == JobStatus::Queued {
+                            "Waiting for other songs…".to_string()
+                        } else {
+                            j.message.clone()
+                        };
                         if let Some(eta) = j.eta {
                             status = format!("{status} — about {} left", format_eta(eta));
                         }
                         base.child(status)
-                            .child(div().w(px(320.0)).child(Progress::new("separation-progress").value(j.fraction().unwrap_or(0.0) * 100.0)))
+                            .child(
+                                div().w(px(320.0)).child(
+                                    Progress::new("separation-progress")
+                                        .value(j.fraction().unwrap_or(0.0) * 100.0),
+                                ),
+                            )
                             .into_any_element()
                     }
                     other => {
-                        let failed = other.filter(|j| j.status == JobStatus::Failed).and_then(|j| j.error);
+                        let failed = other
+                            .filter(|j| j.status == JobStatus::Failed)
+                            .and_then(|j| j.error);
                         let model = self.model.clone();
                         let text = if self.separated_models.is_empty() {
                             "This song has not been separated yet.".to_string()
                         } else {
                             format!("This song has not been separated with {model} yet.")
                         };
-                        base.children(failed.map(|e| div().max_w(px(520.0)).text_color(theme.danger).child(format!("Separation failed: {e}"))))
-                            .child(text)
-                            .child(
-                                Button::new("separate")
-                                    .primary()
-                                    .label(format!("Separate with {model}"))
-                                    .on_click(cx.listener(|this, _, _, cx| this.start_separation(cx))),
-                            )
-                            .into_any_element()
+                        base.children(failed.map(|e| {
+                            div()
+                                .max_w(px(520.0))
+                                .text_color(theme.danger)
+                                .child(format!("Separation failed: {e}"))
+                        }))
+                        .child(text)
+                        .child(
+                            Button::new("separate")
+                                .primary()
+                                .label(format!("Separate with {model}"))
+                                .on_click(cx.listener(|this, _, _, cx| this.start_separation(cx))),
+                        )
+                        .into_any_element()
                     }
                 }
             }
@@ -1803,12 +2296,19 @@ impl DawView {
 
 /// One colour per chord root, minor chords a little darker.
 fn chord_color(label: &str) -> Hsla {
-    const ROOTS: [&str; 12] = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"];
+    const ROOTS: [&str; 12] = [
+        "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B",
+    ];
     let minor = label.ends_with('m');
     let root = label.trim_end_matches('m');
     let index = ROOTS.iter().position(|r| *r == root).unwrap_or(0);
     // Step through the circle of fifths so that related chords get neighbouring hues.
-    hsla((index * 7 % 12) as f32 / 12.0, 0.6, if minor { 0.45 } else { 0.6 }, 1.0)
+    hsla(
+        (index * 7 % 12) as f32 / 12.0,
+        0.6,
+        if minor { 0.45 } else { 0.6 },
+        1.0,
+    )
 }
 
 fn capitalize(s: &str) -> String {
@@ -1884,7 +2384,12 @@ impl Render for DawView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .child(self.render_transport(cx))
             .children(self.backend.audio_error.as_ref().map(|e| {
-                div().px_3().py_1().text_xs().text_color(danger).child(format!("No audio output: {e}"))
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_xs()
+                    .text_color(danger)
+                    .child(format!("No audio output: {e}"))
             }))
             .child(timeline)
     }

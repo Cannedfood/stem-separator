@@ -106,7 +106,10 @@ fn chord_boundaries(beats: &[f64], map: Option<&TempoMap>, duration_s: f64) -> V
             bar += 1.0;
         }
     }
-    let mut out: Vec<f64> = (0..).map(|k| k as f64 * 0.5).take_while(|t| *t < duration_s).collect();
+    let mut out: Vec<f64> = (0..)
+        .map(|k| k as f64 * 0.5)
+        .take_while(|t| *t < duration_s)
+        .collect();
     out.push(duration_s);
     out
 }
@@ -127,7 +130,12 @@ fn bar_lines(map: &TempoMap, duration_s: f64) -> Vec<f64> {
 }
 
 /// One feature vector per bar: its harmony and how loud each stem is.
-fn bar_features(lines: &[f64], duration_s: f64, harmony: &Chroma, envelopes: &[&[f32]]) -> Vec<Vec<f32>> {
+fn bar_features(
+    lines: &[f64],
+    duration_s: f64,
+    harmony: &Chroma,
+    envelopes: &[&[f32]],
+) -> Vec<Vec<f32>> {
     (0..lines.len())
         .map(|i| {
             let (start, end) = (lines[i], lines.get(i + 1).copied().unwrap_or(duration_s));
@@ -147,14 +155,29 @@ fn bar_features(lines: &[f64], duration_s: f64, harmony: &Chroma, envelopes: &[&
 ///
 /// The detected tempo map is only written if the track has none yet, or with `overwrite`.
 /// Detected sections never replace sections the user made or edited.
-pub fn analyze_track(store: &Store, settings: &Settings, track_id: i64, overwrite: bool, job: &JobHandle) -> Result<Report> {
-    let track = store.track(track_id)?.ok_or_else(|| anyhow!("track not found"))?;
+pub fn analyze_track(
+    store: &Store,
+    settings: &Settings,
+    track_id: i64,
+    overwrite: bool,
+    job: &JobHandle,
+) -> Result<Report> {
+    let track = store
+        .track(track_id)?
+        .ok_or_else(|| anyhow!("track not found"))?;
     let mut warnings = Vec::new();
-    let check_cancelled = || if job.is_cancelled() { Err(anyhow!("cancelled")) } else { Ok(()) };
+    let check_cancelled = || {
+        if job.is_cancelled() {
+            Err(anyhow!("cancelled"))
+        } else {
+            Ok(())
+        }
+    };
 
     job.set_message("Decoding audio");
     job.set_fraction(0.0);
-    let mix = decode::decode_file(&track.path).with_context(|| format!("decoding {}", track.path.display()))?;
+    let mix = decode::decode_file(&track.path)
+        .with_context(|| format!("decoding {}", track.path.display()))?;
     let duration_s = mix.duration_s();
     if duration_s < 1.0 {
         bail!("the file is too short to analyse");
@@ -168,7 +191,9 @@ pub fn analyze_track(store: &Store, settings: &Settings, track_id: i64, overwrit
     job.set_message("Detecting beats");
     job.set_fraction(0.1);
     let models_dir = settings.models_dir();
-    let detected = match ensure_model(settings, beats::MODEL_NAME, job).and_then(|_| BeatTracker::load(&models_dir)) {
+    let detected = match ensure_model(settings, beats::MODEL_NAME, job)
+        .and_then(|_| BeatTracker::load(&models_dir))
+    {
         Ok(mut tracker) => {
             job.set_message("Detecting beats");
             tracker.track(&mix_mono, |f| {
@@ -204,7 +229,11 @@ pub fn analyze_track(store: &Store, settings: &Settings, track_id: i64, overwrit
             match decode::decode_file(&stem.path) {
                 Ok(audio) => {
                     let samples = to_analysis_rate(mono(&audio), audio.sample_rate);
-                    stems.push(StemSignal { name: stem.name.clone(), envelope: envelope(&samples), samples });
+                    stems.push(StemSignal {
+                        name: stem.name.clone(),
+                        envelope: envelope(&samples),
+                        samples,
+                    });
                 }
                 Err(e) => warnings.push(format!("stem '{}' could not be read: {e:#}", stem.name)),
             }
@@ -214,11 +243,13 @@ pub fn analyze_track(store: &Store, settings: &Settings, track_id: i64, overwrit
     let activity: Vec<StemActivity> = stems
         .iter()
         .flat_map(|s| {
-            activity::active_regions(&s.envelope, ENVELOPE_HOP_S).into_iter().map(|(start_s, end_s)| StemActivity {
-                stem: s.name.clone(),
-                start_s,
-                end_s: end_s.min(duration_s),
-            })
+            activity::active_regions(&s.envelope, ENVELOPE_HOP_S)
+                .into_iter()
+                .map(|(start_s, end_s)| StemActivity {
+                    stem: s.name.clone(),
+                    start_s,
+                    end_s: end_s.min(duration_s),
+                })
         })
         .collect();
 
@@ -251,7 +282,11 @@ pub fn analyze_track(store: &Store, settings: &Settings, track_id: i64, overwrit
     let boundaries = chord_boundaries(&detected.beats, grid.as_ref(), duration_s);
     let chords: Vec<Chord> = chords::detect_chords(&harmony, bass.as_ref(), &boundaries)
         .into_iter()
-        .map(|c| Chord { start_s: c.start_s, end_s: c.end_s, label: c.label })
+        .map(|c| Chord {
+            start_s: c.start_s,
+            end_s: c.end_s,
+            label: c.label,
+        })
         .collect();
 
     // ---- sections ----
@@ -262,13 +297,25 @@ pub fn analyze_track(store: &Store, settings: &Settings, track_id: i64, overwrit
     match &grid {
         Some(map) => {
             let lines = bar_lines(map, duration_s);
-            let envelopes: Vec<&[f32]> =
-                if stems.is_empty() { vec![&mix_envelope[..]] } else { stems.iter().map(|s| &s.envelope[..]).collect() };
+            let envelopes: Vec<&[f32]> = if stems.is_empty() {
+                vec![&mix_envelope[..]]
+            } else {
+                stems.iter().map(|s| &s.envelope[..]).collect()
+            };
             let features = bar_features(&lines, duration_s, &harmony, &envelopes);
             for s in sections::detect_sections(&features) {
-                let start_s = if s.start_bar == 0 { 0.0 } else { lines[s.start_bar] };
+                let start_s = if s.start_bar == 0 {
+                    0.0
+                } else {
+                    lines[s.start_bar]
+                };
                 let end_s = lines.get(s.end_bar).copied().unwrap_or(duration_s);
-                auto_sections.push((format!("Part {}", sections::group_name(s.group)), start_s, end_s, s.group as u32));
+                auto_sections.push((
+                    format!("Part {}", sections::group_name(s.group)),
+                    start_s,
+                    end_s,
+                    s.group as u32,
+                ));
             }
         }
         None => warnings.push("sections skipped: the song has no bar grid".to_string()),
@@ -288,18 +335,22 @@ pub fn analyze_track(store: &Store, settings: &Settings, track_id: i64, overwrit
     let beat_rows: Vec<Beat> = detected
         .beats
         .iter()
-        .map(|t| Beat { time_s: *t, downbeat: detected.downbeats.iter().any(|d| (d - t).abs() < 1e-6) })
+        .map(|t| Beat {
+            time_s: *t,
+            downbeat: detected.downbeats.iter().any(|d| (d - t).abs() < 1e-6),
+        })
         .collect();
     store.save_analysis(track_id, &analysis, &beat_rows, &chords, &activity)?;
     if tempo_written && let Some(f) = &fit {
         store.save_tempo_map(track_id, &f.map)?;
     }
     // Without `overwrite`, sections are only filled in for a song that has none at all.
-    let sections_written = if !auto_sections.is_empty() && (overwrite || store.sections(track_id)?.is_empty()) {
-        store.replace_auto_sections(track_id, &auto_sections)?
-    } else {
-        false
-    };
+    let sections_written =
+        if !auto_sections.is_empty() && (overwrite || store.sections(track_id)?.is_empty()) {
+            store.replace_auto_sections(track_id, &auto_sections)?
+        } else {
+            false
+        };
     job.set_fraction(1.0);
     job.set_message("Done");
 

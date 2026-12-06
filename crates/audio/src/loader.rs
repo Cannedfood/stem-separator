@@ -5,8 +5,8 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use anyhow::{Result, anyhow};
 
@@ -57,7 +57,10 @@ impl SongLoad {
         if total == 0 {
             return 1.0;
         }
-        (0..self.stems.len()).map(|i| self.loaded_frames(i)).sum::<usize>() as f32 / total as f32
+        (0..self.stems.len())
+            .map(|i| self.loaded_frames(i))
+            .sum::<usize>() as f32
+            / total as f32
     }
 
     /// The peaks of stem `i` so far: complete from the start when they were cached, growing
@@ -111,9 +114,13 @@ impl Source {
             }
             match self.decoder.channels {
                 0 => return Err(anyhow!("no channels")),
-                1 => self.input.extend(self.scratch.iter().flat_map(|s| [*s, *s])),
+                1 => self
+                    .input
+                    .extend(self.scratch.iter().flat_map(|s| [*s, *s])),
                 2 => self.input.extend_from_slice(&self.scratch),
-                n => self.input.extend(self.scratch.chunks_exact(n).flat_map(|f| [f[0], f[1]])),
+                n => self
+                    .input
+                    .extend(self.scratch.chunks_exact(n).flat_map(|f| [f[0], f[1]])),
             }
         }
         Ok(true)
@@ -134,7 +141,14 @@ pub fn start_load(paths: &[PathBuf], sample_rate: u32) -> Result<Arc<SongLoad>> 
             Some(n) => n as usize,
             None => {
                 // The container does not state its length: decode everything first.
-                let mut all = Source { path: path.clone(), decoder, input, scratch: Vec::new(), total_in: 0, cached_peaks: false };
+                let mut all = Source {
+                    path: path.clone(),
+                    decoder,
+                    input,
+                    scratch: Vec::new(),
+                    total_in: 0,
+                    cached_peaks: false,
+                };
                 while all.advance()? {}
                 source_rate_known = all.decoder.sample_rate != 0;
                 (decoder, input) = (all.decoder, all.input);
@@ -144,12 +158,34 @@ pub fn start_load(paths: &[PathBuf], sample_rate: u32) -> Result<Arc<SongLoad>> 
         if !source_rate_known || total_in == 0 {
             return Err(anyhow!("{} contains no audio", path.display()));
         }
-        sources.push(Source { path: path.clone(), decoder, input, scratch: Vec::new(), total_in, cached_peaks: false });
+        sources.push(Source {
+            path: path.clone(),
+            decoder,
+            input,
+            scratch: Vec::new(),
+            total_in,
+            cached_peaks: false,
+        });
     }
 
-    let resamplers: Vec<Resampler> = sources.iter().map(|s| Resampler::new(s.decoder.sample_rate, sample_rate)).collect();
-    let frames = sources.iter().zip(&resamplers).map(|(s, r)| r.out_frames(s.total_in)).min().unwrap_or(0);
-    let song = Arc::new(Song { sample_rate, frames, stems: sources.iter().map(|_| SharedSamples::silent(frames * 2)).collect() });
+    let resamplers: Vec<Resampler> = sources
+        .iter()
+        .map(|s| Resampler::new(s.decoder.sample_rate, sample_rate))
+        .collect();
+    let frames = sources
+        .iter()
+        .zip(&resamplers)
+        .map(|(s, r)| r.out_frames(s.total_in))
+        .min()
+        .unwrap_or(0);
+    let song = Arc::new(Song {
+        sample_rate,
+        frames,
+        stems: sources
+            .iter()
+            .map(|_| SharedSamples::silent(frames * 2))
+            .collect(),
+    });
 
     let stems = sources
         .iter_mut()
@@ -173,13 +209,15 @@ pub fn start_load(paths: &[PathBuf], sample_rate: u32) -> Result<Arc<SongLoad>> 
 
     for (i, (source, resampler)) in sources.into_iter().zip(resamplers).enumerate() {
         let load = load.clone();
-        std::thread::Builder::new().name(format!("stem-loader-{i}")).spawn(move || {
-            if let Err(e) = load_stem(&load, i, source, &resampler) {
-                load.error.lock().unwrap().get_or_insert(format!("{e:#}"));
-                load.cancel();
-            }
-            load.remaining.fetch_sub(1, Ordering::AcqRel);
-        })?;
+        std::thread::Builder::new()
+            .name(format!("stem-loader-{i}"))
+            .spawn(move || {
+                if let Err(e) = load_stem(&load, i, source, &resampler) {
+                    load.error.lock().unwrap().get_or_insert(format!("{e:#}"));
+                    load.cancel();
+                }
+                load.remaining.fetch_sub(1, Ordering::AcqRel);
+            })?;
     }
     Ok(load)
 }
@@ -187,7 +225,8 @@ pub fn start_load(paths: &[PathBuf], sample_rate: u32) -> Result<Arc<SongLoad>> 
 fn load_stem(load: &SongLoad, i: usize, mut source: Source, resampler: &Resampler) -> Result<()> {
     let frames = load.song.frames;
     let same_rate = source.decoder.sample_rate == load.song.sample_rate;
-    let mut builder = (!source.cached_peaks).then(|| PeaksBuilder::new(source.decoder.sample_rate, 2));
+    let mut builder =
+        (!source.cached_peaks).then(|| PeaksBuilder::new(source.decoder.sample_rate, 2));
     let (mut written, mut peaked) = (0usize, 0usize);
     let mut out = Vec::new();
     loop {
@@ -241,7 +280,10 @@ pub fn load_song(paths: &[PathBuf], sample_rate: u32) -> Result<LoadedSong> {
     if let Some(e) = load.error() {
         return Err(anyhow!(e));
     }
-    Ok(LoadedSong { song: load.song.clone(), peaks: (0..load.stem_count()).map(|i| load.peaks(i)).collect() })
+    Ok(LoadedSong {
+        song: load.song.clone(),
+        peaks: (0..load.stem_count()).map(|i| load.peaks(i)).collect(),
+    })
 }
 
 /// Computes and caches the peaks of an audio buffer that was just written to `path`.
@@ -262,11 +304,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("stemsep-loader-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("stem.flac");
-        let samples: Vec<f32> = (0..2 * 200_000u64).map(|n| (((n * 7919) % 2001) as f32 / 2001.0 - 0.5) * 0.8).collect();
+        let samples: Vec<f32> = (0..2 * 200_000u64)
+            .map(|n| (((n * 7919) % 2001) as f32 / 2001.0 - 0.5) * 0.8)
+            .collect();
         encode::write_flac(&path, &AudioBuffer::new(44100, 2, samples)).unwrap();
 
         for rate in [44100, 48000] {
-            let expect = resample::resample(decode::decode_file(&path).unwrap().into_stereo(), rate);
+            let expect =
+                resample::resample(decode::decode_file(&path).unwrap().into_stereo(), rate);
             let loaded = load_song(std::slice::from_ref(&path), rate).unwrap();
             assert_eq!(loaded.song.frames, expect.frames());
             assert_eq!(loaded.song.stems[0].to_vec(), expect.samples);

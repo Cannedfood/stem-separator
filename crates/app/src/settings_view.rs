@@ -3,13 +3,13 @@
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use stemsep_core::Settings;
 use stemsep_core::settings::free_space;
-use gpui_kit::component::checkbox::Checkbox;
 use stemsep_separator::models::{ANALYSIS_MODELS, CATALOG, ModelManifest, is_url};
 
 use crate::wizard::{DEVICES, can_create_in, device_choice, format_size};
@@ -24,7 +24,13 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 /// The sections of the screen, in order; also the entries of the table of contents.
-const SECTIONS: [&str; 5] = ["Library folders", "Storage", "Models", "Analysis", "Performance"];
+const SECTIONS: [&str; 5] = [
+    "Library folders",
+    "Storage",
+    "Models",
+    "Analysis",
+    "Performance",
+];
 
 pub enum SettingsClosed {
     Saved,
@@ -50,10 +56,21 @@ pub struct SettingsView {
 impl EventEmitter<SettingsClosed> for SettingsView {}
 
 impl SettingsView {
-    pub fn new(settings_path: PathBuf, settings: Settings, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let source_text = settings.separation.models_base_url.clone().unwrap_or_default();
+    pub fn new(
+        settings_path: PathBuf,
+        settings: Settings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let source_text = settings
+            .separation
+            .models_base_url
+            .clone()
+            .unwrap_or_default();
         let source = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("https://… or a folder with exported models").default_value(source_text)
+            InputState::new(window, cx)
+                .placeholder("https://… or a folder with exported models")
+                .default_value(source_text)
         });
         cx.observe(&source, |_, _, cx| cx.notify()).detach();
         // Escape and Ctrl+S need the focus inside this screen.
@@ -76,7 +93,9 @@ impl SettingsView {
     }
 
     fn stems_dir(&self) -> PathBuf {
-        self.stems_dir.clone().unwrap_or_else(|| self.data_dir.join("stems"))
+        self.stems_dir
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("stems"))
     }
 
     fn source_text(&self, cx: &App) -> String {
@@ -107,10 +126,16 @@ impl SettingsView {
             }
         }
         if !can_create_in(&self.data_dir) {
-            out.push(format!("Cannot write to the data folder: {}", self.data_dir.display()));
+            out.push(format!(
+                "Cannot write to the data folder: {}",
+                self.data_dir.display()
+            ));
         }
         if self.stems_dir.is_some() && !can_create_in(&self.stems_dir()) {
-            out.push(format!("Cannot write to the stems folder: {}", self.stems_dir().display()));
+            out.push(format!(
+                "Cannot write to the stems folder: {}",
+                self.stems_dir().display()
+            ));
         }
         let source = self.source_text(cx);
         if !source.is_empty() && !is_url(&source) && !Path::new(&source).is_dir() {
@@ -119,8 +144,19 @@ impl SettingsView {
         out
     }
 
-    fn pick(&mut self, prompt: &'static str, multiple: bool, cx: &mut Context<Self>, apply: fn(&mut Self, Vec<PathBuf>)) {
-        let rx = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple, prompt: Some(prompt.into()) });
+    fn pick(
+        &mut self,
+        prompt: &'static str,
+        multiple: bool,
+        cx: &mut Context<Self>,
+        apply: fn(&mut Self, Vec<PathBuf>),
+    ) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple,
+            prompt: Some(prompt.into()),
+        });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 this.update(cx, |this, cx| {
@@ -151,10 +187,23 @@ impl SettingsView {
             .v_flex()
             .gap_1()
             .child(div().text_lg().child(title))
-            .children(text.map(|t| div().text_xs().text_color(cx.theme().muted_foreground).child(t)))
+            .children(text.map(|t| {
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t)
+            }))
     }
 
-    fn path_row(&self, id: &'static str, label: &'static str, path: PathBuf, note: String, cx: &mut Context<Self>, on_change: fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>)) -> Div {
+    fn path_row(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        path: PathBuf,
+        note: String,
+        cx: &mut Context<Self>,
+        on_change: fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>),
+    ) -> Div {
         let theme = cx.theme();
         div()
             .v_flex()
@@ -177,20 +226,40 @@ impl SettingsView {
                             .truncate()
                             .child(path.display().to_string()),
                     )
-                    .child(Button::new(id).label("Change…").on_click(cx.listener(on_change))),
+                    .child(
+                        Button::new(id)
+                            .label("Change…")
+                            .on_click(cx.listener(on_change)),
+                    ),
             )
-            .child(div().text_xs().text_color(theme.muted_foreground).child(note))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(note),
+            )
     }
 }
 
 impl Render for SettingsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (bg, fg, border, muted_fg, danger, warning) =
-            (theme.background, theme.foreground, theme.border, theme.muted_foreground, theme.danger, theme.warning);
+        let (bg, fg, border, muted_fg, danger, warning) = (
+            theme.background,
+            theme.foreground,
+            theme.border,
+            theme.muted_foreground,
+            theme.danger,
+            theme.warning,
+        );
         let muted = theme.muted;
-        let free = |p: &Path| free_space(p).map(|b| format!("{} free", format_size(b))).unwrap_or_else(|| "free space unknown".into());
-        let moved = self.data_dir != self.original.data_dir || self.stems_dir() != self.original.stems_dir();
+        let free = |p: &Path| {
+            free_space(p)
+                .map(|b| format!("{} free", format_size(b)))
+                .unwrap_or_else(|| "free space unknown".into())
+        };
+        let moved = self.data_dir != self.original.data_dir
+            || self.stems_dir() != self.original.stems_dir();
         let problems = self.problems(cx);
         let blocked = !problems.is_empty();
         let models_dir = self.data_dir.join("models");
@@ -208,11 +277,23 @@ impl Render for SettingsView {
                     .py_2()
                     .border_b_1()
                     .border_color(border)
-                    .child(div().flex_1().min_w_0().truncate().text_sm().child(folder.display().to_string()))
-                    .child(Button::new(("remove-folder", i)).xsmall().label("Remove").on_click(cx.listener(move |this, _, _, cx| {
-                        this.folders.retain(|f| f != &folder);
-                        cx.notify();
-                    })))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .child(folder.display().to_string()),
+                    )
+                    .child(
+                        Button::new(("remove-folder", i))
+                            .xsmall()
+                            .label("Remove")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.folders.retain(|f| f != &folder);
+                                cx.notify();
+                            })),
+                    )
             })
             .collect();
 
@@ -223,7 +304,13 @@ impl Render for SettingsView {
                 let name = m.name;
                 let selected = self.default_model == name;
                 let installed = ModelManifest::is_installed(&models_dir, name);
-                let b = Button::new(("default-model", i)).small().label(if selected { "Default" } else { "Use as default" });
+                let b = Button::new(("default-model", i))
+                    .small()
+                    .label(if selected {
+                        "Default"
+                    } else {
+                        "Use as default"
+                    });
                 div()
                     .h_flex()
                     .gap_3()
@@ -242,12 +329,19 @@ impl Render for SettingsView {
                     .child(div().text_xs().text_color(muted_fg).child(if installed {
                         "Installed".to_string()
                     } else {
-                        format!("Fetched when first used · about {}", format_size(m.approx_size))
+                        format!(
+                            "Fetched when first used · about {}",
+                            format_size(m.approx_size)
+                        )
                     }))
-                    .child((if selected { b.primary() } else { b }).on_click(cx.listener(move |this, _, _, cx| {
-                        this.default_model = name.to_string();
-                        cx.notify();
-                    })))
+                    .child(
+                        (if selected { b.primary() } else { b }).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.default_model = name.to_string();
+                                cx.notify();
+                            },
+                        )),
+                    )
             })
             .collect();
 
@@ -474,7 +568,9 @@ impl Render for SettingsView {
         div()
             .key_context("Settings")
             .track_focus(&self.focus)
-            .on_action(cx.listener(|_, _: &CancelSettings, _, cx| cx.emit(SettingsClosed::Cancelled)))
+            .on_action(
+                cx.listener(|_, _: &CancelSettings, _, cx| cx.emit(SettingsClosed::Cancelled)),
+            )
             .on_action(cx.listener(|this, _: &SaveSettings, _, cx| this.save(cx)))
             .flex_1()
             .min_h_0()
@@ -483,45 +579,64 @@ impl Render for SettingsView {
             .bg(bg)
             .text_color(fg)
             .child(
-                div().w(px(980.0)).max_w_full().h_full().h_flex().items_start().child(toc.h_full()).child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .v_flex()
-                        .child(body)
-                        .child(
-                            div()
-                                .v_flex()
-                                .gap_2()
-                                .px_8()
-                                .py_4()
-                                .border_t_1()
-                                .border_color(border)
-                                .children(problems.into_iter().map(|p| div().text_sm().text_color(danger).child(p)))
-                                .children(self.error.clone().map(|e| div().text_sm().text_color(danger).child(e)))
-                                .child(
-                                    div()
-                                        .h_flex()
-                                        .gap_2()
-                                        .justify_end()
-                                        .child(
-                                            Button::new("cancel")
-                                                .label("Cancel")
-                                                .tooltip("Esc")
-                                                .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsClosed::Cancelled))),
-                                        )
-                                        .child(
-                                            Button::new("save")
-                                                .primary()
-                                                .label("Save")
-                                                .tooltip("Ctrl+S")
-                                                .disabled(blocked)
-                                                .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
-                                        ),
-                                ),
-                        ),
-                ),
+                div()
+                    .w(px(980.0))
+                    .max_w_full()
+                    .h_full()
+                    .h_flex()
+                    .items_start()
+                    .child(toc.h_full())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .v_flex()
+                            .child(body)
+                            .child(
+                                div()
+                                    .v_flex()
+                                    .gap_2()
+                                    .px_8()
+                                    .py_4()
+                                    .border_t_1()
+                                    .border_color(border)
+                                    .children(
+                                        problems
+                                            .into_iter()
+                                            .map(|p| div().text_sm().text_color(danger).child(p)),
+                                    )
+                                    .children(
+                                        self.error
+                                            .clone()
+                                            .map(|e| div().text_sm().text_color(danger).child(e)),
+                                    )
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .gap_2()
+                                            .justify_end()
+                                            .child(
+                                                Button::new("cancel")
+                                                    .label("Cancel")
+                                                    .tooltip("Esc")
+                                                    .on_click(cx.listener(|_, _, _, cx| {
+                                                        cx.emit(SettingsClosed::Cancelled)
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("save")
+                                                    .primary()
+                                                    .label("Save")
+                                                    .tooltip("Ctrl+S")
+                                                    .disabled(blocked)
+                                                    .on_click(
+                                                        cx.listener(|this, _, _, cx| this.save(cx)),
+                                                    ),
+                                            ),
+                                    ),
+                            ),
+                    ),
             )
     }
 }

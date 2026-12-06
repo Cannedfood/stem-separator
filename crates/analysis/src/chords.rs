@@ -26,7 +26,11 @@ const SILENCE_RATIO: f32 = 0.03;
 
 pub fn chord_label(index: usize) -> String {
     let root = NOTE_NAMES[index % 12];
-    if index < 12 { root.to_string() } else { format!("{root}m") }
+    if index < 12 {
+        root.to_string()
+    } else {
+        format!("{root}m")
+    }
 }
 
 fn chord_tones(index: usize) -> [usize; 3] {
@@ -37,7 +41,11 @@ fn chord_tones(index: usize) -> [usize; 3] {
 
 /// One chord per interval between consecutive `boundaries` (beat times), merged into spans.
 /// `bass` is the chroma of the bass stem, if there is one.
-pub fn detect_chords(harmony: &Chroma, bass: Option<&Chroma>, boundaries: &[f64]) -> Vec<ChordSpan> {
+pub fn detect_chords(
+    harmony: &Chroma,
+    bass: Option<&Chroma>,
+    boundaries: &[f64],
+) -> Vec<ChordSpan> {
     if boundaries.len() < 2 {
         return Vec::new();
     }
@@ -79,18 +87,30 @@ pub fn detect_chords(harmony: &Chroma, bass: Option<&Chroma>, boundaries: &[f64]
     let mut best = scores[0];
     let mut back = vec![[0u8; N_CHORDS + 1]; n];
     for t in 1..n {
-        let (top, top_score) =
-            best.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, s)| (i, *s)).unwrap();
+        let (top, top_score) = best
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, s)| (i, *s))
+            .unwrap();
         let mut next = [0f32; N_CHORDS + 1];
         for s in 0..states {
-            let (from, value) =
-                if best[s] >= top_score - CHANGE_PENALTY { (s, best[s]) } else { (top, top_score - CHANGE_PENALTY) };
+            let (from, value) = if best[s] >= top_score - CHANGE_PENALTY {
+                (s, best[s])
+            } else {
+                (top, top_score - CHANGE_PENALTY)
+            };
             next[s] = value + scores[t][s];
             back[t][s] = from as u8;
         }
         best = next;
     }
-    let mut state = best.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i).unwrap();
+    let mut state = best
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, _)| i)
+        .unwrap();
     let mut path = vec![0usize; n];
     for t in (0..n).rev() {
         path[t] = state;
@@ -104,8 +124,14 @@ pub fn detect_chords(harmony: &Chroma, bass: Option<&Chroma>, boundaries: &[f64]
         }
         let label = chord_label(state);
         match spans.last_mut() {
-            Some(last) if last.label == label && (last.end_s - boundaries[t]).abs() < 1e-9 => last.end_s = boundaries[t + 1],
-            _ => spans.push(ChordSpan { start_s: boundaries[t], end_s: boundaries[t + 1], label }),
+            Some(last) if last.label == label && (last.end_s - boundaries[t]).abs() < 1e-9 => {
+                last.end_s = boundaries[t + 1]
+            }
+            _ => spans.push(ChordSpan {
+                start_s: boundaries[t],
+                end_s: boundaries[t + 1],
+                label,
+            }),
         }
     }
     spans
@@ -142,7 +168,11 @@ mod tests {
             let labels: Vec<&str> = spans.iter().map(|s| s.label.as_str()).collect();
             assert_eq!(labels, ["C", "G", "Am", "F"], "{spans:?}");
             for (i, s) in spans.iter().enumerate() {
-                assert!((s.start_s - i as f64 * 2.0).abs() < 0.51 && (s.end_s - (i + 1) as f64 * 2.0).abs() < 0.51, "{s:?}");
+                assert!(
+                    (s.start_s - i as f64 * 2.0).abs() < 0.51
+                        && (s.end_s - (i + 1) as f64 * 2.0).abs() < 0.51,
+                    "{s:?}"
+                );
             }
         }
     }

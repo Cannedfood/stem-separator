@@ -40,9 +40,17 @@ impl Resampler {
                 // distance from the tap's input sample to the output position
                 let d = (t as f64 - (HALF_TAPS as f64 - 1.0)) - frac;
                 let x = d * cutoff;
-                let sinc = if x.abs() < 1e-9 { 1.0 } else { (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x) };
+                let sinc = if x.abs() < 1e-9 {
+                    1.0
+                } else {
+                    (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x)
+                };
                 let w = d / HALF_TAPS as f64;
-                let win = if w.abs() >= 1.0 { 0.0 } else { bessel_i0(beta * (1.0 - w * w).sqrt()) / i0_beta };
+                let win = if w.abs() >= 1.0 {
+                    0.0
+                } else {
+                    bessel_i0(beta * (1.0 - w * w).sqrt()) / i0_beta
+                };
                 table[p * taps + t] = (sinc * win * cutoff) as f32;
             }
         }
@@ -111,14 +119,15 @@ mod tests {
     fn sine_survives_resampling() {
         let sr = 48000u32;
         let f = 1000.0f64;
-        let samples: Vec<f32> =
-            (0..sr).map(|n| (2.0 * std::f64::consts::PI * f * n as f64 / sr as f64).sin() as f32).collect();
+        let samples: Vec<f32> = (0..sr)
+            .map(|n| (2.0 * std::f64::consts::PI * f * n as f64 / sr as f64).sin() as f32)
+            .collect();
         let out = resample(AudioBuffer::new(sr, 1, samples), 44100);
         assert_eq!(out.frames(), 44100);
         let mut max_err = 0f32;
-        for n in 1000..43000 {
+        for (n, sample) in out.samples.iter().enumerate().take(43000).skip(1000) {
             let expect = (2.0 * std::f64::consts::PI * f * n as f64 / 44100.0).sin() as f32;
-            max_err = max_err.max((out.samples[n] - expect).abs());
+            max_err = max_err.max((sample - expect).abs());
         }
         assert!(max_err < 1e-3, "max err {max_err}");
     }
@@ -126,7 +135,9 @@ mod tests {
     /// Rendering piece by piece, as the loader does, gives exactly the one-shot result.
     #[test]
     fn rendering_in_pieces_matches_one_shot() {
-        let input: Vec<f32> = (0..20_000).map(|n| ((n * 37 % 211) as f32 / 211.0) - 0.5).collect();
+        let input: Vec<f32> = (0..20_000)
+            .map(|n| ((n * 37 % 211) as f32 / 211.0) - 0.5)
+            .collect();
         let whole = resample(AudioBuffer::new(44100, 2, input.clone()), 48000);
         let r = Resampler::new(44100, 48000);
         let total = r.out_frames(input.len() / 2);
@@ -134,8 +145,17 @@ mod tests {
         let (mut done, mut known) = (0usize, 0usize);
         while done < total {
             known = (known + 1500).min(input.len() / 2);
-            let ready = if known == input.len() / 2 { total } else { r.ready_frames(known).min(total) };
-            r.render(&input[..known * 2], 2, done, &mut pieces[done * 2..ready * 2]);
+            let ready = if known == input.len() / 2 {
+                total
+            } else {
+                r.ready_frames(known).min(total)
+            };
+            r.render(
+                &input[..known * 2],
+                2,
+                done,
+                &mut pieces[done * 2..ready * 2],
+            );
             done = ready;
         }
         assert_eq!(pieces, whole.samples);

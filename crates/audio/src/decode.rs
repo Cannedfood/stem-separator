@@ -12,8 +12,9 @@ use symphonia::core::meta::MetadataOptions;
 use crate::AudioBuffer;
 
 /// File extensions the scanner treats as audio.
-pub const AUDIO_EXTENSIONS: &[&str] =
-    &["mp3", "flac", "wav", "ogg", "oga", "m4a", "aac", "aiff", "aif", "opus"];
+pub const AUDIO_EXTENSIONS: &[&str] = &[
+    "mp3", "flac", "wav", "ogg", "oga", "m4a", "aac", "aiff", "aif", "opus",
+];
 
 /// Decodes an audio file packet by packet.
 pub struct Decoder {
@@ -38,9 +39,16 @@ impl Decoder {
             hint.with_extension(ext);
         }
         let format = symphonia::default::get_probe()
-            .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
+            .probe(
+                &hint,
+                mss,
+                FormatOptions::default(),
+                MetadataOptions::default(),
+            )
             .map_err(|e| anyhow!("unsupported format: {e}"))?;
-        let track = format.default_track(TrackType::Audio).ok_or_else(|| anyhow!("no audio track"))?;
+        let track = format
+            .default_track(TrackType::Audio)
+            .ok_or_else(|| anyhow!("no audio track"))?;
         let params = track
             .codec_params
             .as_ref()
@@ -67,7 +75,9 @@ impl Decoder {
             let packet = match self.format.next_packet() {
                 Ok(Some(p)) => p,
                 Ok(None) => return Ok(false),
-                Err(Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+                Err(Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    return Ok(false);
+                }
                 Err(e) if !self.decoded_any => return Err(anyhow!("read error: {e}")),
                 Err(_) => return Ok(false),
             };
@@ -100,5 +110,9 @@ pub fn decode_file(path: &Path) -> Result<AudioBuffer> {
     if decoder.channels == 0 || decoder.sample_rate == 0 || samples.is_empty() {
         return Err(anyhow!("file contains no audio"));
     }
-    Ok(AudioBuffer::new(decoder.sample_rate, decoder.channels, samples))
+    Ok(AudioBuffer::new(
+        decoder.sample_rate,
+        decoder.channels,
+        samples,
+    ))
 }

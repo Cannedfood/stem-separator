@@ -29,7 +29,13 @@ pub struct PeaksBuilder {
 
 impl PeaksBuilder {
     pub fn new(sample_rate: u32, channels: usize) -> Self {
-        Self { channels: channels.max(1), sample_rate, base: Vec::new(), open: (f32::MAX, f32::MIN, 0), frames: 0 }
+        Self {
+            channels: channels.max(1),
+            sample_rate,
+            base: Vec::new(),
+            open: (f32::MAX, f32::MIN, 0),
+            frames: 0,
+        }
     }
 
     /// Adds interleaved samples (whole frames).
@@ -62,7 +68,12 @@ const CACHE_MAGIC: &[u8; 8] = b"SSPEAKS1";
 /// Size and modification time of the audio file a peaks cache belongs to.
 fn source_stamp(audio: &Path) -> Option<(u64, u64)> {
     let meta = std::fs::metadata(audio).ok()?;
-    let mtime = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos() as u64;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos() as u64;
     Some((meta.len(), mtime))
 }
 
@@ -84,20 +95,36 @@ impl Peaks {
             let prev = levels.last().unwrap();
             let next = prev
                 .chunks(2)
-                .map(|c| (c.iter().map(|p| p.0).fold(f32::MAX, f32::min), c.iter().map(|p| p.1).fold(f32::MIN, f32::max)))
+                .map(|c| {
+                    (
+                        c.iter().map(|p| p.0).fold(f32::MAX, f32::min),
+                        c.iter().map(|p| p.1).fold(f32::MIN, f32::max),
+                    )
+                })
                 .collect();
             levels.push(next);
         }
-        Self { levels, frames, sample_rate }
+        Self {
+            levels,
+            frames,
+            sample_rate,
+        }
     }
 
     /// Writes the peaks next to `audio` so the waveform can be shown before the audio is decoded.
     pub fn save_cache(&self, audio: &Path) -> std::io::Result<()> {
-        let (len, mtime) = source_stamp(audio).ok_or_else(|| std::io::Error::other("audio file is missing"))?;
+        let (len, mtime) =
+            source_stamp(audio).ok_or_else(|| std::io::Error::other("audio file is missing"))?;
         let base = self.levels.first().map(|l| l.as_slice()).unwrap_or(&[]);
         let mut out = Vec::with_capacity(48 + base.len() * 8);
         out.extend_from_slice(CACHE_MAGIC);
-        for v in [len, mtime, self.frames as u64, self.sample_rate as u64, base.len() as u64] {
+        for v in [
+            len,
+            mtime,
+            self.frames as u64,
+            self.sample_rate as u64,
+            base.len() as u64,
+        ] {
             out.extend_from_slice(&v.to_le_bytes());
         }
         for (lo, hi) in base {
@@ -121,12 +148,21 @@ impl Peaks {
         }
         let (header, data) = rest.split_at_checked(40)?;
         let field = |i: usize| u64::from_le_bytes(header[i * 8..i * 8 + 8].try_into().unwrap());
-        if (field(0), field(1)) != source_stamp(audio)? || data.len() as u64 != field(4).checked_mul(8)? {
+        if (field(0), field(1)) != source_stamp(audio)?
+            || data.len() as u64 != field(4).checked_mul(8)?
+        {
             return None;
         }
         let base = data
-            .chunks_exact(8)
-            .map(|c| (f32::from_le_bytes(c[..4].try_into().unwrap()), f32::from_le_bytes(c[4..].try_into().unwrap())))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| {
+                (
+                    f32::from_le_bytes(c[..4].try_into().unwrap()),
+                    f32::from_le_bytes(c[4..].try_into().unwrap()),
+                )
+            })
             .collect();
         Some(Self::from_base(base, field(2) as usize, field(3) as u32))
     }
@@ -138,7 +174,9 @@ impl Peaks {
             return None;
         }
         let mut level = 0;
-        while level + 1 < self.levels.len() && ((BASE_BLOCK << (level + 1)) as f64) <= frames_per_pixel {
+        while level + 1 < self.levels.len()
+            && ((BASE_BLOCK << (level + 1)) as f64) <= frames_per_pixel
+        {
             level += 1;
         }
         let block = (BASE_BLOCK << level) as f64;
@@ -173,7 +211,9 @@ mod tests {
 
     #[test]
     fn pieces_and_cache_give_the_same_peaks() {
-        let samples: Vec<f32> = (0..50_000).map(|n| ((n * 31 % 997) as f32 / 997.0) - 0.5).collect();
+        let samples: Vec<f32> = (0..50_000)
+            .map(|n| ((n * 31 % 997) as f32 / 997.0) - 0.5)
+            .collect();
         let whole = Peaks::compute(&AudioBuffer::new(44100, 2, samples.clone()));
         let mut builder = PeaksBuilder::new(44100, 2);
         for piece in samples.chunks(1234 * 2) {
@@ -190,7 +230,10 @@ mod tests {
         assert!(Peaks::load_cache(&audio).is_none());
         whole.save_cache(&audio).unwrap();
         let cached = Peaks::load_cache(&audio).unwrap();
-        assert_eq!((cached.levels, cached.frames, cached.sample_rate), (whole.levels.clone(), 25_000, 44100));
+        assert_eq!(
+            (cached.levels, cached.frames, cached.sample_rate),
+            (whole.levels.clone(), 25_000, 44100)
+        );
         // A changed audio file invalidates the cache.
         std::fs::write(&audio, b"something else entirely").unwrap();
         assert!(Peaks::load_cache(&audio).is_none());

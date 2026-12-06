@@ -11,7 +11,9 @@ use walkdir::WalkDir;
 use crate::jobs::JobHandle;
 use crate::store::{NewTrack, Store};
 
-pub const AUDIO_EXTENSIONS: &[&str] = &["mp3", "flac", "wav", "ogg", "oga", "m4a", "aac", "aiff", "aif", "opus"];
+pub const AUDIO_EXTENSIONS: &[&str] = &[
+    "mp3", "flac", "wav", "ogg", "oga", "m4a", "aac", "aiff", "aif", "opus",
+];
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScanReport {
@@ -54,10 +56,14 @@ fn read_track(path: &Path) -> Result<NewTrack> {
     let tagged = lofty::read_from_path(path)?;
     let props = tagged.properties();
     let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
-    let text = |v: Option<std::borrow::Cow<'_, str>>| v.map(|s| s.trim().to_string()).unwrap_or_default();
+    let text =
+        |v: Option<std::borrow::Cow<'_, str>>| v.map(|s| s.trim().to_string()).unwrap_or_default();
     let mut title = text(tag.and_then(|t| t.title()));
     if title.is_empty() {
-        title = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        title = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
     }
     Ok(NewTrack {
         path: path.to_path_buf(),
@@ -100,11 +106,20 @@ pub fn scan(store: &Store, folders: &[PathBuf], job: &JobHandle) -> Result<ScanR
             if job.is_cancelled() {
                 return Ok(report);
             }
-            job.set_message(format!("Reading {}", path.file_name().unwrap_or_default().to_string_lossy()));
+            job.set_message(format!(
+                "Reading {}",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            ));
             let unchanged = match (std::fs::metadata(&path), store.track_fingerprint(&path)?) {
                 (Ok(md), Some((size, _))) if md.len() == size => {
-                    let mtime = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
-                    store.track_fingerprint(&path)?.map(|(_, m)| Some(m) == mtime.map(|d| d.as_secs() as i64)).unwrap_or(false)
+                    let mtime = md
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+                    store
+                        .track_fingerprint(&path)?
+                        .map(|(_, m)| Some(m) == mtime.map(|d| d.as_secs() as i64))
+                        .unwrap_or(false)
                 }
                 _ => false,
             };
@@ -125,6 +140,9 @@ pub fn scan(store: &Store, folders: &[PathBuf], job: &JobHandle) -> Result<ScanR
         report.missing += store.mark_missing_except(&folder, &seen)?;
     }
     report.missing += store.mark_missing_outside(folders)?;
-    job.set_message(format!("{} songs in library", report.found - report.skipped.len()));
+    job.set_message(format!(
+        "{} songs in library",
+        report.found - report.skipped.len()
+    ));
     Ok(report)
 }

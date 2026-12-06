@@ -55,7 +55,12 @@ impl SharedSamples {
 
 impl From<Vec<f32>> for SharedSamples {
     fn from(samples: Vec<f32>) -> Self {
-        Self(samples.into_iter().map(|s| AtomicU32::new(s.to_bits())).collect())
+        Self(
+            samples
+                .into_iter()
+                .map(|s| AtomicU32::new(s.to_bits()))
+                .collect(),
+        )
     }
 }
 
@@ -224,7 +229,15 @@ impl Transport {
             gains: [1.0; MAX_STEMS],
             master: 0.0,
         };
-        (Self { shared, tx, sample_rate }, mixer, trash_rx)
+        (
+            Self {
+                shared,
+                tx,
+                sample_rate,
+            },
+            mixer,
+            trash_rx,
+        )
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -236,7 +249,10 @@ impl Transport {
         self.shared.playing.store(false, Ordering::Relaxed);
         self.shared.loop_on.store(false, Ordering::Relaxed);
         self.shared.position.store(0, Ordering::Relaxed);
-        self.shared.frames.store(song.as_ref().map(|s| s.frames as u64).unwrap_or(0), Ordering::Relaxed);
+        self.shared.frames.store(
+            song.as_ref().map(|s| s.frames as u64).unwrap_or(0),
+            Ordering::Relaxed,
+        );
         let _ = self.tx.send(Command::Load(song));
     }
 
@@ -244,7 +260,10 @@ impl Transport {
         // Starting with a loop set: begin at the loop start unless already inside the loop.
         if self.shared.loop_on.load(Ordering::Relaxed) {
             let pos = self.pending_or_current_frame();
-            let (s, e) = (self.shared.loop_start.load(Ordering::Relaxed), self.shared.loop_end.load(Ordering::Relaxed));
+            let (s, e) = (
+                self.shared.loop_start.load(Ordering::Relaxed),
+                self.shared.loop_end.load(Ordering::Relaxed),
+            );
             if pos < s || pos >= e {
                 self.seek_frame(s);
             }
@@ -291,8 +310,12 @@ impl Transport {
         match range {
             Some((a, b)) if b > a => {
                 let sr = self.sample_rate as f64;
-                self.shared.loop_start.store((a.max(0.0) * sr).round() as u64, Ordering::Relaxed);
-                self.shared.loop_end.store((b * sr).round() as u64, Ordering::Relaxed);
+                self.shared
+                    .loop_start
+                    .store((a.max(0.0) * sr).round() as u64, Ordering::Relaxed);
+                self.shared
+                    .loop_end
+                    .store((b * sr).round() as u64, Ordering::Relaxed);
                 self.shared.loop_on.store(true, Ordering::Relaxed);
             }
             _ => self.shared.loop_on.store(false, Ordering::Relaxed),
@@ -314,7 +337,11 @@ pub fn effective_gains(stems: &[(f64, bool, bool)]) -> Vec<f32> {
     stems
         .iter()
         .map(|&(db, muted, soloed)| {
-            if muted || (any_solo && !soloed) { 0.0 } else { 10f64.powf(db / 20.0) as f32 }
+            if muted || (any_solo && !soloed) {
+                0.0
+            } else {
+                10f64.powf(db / 20.0) as f32
+            }
         })
         .collect()
 }
@@ -329,8 +356,12 @@ pub struct Engine {
 impl Engine {
     pub fn new() -> Result<Self> {
         let host = cpal::default_host();
-        let device = host.default_output_device().ok_or_else(|| anyhow!("no audio output device"))?;
-        let supported = device.default_output_config().map_err(|e| anyhow!("audio device: {e}"))?;
+        let device = host
+            .default_output_device()
+            .ok_or_else(|| anyhow!("no audio output device"))?;
+        let supported = device
+            .default_output_config()
+            .map_err(|e| anyhow!("audio device: {e}"))?;
         let format = supported.sample_format();
         let config: cpal::StreamConfig = supported.into();
         let sample_rate = config.sample_rate as u32;
@@ -368,8 +399,14 @@ impl Engine {
             SampleFormat::U16 => build::<u16>(&device, config, channels, mixer)?,
             other => return Err(anyhow!("unsupported output sample format {other}")),
         };
-        stream.play().map_err(|e| anyhow!("starting audio stream: {e}"))?;
-        Ok(Self { transport, trash, _stream: stream })
+        stream
+            .play()
+            .map_err(|e| anyhow!("starting audio stream: {e}"))?;
+        Ok(Self {
+            transport,
+            trash,
+            _stream: stream,
+        })
     }
 
     pub fn transport(&self) -> &Transport {
@@ -392,7 +429,11 @@ mod tests {
     fn song(frames: usize) -> Arc<Song> {
         let ramp: Vec<f32> = (0..frames).flat_map(|i| [i as f32, i as f32]).collect();
         let ones = vec![1000.0f32; frames * 2];
-        Arc::new(Song { sample_rate: SR, frames, stems: vec![ramp.into(), ones.into()] })
+        Arc::new(Song {
+            sample_rate: SR,
+            frames,
+            stems: vec![ramp.into(), ones.into()],
+        })
     }
 
     fn render(mixer: &mut Mixer, frames: usize) -> Vec<f32> {
@@ -442,9 +483,18 @@ mod tests {
 
     #[test]
     fn gains_mute_and_solo() {
-        assert_eq!(effective_gains(&[(0.0, false, false), (0.0, true, false)]), vec![1.0, 0.0]);
-        assert_eq!(effective_gains(&[(0.0, false, false), (0.0, false, true)]), vec![0.0, 1.0]);
-        assert_eq!(effective_gains(&[(0.0, true, true), (0.0, false, false)]), vec![0.0, 0.0]);
+        assert_eq!(
+            effective_gains(&[(0.0, false, false), (0.0, true, false)]),
+            vec![1.0, 0.0]
+        );
+        assert_eq!(
+            effective_gains(&[(0.0, false, false), (0.0, false, true)]),
+            vec![0.0, 1.0]
+        );
+        assert_eq!(
+            effective_gains(&[(0.0, true, true), (0.0, false, false)]),
+            vec![0.0, 0.0]
+        );
         assert!((effective_gains(&[(-6.0, false, false)])[0] - 0.5012).abs() < 1e-3);
 
         let (t, mut m, _trash) = Transport::new(SR);

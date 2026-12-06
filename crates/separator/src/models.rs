@@ -29,7 +29,8 @@ pub struct ModelFile {
 impl ModelManifest {
     pub fn load(models_dir: &Path, name: &str) -> Result<Self> {
         let path = models_dir.join(format!("{name}.json"));
-        let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
         Ok(serde_json::from_str(&text)?)
     }
 
@@ -39,14 +40,21 @@ impl ModelManifest {
 
     /// True if the manifest and every model file exist with the right size.
     pub fn is_installed(models_dir: &Path, name: &str) -> bool {
-        let Ok(m) = Self::load(models_dir, name) else { return false };
+        let Ok(m) = Self::load(models_dir, name) else {
+            return false;
+        };
         m.files.iter().all(|f| {
-            std::fs::metadata(models_dir.join(&f.file)).map(|md| md.len() == f.size).unwrap_or(false)
+            std::fs::metadata(models_dir.join(&f.file))
+                .map(|md| md.len() == f.size)
+                .unwrap_or(false)
         })
     }
 
     pub fn file_paths(&self, models_dir: &Path) -> Vec<PathBuf> {
-        self.files.iter().map(|f| models_dir.join(&f.file)).collect()
+        self.files
+            .iter()
+            .map(|f| models_dir.join(&f.file))
+            .collect()
     }
 }
 
@@ -96,7 +104,10 @@ pub fn install_from_dir(src_dir: &Path, models_dir: &Path, name: &str) -> Result
         }
         std::fs::copy(&src, models_dir.join(&f.file))?;
     }
-    std::fs::copy(src_dir.join(format!("{name}.json")), models_dir.join(format!("{name}.json")))?;
+    std::fs::copy(
+        src_dir.join(format!("{name}.json")),
+        models_dir.join(format!("{name}.json")),
+    )?;
     Ok(())
 }
 
@@ -109,9 +120,21 @@ pub struct CatalogEntry {
 }
 
 pub const CATALOG: &[CatalogEntry] = &[
-    CatalogEntry { name: "htdemucs", description: "Drums, bass, vocals, other. Fast; the default.", approx_size: 175_000_000 },
-    CatalogEntry { name: "htdemucs_ft", description: "Same four stems, fine-tuned. Better quality, about 4× slower.", approx_size: 700_000_000 },
-    CatalogEntry { name: "htdemucs_6s", description: "Adds guitar and piano stems (piano quality is limited).", approx_size: 115_000_000 },
+    CatalogEntry {
+        name: "htdemucs",
+        description: "Drums, bass, vocals, other. Fast; the default.",
+        approx_size: 175_000_000,
+    },
+    CatalogEntry {
+        name: "htdemucs_ft",
+        description: "Same four stems, fine-tuned. Better quality, about 4× slower.",
+        approx_size: 700_000_000,
+    },
+    CatalogEntry {
+        name: "htdemucs_6s",
+        description: "Adds guitar and piano stems (piano quality is limited).",
+        approx_size: 115_000_000,
+    },
 ];
 
 /// Models the song analysis uses; installed like the separation models but never chosen

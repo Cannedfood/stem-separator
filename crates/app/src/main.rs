@@ -33,16 +33,26 @@ impl Workspace {
     fn new(backend: Rc<Backend>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let library = cx.new(|cx| LibraryPanel::new(backend.clone(), window, cx));
         let daw = cx.new(|cx| DawView::new(backend.clone(), window, cx));
-        let sub = cx.subscribe_in(&library, window, |this, _, event: &OpenTrack, window, cx| {
-            let id = event.0;
-            this.daw.update(cx, |daw, cx| daw.open_track(id, window, cx));
-        });
+        let sub = cx.subscribe_in(
+            &library,
+            window,
+            |this, _, event: &OpenTrack, window, cx| {
+                let id = event.0;
+                this.daw
+                    .update(cx, |daw, cx| daw.open_track(id, window, cx));
+            },
+        );
 
         // Poll background jobs: cheap, and keeps progress displays moving.
         cx.spawn_in(window, async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_millis(120)).await;
-                if this.update_in(cx, |this, window, cx| this.tick(window, cx)).is_err() {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                if this
+                    .update_in(cx, |this, window, cx| this.tick(window, cx))
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -51,16 +61,28 @@ impl Workspace {
 
         backend.scan_library();
         // Development aid: open a track straight away.
-        if let Some(id) = std::env::var("STEMSEP_OPEN_TRACK").ok().and_then(|v| v.parse::<i64>().ok()) {
+        if let Some(id) = std::env::var("STEMSEP_OPEN_TRACK")
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+        {
             daw.update(cx, |daw, cx| daw.open_track(id, window, cx));
             if std::env::var_os("STEMSEP_OPEN_STEMS_DIALOG").is_some() {
                 let daw = daw.clone();
-                cx.defer_in(window, move |_, window, cx| daw.update(cx, |daw, cx| daw.open_stems_dialog(window, cx)));
+                cx.defer_in(window, move |_, window, cx| {
+                    daw.update(cx, |daw, cx| daw.open_stems_dialog(window, cx))
+                });
             }
         }
         // Shortcuts need the focus somewhere inside the workspace.
         daw.update(cx, |daw, cx| daw.focus(window, cx));
-        Self { backend, library, daw, last_generation: 0, was_active: false, _subscriptions: vec![sub] }
+        Self {
+            backend,
+            library,
+            daw,
+            last_generation: 0,
+            was_active: false,
+            _subscriptions: vec![sub],
+        }
     }
 
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -83,7 +105,9 @@ impl Render for Workspace {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let library = self.library.clone();
         daw::bind_shortcuts(div().key_context("Workspace"), &self.daw)
-            .on_action(move |_: &FocusSearch, window, cx| library.update(cx, |library, cx| library.focus_search(window, cx)))
+            .on_action(move |_: &FocusSearch, window, cx| {
+                library.update(cx, |library, cx| library.focus_search(window, cx))
+            })
             .h_flex()
             .flex_1()
             .min_h_0()
@@ -116,43 +140,63 @@ impl Shell {
                 if std::env::var_os("STEMSEP_OPEN_SETTINGS").is_some() {
                     cx.defer_in(window, |this, window, cx| this.open_settings(window, cx));
                 }
-                Self { screen: Self::workspace(window, cx), _subscription: None }
+                Self {
+                    screen: Self::workspace(window, cx),
+                    _subscription: None,
+                }
             }
             Ok(settings) => {
                 let wizard = cx.new(|cx| Wizard::new(path, settings, window, cx));
-                let sub = cx.subscribe_in(&wizard, window, |this, _, _: &SetupFinished, window, cx| {
-                    this.screen = Self::workspace(window, cx);
-                    cx.notify();
-                });
-                Self { screen: Screen::Wizard(wizard), _subscription: Some(sub) }
+                let sub =
+                    cx.subscribe_in(&wizard, window, |this, _, _: &SetupFinished, window, cx| {
+                        this.screen = Self::workspace(window, cx);
+                        cx.notify();
+                    });
+                Self {
+                    screen: Screen::Wizard(wizard),
+                    _subscription: Some(sub),
+                }
             }
-            Err(e) => Self { screen: Screen::Failed(format!("{e:#}")), _subscription: None },
+            Err(e) => Self {
+                screen: Screen::Failed(format!("{e:#}")),
+                _subscription: None,
+            },
         }
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Screen::Workspace(workspace) = &self.screen else { return };
+        let Screen::Workspace(workspace) = &self.screen else {
+            return;
+        };
         let workspace = workspace.clone();
         workspace.read(cx).backend.transport.pause();
         let path = workspace.read(cx).backend.settings_path.clone();
         let settings = workspace.read(cx).backend.settings.borrow().clone();
         let view = cx.new(|cx| SettingsView::new(path, settings, window, cx));
-        self._subscription = Some(cx.subscribe_in(&view, window, |this, _, event: &SettingsClosed, window, cx| {
-            let Screen::Settings(_, workspace) = &this.screen else { return };
-            this.screen = match event {
-                SettingsClosed::Cancelled => Screen::Workspace(workspace.clone()),
-                // Rebuild everything from the saved settings: storage locations may have changed.
-                SettingsClosed::Saved => Self::workspace(window, cx),
-            };
-            cx.notify();
-        }));
+        self._subscription = Some(cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &SettingsClosed, window, cx| {
+                let Screen::Settings(_, workspace) = &this.screen else {
+                    return;
+                };
+                this.screen = match event {
+                    SettingsClosed::Cancelled => Screen::Workspace(workspace.clone()),
+                    // Rebuild everything from the saved settings: storage locations may have changed.
+                    SettingsClosed::Saved => Self::workspace(window, cx),
+                };
+                cx.notify();
+            },
+        ));
         self.screen = Screen::Settings(view, workspace);
         cx.notify();
     }
 
     fn workspace(window: &mut Window, cx: &mut Context<Self>) -> Screen {
         match Backend::new() {
-            Ok(backend) => Screen::Workspace(cx.new(|cx| Workspace::new(Rc::new(backend), window, cx))),
+            Ok(backend) => {
+                Screen::Workspace(cx.new(|cx| Workspace::new(Rc::new(backend), window, cx)))
+            }
             Err(e) => Screen::Failed(format!("{e:#}")),
         }
     }
@@ -167,7 +211,9 @@ impl Render for Shell {
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
+            )
             .child(
                 TitleBar::new()
                     .child(div().text_sm().child("Stem Separator"))
@@ -177,7 +223,9 @@ impl Render for Shell {
                                 .xsmall()
                                 .label("Settings")
                                 .tooltip("Ctrl+,")
-                                .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_settings(window, cx)
+                                })),
                         )
                     })),
             )
@@ -199,27 +247,39 @@ impl Render for Shell {
 }
 
 fn main() {
-    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
-        gpui_kit::init(cx);
-        Theme::change(ThemeMode::Dark, None, cx);
-        daw::init(cx);
-        settings_view::bind_keys(cx);
-        cx.bind_keys([
-            KeyBinding::new("ctrl-,", OpenSettings, Some("Workspace")),
-            KeyBinding::new("ctrl-f", FocusSearch, Some("Workspace")),
-            KeyBinding::new("ctrl-q", Quit, None),
-        ]);
-        cx.on_action(|_: &Quit, cx| cx.quit());
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1400.), px(820.)), cx))),
-            titlebar: Some(TitlebarOptions { title: Some("Stem Separator".into()), ..TitleBar::title_bar_options() }),
-            window_decorations: Some(WindowDecorations::Client),
-            // The shadow around a client-decorated window is drawn inside the window.
-            window_background: WindowBackgroundAppearance::Transparent,
-            window_min_size: Some(size(px(900.), px(500.))),
-            ..TitleBar::window_options()
-        };
-        gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Shell::new(window, cx))).expect("failed to open window");
-        cx.activate(true);
-    });
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            Theme::change(ThemeMode::Dark, None, cx);
+            daw::init(cx);
+            settings_view::bind_keys(cx);
+            cx.bind_keys([
+                KeyBinding::new("ctrl-,", OpenSettings, Some("Workspace")),
+                KeyBinding::new("ctrl-f", FocusSearch, Some("Workspace")),
+                KeyBinding::new("ctrl-q", Quit, None),
+            ]);
+            cx.on_action(|_: &Quit, cx| cx.quit());
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(1400.), px(820.)),
+                    cx,
+                ))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Stem Separator".into()),
+                    ..TitleBar::title_bar_options()
+                }),
+                window_decorations: Some(WindowDecorations::Client),
+                // The shadow around a client-decorated window is drawn inside the window.
+                window_background: WindowBackgroundAppearance::Transparent,
+                window_min_size: Some(size(px(900.), px(500.))),
+                ..TitleBar::window_options()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| Shell::new(window, cx))
+            })
+            .expect("failed to open window");
+            cx.activate(true);
+        });
 }
