@@ -10,8 +10,10 @@ Allow musicians and artists to easily separate stems for DJ samples, learning an
 ## Principles
 
 * **Free, open source, local and private.**
-  * Songs never leave the machine. No account, no telemetry.
+  * Songs never leave the machine. No account.
   * Works offline once the models are installed.
+  * Nothing about the user or their use of the app is sent anywhere, except analytics they
+    agreed to (see "Transparent analytics").
 * **Models free for any use by default.**
   * What the app does out of the box uses models that may be used for anything.
   * Where the use of a model is restricted, it is very obvious that it is, and how.
@@ -34,6 +36,11 @@ Allow musicians and artists to easily separate stems for DJ samples, learning an
 * **Honest about uncertainty.** Detected values (key, tempo, chords, sections) show when they
   are unsure and can always be corrected by hand. A manual edit is never overwritten by a
   later automatic run.
+* **Transparent analytics.**
+  * All analytics must have the goal of improving the software for all users.
+  * Whenever they are collected, the user is shown the specific goal they serve and example
+    data that is as close as possible to what will be sent.
+  * No dark patterns that nudge users one way or the other in consenting or refusing.
 * **Colour and icons cannot replace a descriptive name.**
 * **Prominent attribution.** Core third-party pieces receive prominent attribution, whether
   they require it or not; ideally at every place where they can be selected. This is weighed
