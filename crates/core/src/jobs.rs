@@ -120,7 +120,11 @@ impl JobHandle {
         self.0.message.lock().clone()
     }
 
-    fn snapshot(&self) -> JobSnapshot {
+    pub fn cancel(&self) {
+        self.0.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> JobSnapshot {
         let done = self.0.done.load(Ordering::Relaxed);
         let total = self.0.total.load(Ordering::Relaxed);
         let status = *self.0.status.lock();

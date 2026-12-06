@@ -1,6 +1,7 @@
 mod backend;
 mod daw;
 mod library;
+mod wizard;
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -11,6 +12,8 @@ use gpui_kit::*;
 use crate::backend::Backend;
 use crate::daw::DawView;
 use crate::library::{LibraryPanel, OpenTrack};
+use crate::wizard::{SetupFinished, Wizard};
+use stemsep_core::Settings;
 
 struct Workspace {
     backend: Rc<Backend>,
@@ -66,6 +69,52 @@ impl Workspace {
 }
 
 impl Render for Workspace {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().h_flex().flex_1().min_h_0().child(self.library.clone()).child(self.daw.clone())
+    }
+}
+
+enum Screen {
+    Wizard(Entity<Wizard>),
+    Workspace(Entity<Workspace>),
+    Failed(String),
+}
+
+/// Window root: the setup wizard on first launch, the workspace afterwards.
+struct Shell {
+    screen: Screen,
+    _subscription: Option<Subscription>,
+}
+
+impl Shell {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let path = Settings::default_path();
+        let force_wizard = std::env::var_os("STEMSEP_WIZARD").is_some();
+        match Settings::load(&path) {
+            Ok(settings) if settings.setup_completed && !force_wizard => {
+                Self { screen: Self::workspace(window, cx), _subscription: None }
+            }
+            Ok(settings) => {
+                let wizard = cx.new(|cx| Wizard::new(path, settings, window, cx));
+                let sub = cx.subscribe_in(&wizard, window, |this, _, _: &SetupFinished, window, cx| {
+                    this.screen = Self::workspace(window, cx);
+                    cx.notify();
+                });
+                Self { screen: Screen::Wizard(wizard), _subscription: Some(sub) }
+            }
+            Err(e) => Self { screen: Screen::Failed(format!("{e:#}")), _subscription: None },
+        }
+    }
+
+    fn workspace(window: &mut Window, cx: &mut Context<Self>) -> Screen {
+        match Backend::new() {
+            Ok(backend) => Screen::Workspace(cx.new(|cx| Workspace::new(Rc::new(backend), window, cx))),
+            Err(e) => Screen::Failed(format!("{e:#}")),
+        }
+    }
+}
+
+impl Render for Shell {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // GNOME does not draw decorations for Wayland clients, so the app draws its own title
         // bar; the border, shadow and resize handles come from the `Root` that `open_window` adds.
@@ -75,23 +124,27 @@ impl Render for Workspace {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(TitleBar::new().child(div().text_sm().child("Stem Separator")))
-            .child(div().h_flex().flex_1().min_h_0().child(self.library.clone()).child(self.daw.clone()))
+            .child(match &self.screen {
+                Screen::Wizard(w) => w.clone().into_any_element(),
+                Screen::Workspace(w) => w.clone().into_any_element(),
+                Screen::Failed(e) => div()
+                    .flex_1()
+                    .v_flex()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .text_color(cx.theme().danger)
+                    .child(format!("Stem Separator could not start: {e}"))
+                    .into_any_element(),
+            })
     }
 }
 
 fn main() {
-    let backend = match Backend::new() {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("stem-separator could not start: {e:#}");
-            std::process::exit(1);
-        }
-    };
     gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
         daw::init(cx);
-        let backend = Rc::new(backend);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1400.), px(820.)), cx))),
             titlebar: Some(TitlebarOptions { title: Some("Stem Separator".into()), ..TitleBar::title_bar_options() }),
@@ -101,8 +154,7 @@ fn main() {
             window_min_size: Some(size(px(900.), px(500.))),
             ..TitleBar::window_options()
         };
-        gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Workspace::new(backend, window, cx)))
-            .expect("failed to open window");
+        gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Shell::new(window, cx))).expect("failed to open window");
         cx.activate(true);
     });
 }

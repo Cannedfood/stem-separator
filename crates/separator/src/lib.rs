@@ -3,6 +3,7 @@
 pub mod demucs;
 pub mod download;
 pub mod pipeline;
+pub mod setup;
 pub mod models;
 pub mod stft;
 

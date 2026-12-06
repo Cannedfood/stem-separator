@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 anyhow = "1.0.105"
 directories = "6.0.0"
+fs4 = "1.1.1"
 lofty = "0.26.0"
 parking_lot = "0.13.0"
 rusqlite = { version = "0.43.0", features = ["bundled"] }

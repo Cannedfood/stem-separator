@@ -13,7 +13,7 @@ Status of the repo when this was written: empty Cargo project (`src/main.rs` hel
 
 ## Status (2026-12-06)
 
-M0–M6 are implemented; M7 (setup wizard) and M8 (polish, packaging) are not started.
+M0–M7 are implemented; M8 (polish, packaging) is not started.
 
 | Milestone | State | Checked how |
 |---|---|---|
@@ -24,6 +24,7 @@ M0–M6 are implemented; M7 (setup wizard) and M8 (polish, packaging) are not st
 | M4 app shell + library | built | screenshot only |
 | M5 DAW view | built | screenshot only |
 | M6 tempo map + sections | built | screenshot of stored data only |
+| M7 setup wizard | built | unattended run tested end to end in a sandbox (scan, model install from a folder, whole-library separation, warnings report); question pages checked by screenshot, their buttons and pickers not clicked |
 
 **Not exercised:** everything that needs mouse or keyboard in the app — search typing,
 Add folder, Separate button, play/pause, mute/solo/volume, zoom/scroll, dragging selections,
@@ -41,10 +42,13 @@ Deviations from the plan below:
 * Tempo events and section names are edited in the transport bar after selecting them, not
   inline; tempo markers cannot be dragged (delete and re-add). The first downbeat is set with
   "Set bar 1 here" at the playhead.
-* Until the wizard exists, folders are added with "Add folder…" in the library panel, and the
-  model is installed by hand (no download host yet, see open decision 2):
+* The wizard's "Model source" is a web address or a local folder of exported models; there is
+  no download host yet (open decision 2), so for now point it at `<repo>/models`. The HTTP
+  download path is written but has never run against a server. Manual install also works:
   `cd tools/export && uv run export.py htdemucs`, then
   `cargo run -p stemsep-cli -- install-model models htdemucs`.
+* The wizard offers CPU only; there is no GPU runtime download yet.
+* `STEMSEP_WIZARD=1` shows the wizard even after setup was completed.
 * `STEMSEP_CONFIG_DIR` points the app and CLI at a different settings directory (used for testing).
 
 ---

@@ -16,12 +16,13 @@ pub fn ensure_model(settings: &Settings, model: &str, job: &JobHandle) -> Result
     if ModelManifest::is_installed(&dir, model) {
         return Ok(());
     }
-    match &settings.separation.models_base_url {
-        Some(url) => download_model(&dir, url, model, job).map(|_| ()),
-        None => Err(anyhow!(
-            "model '{model}' is not installed in {} and no download location is configured",
-            dir.display()
-        )),
+    match settings.separation.models_base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(url) if crate::models::is_url(url) => download_model(&dir, url, model, job).map(|_| ()),
+        Some(folder) => {
+            job.set_message(format!("Installing {model}"));
+            crate::models::install_from_dir(std::path::Path::new(folder), &dir, model)
+        }
+        None => Err(anyhow!("model '{model}' is not installed and no model source is configured")),
     }
 }
 

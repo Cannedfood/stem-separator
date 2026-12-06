@@ -16,7 +16,14 @@ pub struct Demucs {
     pub manifest: ModelManifest,
     sessions: Vec<Session>,
     stft: Stft,
-    _env: ort::environment::Environment,
+}
+
+/// ONNX Runtime allows one environment per process; it is created on first use and shared.
+fn environment() -> Result<&'static ort::environment::Environment> {
+    static ENV: std::sync::OnceLock<std::result::Result<ort::environment::Environment, String>> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| ort::init().build().map_err(|e| e.to_string()))
+        .as_ref()
+        .map_err(|e| anyhow!("onnxruntime init: {e}"))
 }
 
 impl Demucs {
@@ -25,11 +32,11 @@ impl Demucs {
         if manifest.channels != 2 {
             bail!("only stereo models are supported");
         }
-        let env = ort::init().build().map_err(|e| anyhow!("onnxruntime init: {e}"))?;
+        let env = environment()?;
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
         let mut sessions = Vec::new();
         for path in manifest.file_paths(models_dir) {
-            let session = Session::builder(&env)
+            let session = Session::builder(env)
                 .and_then(|b| b.with_optimization_level(GraphOptimizationLevel::Level3).map_err(Into::into))
                 .and_then(|b| b.with_intra_threads(threads).map_err(Into::into))
                 .and_then(|mut b| b.commit_from_file(&path))
@@ -37,7 +44,7 @@ impl Demucs {
             sessions.push(session);
         }
         let stft = Stft::new(manifest.nfft, manifest.hop);
-        Ok(Self { manifest, sessions, stft, _env: env })
+        Ok(Self { manifest, sessions, stft })
     }
 
     pub fn sources(&self) -> &[String] {
@@ -179,5 +186,26 @@ impl Demucs {
                 AudioBuffer::new(audio.sample_rate, 2, samples)
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Needs the exported model in `<repo>/models`; skipped when it is not there.
+    #[test]
+    fn model_can_be_loaded_more_than_once_per_process() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+        if !ModelManifest::is_installed(&dir, "htdemucs") {
+            eprintln!("skipped: no exported model");
+            return;
+        }
+        let first = Demucs::load(&dir, "htdemucs").unwrap();
+        drop(first);
+        let mut second = Demucs::load(&dir, "htdemucs").unwrap();
+        let seg = second.manifest.segment_samples;
+        let out = second.run_segment(&vec![0.0; 2 * seg]).unwrap();
+        assert_eq!(out.len(), 4);
     }
 }

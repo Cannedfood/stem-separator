@@ -137,3 +137,25 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 }
+
+/// Free space on the filesystem that holds `path` (or its nearest existing ancestor).
+pub fn free_space(path: &Path) -> Option<u64> {
+    let mut p = path;
+    loop {
+        if p.exists() {
+            return fs4::available_space(p).ok();
+        }
+        p = p.parent()?;
+    }
+}
+
+/// True if `dir` exists or can be created, and a file can be written into it.
+pub fn is_writable_dir(dir: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(".stem-separator-write-test");
+    let ok = std::fs::write(&probe, b"").is_ok();
+    std::fs::remove_file(&probe).ok();
+    ok
+}

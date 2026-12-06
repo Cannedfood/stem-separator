@@ -99,3 +99,22 @@ pub fn install_from_dir(src_dir: &Path, models_dir: &Path, name: &str) -> Result
     std::fs::copy(src_dir.join(format!("{name}.json")), models_dir.join(format!("{name}.json")))?;
     Ok(())
 }
+
+/// A model the app knows how to offer.
+pub struct CatalogEntry {
+    pub name: &'static str,
+    pub description: &'static str,
+    /// Approximate download size in bytes.
+    pub approx_size: u64,
+}
+
+pub const CATALOG: &[CatalogEntry] = &[
+    CatalogEntry { name: "htdemucs", description: "Drums, bass, vocals, other. Fast; the default.", approx_size: 175_000_000 },
+    CatalogEntry { name: "htdemucs_ft", description: "Same four stems, fine-tuned. Better quality, about 4× slower.", approx_size: 700_000_000 },
+    CatalogEntry { name: "htdemucs_6s", description: "Adds guitar and piano stems (piano quality is limited).", approx_size: 180_000_000 },
+];
+
+/// True if `source` is an http(s) URL rather than a local folder.
+pub fn is_url(source: &str) -> bool {
+    source.starts_with("http://") || source.starts_with("https://")
+}
