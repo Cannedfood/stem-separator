@@ -127,11 +127,10 @@ What needs Python — **only at development time, never shipped**:
 * `tools/export/` : a small script (run with `uv`) that loads the official Demucs
   checkpoints, wraps the model so STFT/iSTFT are outside, exports ONNX, and writes a
   reference input/output pair used by a Rust parity test.
-* There is no download host for the exported `.onnx` files yet (open decision 2). The
-  "model source" setting is a web address or a local folder of exported models; for now
-  point it at `<repo>/models`. The HTTP download path is written but has never run against a
-  server. By hand: `cd tools/export && uv run export.py htdemucs`, then
-  `cargo run -p stemsep-cli -- install-model models htdemucs`.
+* The exported models are published at `https://aze.band/stems/models`, which is the default
+  of the "model source" setting; it can also be another web address or a local folder of
+  exported models such as `<repo>/models`. By hand: `cd tools/export && uv run export.py
+  htdemucs`, then `cargo run -p stemsep-cli -- install-model models htdemucs`.
 
 The Python fallback considered at the start (a bundled CPython running Demucs) was not
 needed: M0 showed that the Rust output matches PyTorch.
@@ -574,7 +573,7 @@ Not built. Roughly by value; the first group is what the app feels incomplete wi
    moved/deleted files (matched by content hash), removing stems to free disk space, and a
    disk-usage view.
 5. **Model and separation management** — downloading and deleting models from the UI,
-   deleting a single separation; a download host for the models (open decision 2).
+   deleting a single separation.
 6. **Job queue panel** — see, reorder, cancel queued separations; batch-separate a
    multi-selection.
 7. **Settings, remaining** — moving existing data when a folder changes, re-running the

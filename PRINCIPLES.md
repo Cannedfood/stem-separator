@@ -12,8 +12,6 @@ Some of the goals described later are not yet met:
 * GPU separation has only been run on an AMD card. The GPU runtime the app builds on exists
   for 64-bit Windows, 64-bit Linux and Apple Silicon only.
 * There is no app bundle of any kind yet; the app is run from the source tree.
-* Setting it up needs technical knowledge: there is no download location for the models, so
-  they have to be exported and installed by hand.
 * Nothing is MIDI-controllable.
 * "Instant" has never been measured.
 * Separating and analysing cannot be cancelled from the main window.

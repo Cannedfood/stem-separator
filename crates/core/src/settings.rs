@@ -4,6 +4,9 @@ use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
+/// Where the models are published; the model source of a fresh install.
+pub const DEFAULT_MODELS_URL: &str = "https://aze.band/stems/models";
+
 fn project_dirs() -> ProjectDirs {
     ProjectDirs::from("", "", "stem-separator").expect("no home directory")
 }
@@ -43,7 +46,8 @@ pub struct SeparationSettings {
     pub device: String,
     /// on_demand | upfront
     pub download_models: String,
-    /// Where model files are downloaded from (`<base_url>/<file>`).
+    /// Where model files come from: a web address (`<base_url>/<file>`) or a folder of
+    /// exported models. `None` is not written to the file, so it loads as the default again.
     pub models_base_url: Option<String>,
     /// flac | wav | ogg | mp3: the file format new stems are written in.
     pub stem_format: String,
@@ -75,7 +79,7 @@ impl Default for SeparationSettings {
             default_model: "htdemucs".into(),
             device: "auto".into(),
             download_models: "on_demand".into(),
-            models_base_url: None,
+            models_base_url: Some(DEFAULT_MODELS_URL.into()),
             stem_format: "flac".into(),
         }
     }
@@ -180,6 +184,10 @@ mod tests {
         let partial = Settings::load(&path).unwrap();
         assert_eq!(partial.data_dir, PathBuf::from("/x"));
         assert_eq!(partial.separation.default_model, "htdemucs");
+        assert_eq!(
+            partial.separation.models_base_url.as_deref(),
+            Some(DEFAULT_MODELS_URL)
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }
