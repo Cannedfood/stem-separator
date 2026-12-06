@@ -1,0 +1,95 @@
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::Result;
+use stemsep_audio::engine::{Engine, Transport};
+use stemsep_core::jobs::{Jobs, Lane};
+use stemsep_core::{Settings, Store, scanner};
+use stemsep_separator::pipeline;
+
+/// Everything the views share that is not UI state.
+pub struct Backend {
+    pub settings_path: PathBuf,
+    pub settings: RefCell<Settings>,
+    pub store: Arc<Store>,
+    pub jobs: Jobs,
+    pub transport: Transport,
+    /// Set when no audio output could be opened; the app still works, silently.
+    pub audio_error: Option<String>,
+    engine: Option<Engine>,
+}
+
+impl Backend {
+    pub fn new() -> Result<Self> {
+        let settings_path = Settings::default_path();
+        let settings = Settings::load(&settings_path)?;
+        let store = Arc::new(Store::open(&settings.db_path())?);
+        let (engine, transport, audio_error) = match Engine::new() {
+            Ok(engine) => {
+                let t = engine.transport().clone();
+                (Some(engine), t, None)
+            }
+            Err(e) => {
+                // A transport without an output stream: everything works except sound.
+                let (t, _mixer, _trash) = Transport::new(44100);
+                (None, t, Some(format!("{e:#}")))
+            }
+        };
+        Ok(Self { settings_path, settings: RefCell::new(settings), store, jobs: Jobs::new(), transport, audio_error, engine })
+    }
+
+    pub fn save_settings(&self) {
+        if let Err(e) = self.settings.borrow().save(&self.settings_path) {
+            eprintln!("could not save settings: {e:#}");
+        }
+    }
+
+    pub fn scan_library(&self) {
+        let folders = self.settings.borrow().library_folders.clone();
+        if folders.is_empty() || self.jobs.find("scan").is_some_and(|j| j.is_active()) {
+            return;
+        }
+        let store = self.store.clone();
+        self.jobs.submit(Lane::Io, "scan", "Scanning library", move |job| {
+            let report = scanner::scan(&store, &folders, job)?;
+            for (path, why) in &report.skipped {
+                eprintln!("skipped {}: {why}", path.display());
+            }
+            Ok(())
+        });
+    }
+
+    pub fn separation_key(track_id: i64) -> String {
+        format!("separate:{track_id}")
+    }
+
+    pub fn separate(&self, track_id: i64, title: &str) {
+        let key = Self::separation_key(track_id);
+        if self.jobs.find(&key).is_some_and(|j| j.is_active()) {
+            return;
+        }
+        let store = self.store.clone();
+        let settings = self.settings.borrow().clone();
+        let model = settings.separation.default_model.clone();
+        self.jobs.submit(Lane::Separation, key, format!("Separating {title}"), move |job| {
+            pipeline::separate_track(&store, &settings, track_id, &model, job).map(|_| ())
+        });
+    }
+
+    pub fn housekeeping(&self) {
+        if let Some(engine) = &self.engine {
+            engine.collect_garbage();
+        }
+    }
+}
+
+pub fn format_time(seconds: f64) -> String {
+    let s = seconds.max(0.0);
+    format!("{}:{:04.1}", (s / 60.0) as u64, s % 60.0)
+}
+
+pub fn format_duration(seconds: f64) -> String {
+    let s = seconds.max(0.0).round() as u64;
+    format!("{}:{:02}", s / 60, s % 60)
+}

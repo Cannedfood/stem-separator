@@ -1,0 +1,1233 @@
+//! DAW-style view of one song: transport, rulers (bars, tempo/signature, sections) and one
+//! track per stem.
+
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::progress::Progress;
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::*;
+use gpui_kit::*;
+use stemsep_audio::engine::effective_gains;
+use stemsep_audio::loader;
+use stemsep_audio::peaks::Peaks;
+use stemsep_core::jobs::{JobStatus, format_eta};
+use stemsep_core::store::{Section, Track};
+use stemsep_core::tempo::{GridKind, GridLine, TempoMap};
+
+use crate::backend::{Backend, format_time};
+
+actions!(daw, [TogglePlay, Rewind, ClearSelection]);
+
+pub fn init(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("space", TogglePlay, Some("Daw")),
+        KeyBinding::new("home", Rewind, Some("Daw")),
+        KeyBinding::new("escape", ClearSelection, Some("Daw")),
+    ]);
+}
+
+const HEADER_W: f32 = 200.0;
+const RULER_H: f32 = 26.0;
+const TEMPO_H: f32 = 24.0;
+const SECTION_H: f32 = 28.0;
+/// Minimum distance between grid lines before the grid switches to a coarser level.
+const MIN_GRID_PX: f64 = 12.0;
+const MIN_LABEL_PX: f64 = 56.0;
+const MIN_GAIN_DB: f32 = -40.0;
+const MAX_GAIN_DB: f32 = 6.0;
+const EDGE_GRAB_PX: f32 = 6.0;
+
+const STEM_COLORS: [u32; 6] = [0xE5484D, 0xF5A524, 0x30A46C, 0x3E8FEF, 0xAB6CF0, 0xE0619E];
+const SECTION_COLORS: [u32; 6] = [0x3E8FEF, 0x30A46C, 0xF5A524, 0xAB6CF0, 0xE5484D, 0x12A594];
+
+fn stem_color(name: &str, index: usize) -> Hsla {
+    let i = match name {
+        "drums" => 0,
+        "bass" => 1,
+        "other" => 2,
+        "vocals" => 3,
+        "guitar" => 4,
+        "piano" => 5,
+        _ => index % STEM_COLORS.len(),
+    };
+    rgb(STEM_COLORS[i]).into()
+}
+
+fn section_color(index: u32) -> Hsla {
+    rgb(SECTION_COLORS[index as usize % SECTION_COLORS.len()]).into()
+}
+
+struct StemUi {
+    id: i64,
+    name: String,
+    gain_db: f64,
+    muted: bool,
+    soloed: bool,
+    peaks: Arc<Peaks>,
+    slider: Entity<SliderState>,
+    color: Hsla,
+}
+
+enum LoadState {
+    NoTrack,
+    NoStems,
+    Loading,
+    Ready,
+    Error(String),
+}
+
+enum Drag {
+    /// Dragging out a time range, either as the selection or as a new section.
+    Range { anchor_x: f32, anchor_s: f64, moved: bool, new_section: bool },
+    SectionEdge { id: i64, start_edge: bool },
+}
+
+/// Everything a lane needs to paint itself; cloned into the canvas closures.
+#[derive(Clone)]
+struct LanePaint {
+    lines: Rc<Vec<GridLine>>,
+    scroll_s: f64,
+    pps: f64,
+    selection: Option<(f64, f64)>,
+    playhead_s: f64,
+    duration_s: f64,
+    grid: Hsla,
+    selection_color: Hsla,
+    playhead_color: Hsla,
+    outside: Hsla,
+}
+
+impl LanePaint {
+    fn x(&self, t: f64) -> f32 {
+        ((t - self.scroll_s) * self.pps) as f32
+    }
+
+    /// Grid, selection and playhead. `ticks` draws short tick marks (ruler) instead of full lines.
+    fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window, ticks: bool, grid: bool) {
+        let w = f32::from(bounds.size.width);
+        let h = bounds.size.height;
+        let (ox, oy) = (bounds.origin.x, bounds.origin.y);
+        // Shade the area outside the song.
+        let x0 = self.x(0.0).clamp(0.0, w);
+        let x1 = self.x(self.duration_s).clamp(0.0, w);
+        if x0 > 0.0 {
+            window.paint_quad(fill(Bounds::new(bounds.origin, size(px(x0), h)), self.outside));
+        }
+        if x1 < w {
+            window.paint_quad(fill(Bounds::new(point(ox + px(x1), oy), size(px(w - x1), h)), self.outside));
+        }
+        if grid {
+            for line in self.lines.iter() {
+                let x = self.x(line.time);
+                if x < 0.0 || x > w {
+                    continue;
+                }
+                let (alpha, frac) = match line.kind {
+                    GridKind::Bar => (0.5, 1.0),
+                    GridKind::Beat => (0.3, 0.5),
+                    GridKind::Sub => (0.18, 0.25),
+                };
+                let alpha = if ticks { alpha } else { alpha * 0.4 };
+                let lh = if ticks { h * frac } else { h };
+                window.paint_quad(fill(
+                    Bounds::new(point(ox + px(x.floor()), oy + h - lh), size(px(1.0), lh)),
+                    self.grid.opacity(alpha),
+                ));
+            }
+        }
+        if let Some((a, b)) = self.selection {
+            let (xa, xb) = (self.x(a).clamp(0.0, w), self.x(b).clamp(0.0, w));
+            if xb > xa {
+                window.paint_quad(fill(Bounds::new(point(ox + px(xa), oy), size(px(xb - xa), h)), self.selection_color));
+            }
+        }
+        let xp = self.x(self.playhead_s);
+        if xp >= 0.0 && xp <= w {
+            window.paint_quad(fill(Bounds::new(point(ox + px(xp.floor()), oy), size(px(1.5), h)), self.playhead_color));
+        }
+    }
+}
+
+pub struct DawView {
+    backend: Rc<Backend>,
+    focus: FocusHandle,
+    track: Option<Track>,
+    state: LoadState,
+    stems: Vec<StemUi>,
+    duration_s: f64,
+    tempo: TempoMap,
+    sections: Vec<Section>,
+
+    /// Zoom: pixels per second.
+    pps: f64,
+    /// Time at the left edge of the lanes.
+    scroll_s: f64,
+    /// Zoom to fit once the lane width is known.
+    fit_pending: bool,
+    lane_bounds: Rc<Cell<Bounds<Pixels>>>,
+
+    selection: Option<(f64, f64)>,
+    selected_section: Option<i64>,
+    selected_event_bar: Option<u32>,
+    drag: Option<Drag>,
+
+    bpm_input: Entity<InputState>,
+    signature_input: Entity<InputState>,
+    section_input: Entity<InputState>,
+    load_generation: u64,
+    _subscriptions: Vec<Subscription>,
+    stem_subscriptions: Vec<Subscription>,
+}
+
+impl DawView {
+    pub fn new(backend: Rc<Backend>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let bpm_input = cx.new(|cx| InputState::new(window, cx).placeholder("BPM"));
+        let signature_input = cx.new(|cx| InputState::new(window, cx).placeholder("4/4"));
+        let section_input = cx.new(|cx| InputState::new(window, cx).placeholder("Section name"));
+        let commit = |event: &InputEvent| matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur);
+        let subs = vec![
+            cx.subscribe_in(&bpm_input, window, move |this, _, event: &InputEvent, _, cx| {
+                if commit(event) {
+                    this.commit_event_inputs(cx);
+                }
+            }),
+            cx.subscribe_in(&signature_input, window, move |this, _, event: &InputEvent, _, cx| {
+                if commit(event) {
+                    this.commit_event_inputs(cx);
+                }
+            }),
+            cx.subscribe_in(&section_input, window, move |this, _, event: &InputEvent, _, cx| {
+                if commit(event) {
+                    this.commit_section_name(cx);
+                }
+            }),
+        ];
+        Self {
+            backend,
+            focus: cx.focus_handle(),
+            track: None,
+            state: LoadState::NoTrack,
+            stems: Vec::new(),
+            duration_s: 0.0,
+            tempo: TempoMap::default(),
+            sections: Vec::new(),
+            pps: 20.0,
+            scroll_s: 0.0,
+            fit_pending: false,
+            lane_bounds: Rc::new(Cell::new(Bounds::default())),
+            selection: None,
+            selected_section: None,
+            selected_event_bar: None,
+            drag: None,
+            bpm_input,
+            signature_input,
+            section_input,
+            load_generation: 0,
+            _subscriptions: subs,
+            stem_subscriptions: Vec::new(),
+        }
+    }
+
+    // ---- loading --------------------------------------------------------------------------
+
+    pub fn open_track(&mut self, track_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let t = &self.backend.transport;
+        t.pause();
+        t.load(None);
+        self.load_generation += 1;
+        self.stems.clear();
+        self.stem_subscriptions.clear();
+        self.selection = None;
+        self.selected_section = None;
+        self.selected_event_bar = None;
+        self.drag = None;
+        self.scroll_s = 0.0;
+
+        let store = &self.backend.store;
+        self.track = store.track(track_id).ok().flatten();
+        let Some(track) = self.track.clone() else {
+            self.state = LoadState::NoTrack;
+            cx.notify();
+            return;
+        };
+        self.duration_s = track.duration_s;
+        self.tempo = store.load_tempo_map(track_id).unwrap_or_default();
+        self.sections = store.sections(track_id).unwrap_or_default();
+        self.fit_pending = true;
+
+        let separation = match store.separation_for_track(track_id) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                self.state = LoadState::NoStems;
+                cx.notify();
+                return;
+            }
+            Err(e) => {
+                self.state = LoadState::Error(format!("{e:#}"));
+                cx.notify();
+                return;
+            }
+        };
+
+        self.state = LoadState::Loading;
+        self.focus.focus(window, cx);
+        cx.notify();
+
+        let generation = self.load_generation;
+        let rate = t.sample_rate();
+        let paths: Vec<_> = separation.stems.iter().map(|s| s.path.clone()).collect();
+        let load = cx.background_spawn(async move { loader::load_song(&paths, rate) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = load.await;
+            this.update_in(cx, |this, window, cx| {
+                if this.load_generation != generation {
+                    return; // another song was opened meanwhile
+                }
+                match result {
+                    Ok(loaded) => {
+                        this.duration_s = loaded.song.frames as f64 / loaded.song.sample_rate as f64;
+                        this.stem_subscriptions.clear();
+                        this.stems = separation
+                            .stems
+                            .iter()
+                            .zip(loaded.peaks)
+                            .enumerate()
+                            .map(|(i, (stem, peaks))| {
+                                let slider = cx.new(|_| {
+                                    SliderState::new()
+                                        .min(MIN_GAIN_DB)
+                                        .max(MAX_GAIN_DB)
+                                        .step(0.5)
+                                        .default_value((stem.gain_db as f32).clamp(MIN_GAIN_DB, MAX_GAIN_DB))
+                                });
+                                this.stem_subscriptions.push(cx.subscribe(&slider, move |this, _, event: &SliderEvent, cx| {
+                                    let (value, release) = match event {
+                                        SliderEvent::Change(v) => (v.start(), false),
+                                        SliderEvent::Release(v) => (v.start(), true),
+                                    };
+                                    if let Some(stem) = this.stems.get_mut(i) {
+                                        stem.gain_db = value as f64;
+                                    }
+                                    this.apply_mix(release.then_some(i));
+                                    cx.notify();
+                                }));
+                                StemUi {
+                                    id: stem.id,
+                                    name: stem.name.clone(),
+                                    gain_db: stem.gain_db,
+                                    muted: stem.muted,
+                                    soloed: stem.soloed,
+                                    peaks,
+                                    slider,
+                                    color: stem_color(&stem.name, i),
+                                }
+                            })
+                            .collect();
+                        this.apply_mix(None);
+                        this.backend.transport.load(Some(loaded.song));
+                        this.state = LoadState::Ready;
+                        this.fit_pending = true;
+                        let _ = window;
+                    }
+                    Err(e) => this.state = LoadState::Error(format!("Could not load stems: {e:#}")),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Called when a background job finished: picks up a finished separation of the open song.
+    pub fn jobs_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(track) = &self.track else { return };
+        if matches!(self.state, LoadState::NoStems | LoadState::Error(_)) {
+            let done = self
+                .backend
+                .jobs
+                .find(&Backend::separation_key(track.id))
+                .is_some_and(|j| j.status == JobStatus::Done);
+            if done {
+                self.open_track(track.id, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    // ---- mixer ----------------------------------------------------------------------------
+
+    /// Pushes the mixer state to the engine; `persist` saves that stem (or all with `usize::MAX`).
+    fn apply_mix(&mut self, persist: Option<usize>) {
+        let states: Vec<(f64, bool, bool)> = self
+            .stems
+            .iter()
+            .map(|s| (if s.gain_db <= MIN_GAIN_DB as f64 { f64::NEG_INFINITY } else { s.gain_db }, s.muted, s.soloed))
+            .collect();
+        for (i, g) in effective_gains(&states).into_iter().enumerate() {
+            self.backend.transport.set_gain(i, g);
+        }
+        if let Some(which) = persist {
+            for (i, s) in self.stems.iter().enumerate() {
+                if (which == usize::MAX || which == i)
+                    && let Err(e) = self.backend.store.update_stem_mix(s.id, s.gain_db, s.muted, s.soloed)
+                {
+                    eprintln!("could not save mixer state: {e:#}");
+                }
+            }
+        }
+    }
+
+    fn is_audible(&self, i: usize) -> bool {
+        let any_solo = self.stems.iter().any(|s| s.soloed);
+        let s = &self.stems[i];
+        !s.muted && (!any_solo || s.soloed)
+    }
+
+    // ---- timeline geometry ----------------------------------------------------------------
+
+    fn lane_width(&self) -> f32 {
+        f32::from(self.lane_bounds.get().size.width).max(1.0)
+    }
+
+    /// X relative to the left edge of the lanes for a window position.
+    fn lane_x(&self, position: Point<Pixels>) -> f32 {
+        f32::from(position.x - self.lane_bounds.get().origin.x)
+    }
+
+    fn time_at(&self, lane_x: f32) -> f64 {
+        self.scroll_s + lane_x as f64 / self.pps
+    }
+
+    fn snapped(&self, t: f64, modifiers: &Modifiers) -> f64 {
+        let t = if modifiers.shift { t } else { self.tempo.snap(t, self.pps, MIN_GRID_PX) };
+        t.clamp(0.0, self.duration_s.max(0.0))
+    }
+
+    fn min_pps(&self) -> f64 {
+        (self.lane_width() as f64 / self.duration_s.max(1.0)) * 0.8
+    }
+
+    fn clamp_view(&mut self) {
+        self.pps = self.pps.clamp(self.min_pps(), 4000.0);
+        let visible = self.lane_width() as f64 / self.pps;
+        let max_scroll = (self.duration_s - visible * 0.5).max(0.0);
+        self.scroll_s = self.scroll_s.clamp(-visible * 0.05, max_scroll);
+    }
+
+    fn zoom_fit(&mut self) {
+        let width = self.lane_width() as f64;
+        self.pps = (width * 0.96) / self.duration_s.max(1.0);
+        self.scroll_s = -(width * 0.02) / self.pps;
+        self.clamp_view();
+    }
+
+    fn zoom_by(&mut self, factor: f64, anchor_x: f32) {
+        let t = self.time_at(anchor_x);
+        self.pps *= factor;
+        self.pps = self.pps.clamp(self.min_pps(), 4000.0);
+        self.scroll_s = t - anchor_x as f64 / self.pps;
+        self.clamp_view();
+    }
+
+    // ---- transport ------------------------------------------------------------------------
+
+    fn toggle_play(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.state, LoadState::Ready) {
+            return;
+        }
+        let t = &self.backend.transport;
+        if t.is_playing() { t.pause() } else { t.play() }
+        cx.notify();
+    }
+
+    fn set_selection(&mut self, range: Option<(f64, f64)>) {
+        self.selection = range.filter(|(a, b)| b - a > 0.02);
+        self.backend.transport.set_loop(self.selection);
+    }
+
+    // ---- tempo / signature events -----------------------------------------------------------
+
+    fn save_tempo(&self) {
+        if let Some(track) = &self.track
+            && let Err(e) = self.backend.store.save_tempo_map(track.id, &self.tempo)
+        {
+            eprintln!("could not save tempo map: {e:#}");
+        }
+    }
+
+    fn select_event(&mut self, bar: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected_event_bar = Some(bar);
+        self.selected_section = None;
+        let bpm = self.tempo.tempo_at_bar(bar as i64);
+        let sig = self.tempo.signature_at_bar(bar as i64);
+        let bpm_text = if bpm.fract() == 0.0 { format!("{bpm:.0}") } else { format!("{bpm:.2}") };
+        self.bpm_input.update(cx, |input, cx| input.set_value(bpm_text, window, cx));
+        self.signature_input
+            .update(cx, |input, cx| input.set_value(format!("{}/{}", sig.numerator, sig.denominator), window, cx));
+        cx.notify();
+    }
+
+    fn commit_event_inputs(&mut self, cx: &mut Context<Self>) {
+        let Some(bar) = self.selected_event_bar else { return };
+        let mut changed = false;
+        if let Ok(bpm) = self.bpm_input.read(cx).value().trim().replace(',', ".").parse::<f64>()
+            && bpm > 0.0
+            && (bpm - self.tempo.tempo_at_bar(bar as i64)).abs() > 1e-9
+        {
+            self.tempo.set_tempo(bar, bpm);
+            changed = true;
+        }
+        let text = self.signature_input.read(cx).value();
+        if let Some((n, d)) = text.trim().split_once('/')
+            && let (Ok(n), Ok(d)) = (n.trim().parse::<u32>(), d.trim().parse::<u32>())
+            && n > 0
+            && d.is_power_of_two()
+        {
+            let cur = self.tempo.signature_at_bar(bar as i64);
+            if (cur.numerator, cur.denominator) != (n, d) {
+                self.tempo.set_signature(bar, n, d);
+                changed = true;
+            }
+        }
+        if changed {
+            self.save_tempo();
+            cx.notify();
+        }
+    }
+
+    fn add_event_at(&mut self, t: f64, window: &mut Window, cx: &mut Context<Self>) {
+        let bar = self.tempo.nearest_bar(t);
+        if !self.tempo.event_bars().contains(&bar) {
+            self.tempo.set_tempo(bar, self.tempo.tempo_at_bar(bar as i64));
+            self.save_tempo();
+        }
+        self.select_event(bar, window, cx);
+    }
+
+    fn delete_selected_event(&mut self, cx: &mut Context<Self>) {
+        if let Some(bar) = self.selected_event_bar.take() {
+            self.tempo.remove_events_at(bar);
+            self.save_tempo();
+            cx.notify();
+        }
+    }
+
+    fn set_downbeat_at_playhead(&mut self, cx: &mut Context<Self>) {
+        self.tempo.set_first_downbeat(self.backend.transport.position_s());
+        self.save_tempo();
+        cx.notify();
+    }
+
+    // ---- sections -------------------------------------------------------------------------
+
+    fn select_section(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(section) = self.sections.iter().find(|s| s.id == id).cloned() else { return };
+        self.selected_section = Some(id);
+        self.selected_event_bar = None;
+        self.set_selection(Some((section.start_s, section.end_s)));
+        self.section_input.update(cx, |input, cx| input.set_value(section.name.clone(), window, cx));
+        cx.notify();
+    }
+
+    fn commit_section_name(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selected_section else { return };
+        let name = self.section_input.read(cx).value().trim().to_string();
+        if let Some(section) = self.sections.iter_mut().find(|s| s.id == id)
+            && !name.is_empty()
+            && section.name != name
+        {
+            section.name = name;
+            if let Err(e) = self.backend.store.update_section(section) {
+                eprintln!("could not save section: {e:#}");
+            }
+            cx.notify();
+        }
+    }
+
+    fn create_section(&mut self, start: f64, end: f64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(track) = &self.track else { return };
+        let n = self.sections.len();
+        let name = format!("Section {}", n + 1);
+        match self.backend.store.insert_section(track.id, &name, start, end, n as u32) {
+            Ok(section) => {
+                let id = section.id;
+                self.sections.push(section);
+                self.sections.sort_by(|a, b| a.start_s.total_cmp(&b.start_s));
+                self.select_section(id, window, cx);
+            }
+            Err(e) => eprintln!("could not create section: {e:#}"),
+        }
+    }
+
+    fn delete_selected_section(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.selected_section.take() {
+            self.sections.retain(|s| s.id != id);
+            if let Err(e) = self.backend.store.delete_section(id) {
+                eprintln!("could not delete section: {e:#}");
+            }
+            self.set_selection(None);
+            cx.notify();
+        }
+    }
+
+    // ---- mouse ----------------------------------------------------------------------------
+
+    fn begin_range_drag(&mut self, event: &MouseDownEvent, new_section: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
+        let x = self.lane_x(event.position);
+        self.drag = Some(Drag::Range { anchor_x: x, anchor_s: self.snapped(self.time_at(x), &event.modifiers), moved: false, new_section });
+    }
+
+    fn on_section_mouse_down(&mut self, id: i64, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        self.focus.focus(window, cx);
+        let Some(section) = self.sections.iter().find(|s| s.id == id) else { return };
+        let x = self.lane_x(event.position);
+        let xs = ((section.start_s - self.scroll_s) * self.pps) as f32;
+        let xe = ((section.end_s - self.scroll_s) * self.pps) as f32;
+        let wide_enough = xe - xs > EDGE_GRAB_PX * 3.0;
+        self.select_section(id, window, cx);
+        if wide_enough && (x - xs).abs() <= EDGE_GRAB_PX {
+            self.drag = Some(Drag::SectionEdge { id, start_edge: true });
+        } else if wide_enough && (x - xe).abs() <= EDGE_GRAB_PX {
+            self.drag = Some(Drag::SectionEdge { id, start_edge: false });
+        }
+    }
+
+    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.drag.is_none() {
+            return;
+        }
+        if event.pressed_button != Some(MouseButton::Left) {
+            // The button was released outside the window.
+            self.drag = None;
+            return;
+        }
+        let x = self.lane_x(event.position);
+        let t = self.snapped(self.time_at(x), &event.modifiers);
+        match self.drag.as_mut() {
+            Some(Drag::Range { anchor_x, anchor_s, moved, .. }) => {
+                if !*moved && (x - *anchor_x).abs() < 4.0 {
+                    return;
+                }
+                *moved = true;
+                let (a, b) = (anchor_s.min(t), anchor_s.max(t));
+                self.selected_section = None;
+                self.selection = Some((a, b));
+            }
+            Some(Drag::SectionEdge { id, start_edge }) => {
+                let (id, start_edge) = (*id, *start_edge);
+                if let Some(section) = self.sections.iter_mut().find(|s| s.id == id) {
+                    if start_edge {
+                        section.start_s = t.min(section.end_s - 0.05);
+                    } else {
+                        section.end_s = t.max(section.start_s + 0.05);
+                    }
+                    self.selection = Some((section.start_s, section.end_s));
+                }
+            }
+            None => {}
+        }
+        cx.notify();
+    }
+
+    fn on_mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match self.drag.take() {
+            Some(Drag::Range { moved: false, new_section, .. }) => {
+                if new_section {
+                    // Click on empty section lane: deselect.
+                    self.selected_section = None;
+                } else {
+                    // Plain click: move the playhead, drop the selection.
+                    let t = self.time_at(self.lane_x(event.position)).clamp(0.0, self.duration_s);
+                    self.selected_section = None;
+                    self.set_selection(None);
+                    self.backend.transport.seek(t);
+                }
+            }
+            Some(Drag::Range { moved: true, new_section, .. }) => {
+                let range = self.selection.filter(|(a, b)| b - a > 0.02);
+                if new_section {
+                    self.set_selection(None);
+                    if let Some((a, b)) = range {
+                        self.create_section(a, b, window, cx);
+                    }
+                } else {
+                    self.set_selection(range);
+                }
+            }
+            Some(Drag::SectionEdge { id, .. }) => {
+                if let Some(section) = self.sections.iter().find(|s| s.id == id) {
+                    if let Err(e) = self.backend.store.update_section(section) {
+                        eprintln!("could not save section: {e:#}");
+                    }
+                    let range = (section.start_s, section.end_s);
+                    self.set_selection(Some(range));
+                }
+                self.sections.sort_by(|a, b| a.start_s.total_cmp(&b.start_s));
+            }
+            None => return,
+        }
+        cx.notify();
+    }
+
+    fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let delta = event.delta.pixel_delta(px(24.0));
+        let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
+        if event.modifiers.control || event.modifiers.platform {
+            let factor = (dy as f64 * 0.01).exp();
+            self.zoom_by(factor, self.lane_x(event.position).max(0.0));
+        } else {
+            let d = if dx.abs() > dy.abs() { dx } else { dy };
+            self.scroll_s -= d as f64 / self.pps;
+            self.clamp_view();
+        }
+        cx.notify();
+    }
+
+    // ---- rendering ------------------------------------------------------------------------
+
+    fn lane_paint(&self, cx: &App) -> LanePaint {
+        let theme = cx.theme();
+        let visible = self.lane_width() as f64 / self.pps;
+        let lines = self.tempo.grid_lines(self.scroll_s, self.scroll_s + visible, self.pps, MIN_GRID_PX);
+        LanePaint {
+            lines: Rc::new(lines),
+            scroll_s: self.scroll_s,
+            pps: self.pps,
+            selection: self.selection,
+            playhead_s: self.backend.transport.position_s(),
+            duration_s: self.duration_s,
+            grid: theme.foreground,
+            selection_color: theme.primary.opacity(0.18),
+            playhead_color: theme.foreground,
+            outside: theme.background.opacity(0.55),
+        }
+    }
+
+    fn header_cell(&self, label: &'static str, height: f32, cx: &App) -> Div {
+        let theme = cx.theme();
+        div()
+            .w(px(HEADER_W))
+            .h(px(height))
+            .flex_shrink_0()
+            .h_flex()
+            .px_3()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .border_r_1()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(label)
+    }
+
+    fn render_ruler(&self, paint: &LanePaint, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (muted_fg, border) = (theme.muted_foreground, theme.border);
+        let step = self.tempo.label_step(self.scroll_s.max(self.tempo.first_downbeat_s()), self.pps, MIN_LABEL_PX);
+        let labels: Vec<_> = paint
+            .lines
+            .iter()
+            .filter(|l| l.kind == GridKind::Bar && l.bar >= 0 && l.bar % step == 0)
+            .map(|l| {
+                div()
+                    .absolute()
+                    .left(px(paint.x(l.time) + 4.0))
+                    .top(px(2.0))
+                    .text_xs()
+                    .text_color(muted_fg)
+                    .child((l.bar + 1).to_string())
+            })
+            .collect();
+        let bounds_cell = self.lane_bounds.clone();
+        let p = paint.clone();
+        div()
+            .h_flex()
+            .child(self.header_cell("Bars", RULER_H, cx))
+            .child(
+                div()
+                    .id("ruler")
+                    .relative()
+                    .flex_1()
+                    .h(px(RULER_H))
+                    .overflow_hidden()
+                    .border_b_1()
+                    .border_color(border)
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, w, cx| this.begin_range_drag(e, false, w, cx)))
+                    .child(
+                        canvas(move |bounds, _, _| bounds_cell.set(bounds), move |bounds, _, window, _| p.paint(bounds, window, true, true))
+                            .absolute()
+                            .size_full(),
+                    )
+                    .children(labels),
+            )
+    }
+
+    fn render_tempo_lane(&self, paint: &LanePaint, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (border, fg, secondary, primary, primary_fg) =
+            (theme.border, theme.foreground, theme.secondary, theme.primary, theme.primary_foreground);
+        let width = self.lane_width();
+        let markers: Vec<_> = self
+            .tempo
+            .event_bars()
+            .into_iter()
+            .filter_map(|bar| {
+                let x = paint.x(self.tempo.time_of_bar(bar as f64));
+                if x < -120.0 || x > width {
+                    return None;
+                }
+                let mut parts = Vec::new();
+                if let Some(e) = self.tempo.tempos().iter().find(|e| e.bar == bar) {
+                    parts.push(if e.bpm.fract() == 0.0 { format!("{:.0}", e.bpm) } else { format!("{:.1}", e.bpm) });
+                }
+                if let Some(e) = self.tempo.signatures().iter().find(|e| e.bar == bar) {
+                    parts.push(format!("{}/{}", e.numerator, e.denominator));
+                }
+                let selected = self.selected_event_bar == Some(bar);
+                Some(
+                    div()
+                        .id(("tempo-event", bar as usize))
+                        .absolute()
+                        .left(px(x))
+                        .top(px(3.0))
+                        .h(px(TEMPO_H - 7.0))
+                        .px_1p5()
+                        .h_flex()
+                        .rounded_sm()
+                        .text_xs()
+                        .cursor_pointer()
+                        .bg(if selected { primary } else { secondary })
+                        .text_color(if selected { primary_fg } else { fg })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.select_event(bar, window, cx);
+                            }),
+                        )
+                        .child(parts.join("  ")),
+                )
+            })
+            .collect();
+        let p = paint.clone();
+        div()
+            .h_flex()
+            .child(self.header_cell("Tempo · Time signature", TEMPO_H, cx))
+            .child(
+                div()
+                    .id("tempo-lane")
+                    .relative()
+                    .flex_1()
+                    .h(px(TEMPO_H))
+                    .overflow_hidden()
+                    .border_b_1()
+                    .border_color(border)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, e: &MouseDownEvent, window, cx| {
+                            this.focus.focus(window, cx);
+                            if e.click_count >= 2 {
+                                let t = this.time_at(this.lane_x(e.position));
+                                this.add_event_at(t, window, cx);
+                            } else if this.selected_event_bar.take().is_some() {
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .child(canvas(|_, _, _| {}, move |bounds, _, window, _| p.paint(bounds, window, false, false)).absolute().size_full())
+                    .children(markers),
+            )
+    }
+
+    fn render_sections_lane(&self, paint: &LanePaint, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (border, fg) = (theme.border, theme.foreground);
+        let width = self.lane_width();
+        let blocks: Vec<_> = self
+            .sections
+            .iter()
+            .filter_map(|s| {
+                let x0 = paint.x(s.start_s).max(-4.0);
+                let x1 = paint.x(s.end_s).min(width + 4.0);
+                if x1 - x0 < 1.0 {
+                    return None;
+                }
+                let id = s.id;
+                let color = section_color(s.color);
+                let selected = self.selected_section == Some(id);
+                Some(
+                    div()
+                        .id(("section", id as usize))
+                        .absolute()
+                        .left(px(x0))
+                        .top(px(3.0))
+                        .w(px(x1 - x0))
+                        .h(px(SECTION_H - 7.0))
+                        .overflow_hidden()
+                        .rounded_sm()
+                        .border_l_2()
+                        .border_color(color)
+                        .bg(color.opacity(if selected { 0.6 } else { 0.3 }))
+                        .text_xs()
+                        .text_color(fg)
+                        .px_1p5()
+                        .h_flex()
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, e: &MouseDownEvent, window, cx| this.on_section_mouse_down(id, e, window, cx)),
+                        )
+                        .child(div().truncate().child(s.name.clone())),
+                )
+            })
+            .collect();
+        let p = paint.clone();
+        div()
+            .h_flex()
+            .child(self.header_cell("Sections", SECTION_H, cx))
+            .child(
+                div()
+                    .id("sections-lane")
+                    .relative()
+                    .flex_1()
+                    .h(px(SECTION_H))
+                    .overflow_hidden()
+                    .border_b_1()
+                    .border_color(border)
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, w, cx| this.begin_range_drag(e, true, w, cx)))
+                    .child(canvas(|_, _, _| {}, move |bounds, _, window, _| p.paint(bounds, window, false, false)).absolute().size_full())
+                    .children(blocks),
+            )
+    }
+
+    fn render_track(&self, i: usize, paint: &LanePaint, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (border, muted_fg, bg) = (theme.border, theme.muted_foreground, theme.background);
+        let stem = &self.stems[i];
+        let audible = self.is_audible(i);
+        let color = if audible { stem.color } else { stem.color.opacity(0.3) };
+        let peaks = stem.peaks.clone();
+        let rate = self.backend.transport.sample_rate() as f64;
+        let p = paint.clone();
+        let gain_label = if stem.gain_db <= MIN_GAIN_DB as f64 { "-∞ dB".to_string() } else { format!("{:+.1} dB", stem.gain_db) };
+
+        let header = div()
+            .w(px(HEADER_W))
+            .h_full()
+            .flex_shrink_0()
+            .v_flex()
+            .justify_center()
+            .gap_2()
+            .px_3()
+            .border_r_1()
+            .border_b_1()
+            .border_color(border)
+            .child(
+                div()
+                    .h_flex()
+                    .gap_2()
+                    .child(div().size(px(10.0)).rounded_full().bg(stem.color))
+                    .child(div().flex_1().min_w_0().truncate().text_sm().child(capitalize(&stem.name)))
+                    .child({
+                        let b = Button::new(("mute", i)).xsmall().label("M").tooltip("Mute");
+                        (if stem.muted { b.warning() } else { b }).on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(s) = this.stems.get_mut(i) {
+                                s.muted = !s.muted;
+                            }
+                            this.apply_mix(Some(i));
+                            cx.notify();
+                        }))
+                    })
+                    .child({
+                        let b = Button::new(("solo", i)).xsmall().label("S").tooltip("Solo");
+                        (if stem.soloed { b.primary() } else { b }).on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(s) = this.stems.get_mut(i) {
+                                s.soloed = !s.soloed;
+                            }
+                            this.apply_mix(Some(i));
+                            cx.notify();
+                        }))
+                    }),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .gap_2()
+                    .child(div().flex_1().child(Slider::new(&stem.slider)))
+                    .child(div().w(px(54.0)).text_xs().text_color(muted_fg).child(gain_label)),
+            );
+
+        let lane = div()
+            .id(("track-lane", i))
+            .relative()
+            .flex_1()
+            .h_full()
+            .overflow_hidden()
+            .border_b_1()
+            .border_color(border)
+            .bg(bg)
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, w, cx| this.begin_range_drag(e, false, w, cx)))
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let w = f32::from(bounds.size.width);
+                        let h = f32::from(bounds.size.height);
+                        let mid = bounds.origin.y + px(h / 2.0);
+                        let half = h / 2.0 - 3.0;
+                        let frames_per_px = rate / p.pps;
+                        // grid below the waveform
+                        p.paint(bounds, window, false, true);
+                        let mut x = 0.0f32;
+                        while x < w {
+                            let f0 = (p.scroll_s + x as f64 / p.pps) * rate;
+                            if let Some((lo, hi)) = peaks.range(f0, f0 + frames_per_px, frames_per_px) {
+                                let top = -hi.clamp(-1.0, 1.0) * half;
+                                let bottom = -lo.clamp(-1.0, 1.0) * half;
+                                let height = (bottom - top).max(1.0);
+                                window.paint_quad(fill(
+                                    Bounds::new(point(bounds.origin.x + px(x), mid + px(top)), size(px(1.0), px(height))),
+                                    color,
+                                ));
+                            }
+                            x += 1.0;
+                        }
+                    },
+                )
+                .absolute()
+                .size_full(),
+            );
+
+        div().h_flex().flex_1().min_h(px(56.0)).max_h(px(180.0)).child(header).child(lane)
+    }
+
+    fn render_transport(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (border, muted_fg) = (theme.border, theme.muted_foreground);
+        let t = &self.backend.transport;
+        let ready = matches!(self.state, LoadState::Ready);
+        let pos = t.position_s();
+        let musical = self.tempo.position_at(pos);
+        let title = self
+            .track
+            .as_ref()
+            .map(|t| if t.artist.is_empty() { t.title.clone() } else { format!("{} — {}", t.title, t.artist) })
+            .unwrap_or_default();
+
+        let mut bar = div()
+            .h_flex()
+            .h(px(46.0))
+            .flex_shrink_0()
+            .gap_2()
+            .px_3()
+            .border_b_1()
+            .border_color(border)
+            .child(
+                Button::new("play")
+                    .small()
+                    .primary()
+                    .label(if t.is_playing() { "Pause" } else { "Play" })
+                    .disabled(!ready)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_play(cx))),
+            )
+            .child(Button::new("rewind").small().label("Rewind").tooltip("Back to start").disabled(!ready).on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.backend.transport.seek(this.selection.map(|s| s.0).unwrap_or(0.0));
+                    cx.notify();
+                },
+            )))
+            .child(div().w(px(64.0)).text_sm().child(format_time(pos)))
+            .child(
+                div()
+                    .w(px(72.0))
+                    .text_sm()
+                    .text_color(muted_fg)
+                    .child(format!("{}.{}", musical.bar + 1, musical.beat.floor() as i64 + 1)),
+            )
+            .child(Button::new("zoom-out").small().label("−").tooltip("Zoom out").on_click(cx.listener(|this, _, _, cx| {
+                this.zoom_by(1.0 / 1.5, this.lane_width() / 2.0);
+                cx.notify();
+            })))
+            .child(Button::new("zoom-in").small().label("+").tooltip("Zoom in").on_click(cx.listener(|this, _, _, cx| {
+                this.zoom_by(1.5, this.lane_width() / 2.0);
+                cx.notify();
+            })))
+            .child(Button::new("zoom-fit").small().label("Fit").on_click(cx.listener(|this, _, _, cx| {
+                this.zoom_fit();
+                cx.notify();
+            })));
+
+        if let Some((a, b)) = self.selection {
+            bar = bar.child(
+                div().text_xs().text_color(muted_fg).child(format!("Loop {} – {}", format_time(a), format_time(b))),
+            );
+        }
+        bar = bar.child(div().flex_1().min_w_0().truncate().text_sm().text_color(muted_fg).child(title));
+
+        // Inspector for the selected tempo event / section.
+        if let Some(event_bar) = self.selected_event_bar {
+            bar = bar
+                .child(div().text_xs().text_color(muted_fg).child(format!("Bar {}", event_bar + 1)))
+                .child(div().w(px(76.0)).child(Input::new(&self.bpm_input).small()))
+                .child(div().w(px(64.0)).child(Input::new(&self.signature_input).small()))
+                .child(
+                    Button::new("delete-event")
+                        .small()
+                        .label("Delete")
+                        .disabled(event_bar == 0)
+                        .on_click(cx.listener(|this, _, _, cx| this.delete_selected_event(cx))),
+                );
+        } else if self.selected_section.is_some() {
+            bar = bar
+                .child(div().w(px(180.0)).child(Input::new(&self.section_input).small()))
+                .child(Button::new("delete-section").small().label("Delete").on_click(cx.listener(|this, _, _, cx| this.delete_selected_section(cx))));
+        }
+        bar.child(
+            Button::new("downbeat")
+                .small()
+                .label("Set bar 1 here")
+                .tooltip("Bar 1 starts at the playhead")
+                .disabled(!ready)
+                .on_click(cx.listener(|this, _, _, cx| this.set_downbeat_at_playhead(cx))),
+        )
+    }
+
+    fn render_placeholder(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let muted_fg = theme.muted_foreground;
+        let base = div().flex_1().v_flex().items_center().justify_center().gap_3().text_sm().text_color(muted_fg);
+        match &self.state {
+            LoadState::NoTrack => base.child("Select a song from the library").into_any_element(),
+            LoadState::Loading => base.child("Loading stems…").into_any_element(),
+            LoadState::Error(e) => base.child(e.clone()).into_any_element(),
+            LoadState::Ready => base.into_any_element(),
+            LoadState::NoStems => {
+                let Some(track) = self.track.clone() else { return base.into_any_element() };
+                let job = self.backend.jobs.find(&Backend::separation_key(track.id));
+                match job {
+                    Some(j) if j.is_active() => {
+                        let mut status = if j.status == JobStatus::Queued { "Waiting for other songs…".to_string() } else { j.message.clone() };
+                        if let Some(eta) = j.eta {
+                            status = format!("{status} — about {} left", format_eta(eta));
+                        }
+                        base.child(status)
+                            .child(div().w(px(320.0)).child(Progress::new("separation-progress").value(j.fraction().unwrap_or(0.0) * 100.0)))
+                            .into_any_element()
+                    }
+                    other => {
+                        let failed = other.filter(|j| j.status == JobStatus::Failed).and_then(|j| j.error);
+                        let model = self.backend.settings.borrow().separation.default_model.clone();
+                        base.children(failed.map(|e| div().max_w(px(520.0)).text_color(theme.danger).child(format!("Separation failed: {e}"))))
+                            .child("This song has not been separated yet.")
+                            .child(
+                                Button::new("separate")
+                                    .primary()
+                                    .label(format!("Separate with {model}"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.backend.separate(track.id, &track.title);
+                                        cx.notify();
+                                    })),
+                            )
+                            .into_any_element()
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
+}
+
+impl Render for DawView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let playing = self.backend.transport.is_playing();
+        if self.fit_pending && self.lane_bounds.get().size.width > px(1.0) {
+            self.fit_pending = false;
+            self.zoom_fit();
+        } else if self.fit_pending {
+            // Lane width is known only after the first paint.
+            window.request_animation_frame();
+        }
+        if playing {
+            // Keep the playhead in view (page-flip) and keep repainting.
+            let pos = self.backend.transport.position_s();
+            let visible = self.lane_width() as f64 / self.pps;
+            if self.drag.is_none() && (pos < self.scroll_s || pos > self.scroll_s + visible) {
+                self.scroll_s = pos - visible * 0.05;
+                self.clamp_view();
+            }
+            window.request_animation_frame();
+        }
+
+        let theme = cx.theme();
+        let bg = theme.background;
+        let fg = theme.foreground;
+        let danger = theme.danger;
+        let ready = matches!(self.state, LoadState::Ready);
+        let paint = self.lane_paint(cx);
+
+        let mut timeline = div()
+            .id("timeline")
+            .key_context("Daw")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &TogglePlay, _, cx| this.toggle_play(cx)))
+            .on_action(cx.listener(|this, _: &Rewind, _, cx| {
+                this.backend.transport.seek(0.0);
+                this.scroll_s = 0.0;
+                this.clamp_view();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ClearSelection, _, cx| {
+                this.selected_section = None;
+                this.selected_event_bar = None;
+                this.set_selection(None);
+                cx.notify();
+            }))
+            .on_scroll(cx.listener(Self::on_scroll))
+            .flex_1()
+            .min_h_0()
+            .v_flex();
+
+        if self.track.is_some() {
+            timeline = timeline
+                .child(self.render_ruler(&paint, cx))
+                .child(self.render_tempo_lane(&paint, cx))
+                .child(self.render_sections_lane(&paint, cx));
+        }
+        if ready {
+            for i in 0..self.stems.len() {
+                timeline = timeline.child(self.render_track(i, &paint, cx));
+            }
+        } else {
+            timeline = timeline.child(self.render_placeholder(cx));
+        }
+
+        div()
+            .id("daw")
+            .v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(bg)
+            .text_color(fg)
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .child(self.render_transport(cx))
+            .children(self.backend.audio_error.as_ref().map(|e| {
+                div().px_3().py_1().text_xs().text_color(danger).child(format!("No audio output: {e}"))
+            }))
+            .child(timeline)
+    }
+}

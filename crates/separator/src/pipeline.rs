@@ -1,0 +1,70 @@
+//! The whole separation job for one track: model → decode → separate → write stems → store.
+
+use anyhow::{Context, Result, anyhow, bail};
+use stemsep_audio::{decode, encode, resample};
+use stemsep_core::jobs::JobHandle;
+use stemsep_core::store::Separation;
+use stemsep_core::{Settings, Store};
+
+use crate::demucs::Demucs;
+use crate::download::download_model;
+use crate::models::ModelManifest;
+
+/// Makes sure `model` is installed, downloading it if a download location is configured.
+pub fn ensure_model(settings: &Settings, model: &str, job: &JobHandle) -> Result<()> {
+    let dir = settings.models_dir();
+    if ModelManifest::is_installed(&dir, model) {
+        return Ok(());
+    }
+    match &settings.separation.models_base_url {
+        Some(url) => download_model(&dir, url, model, job).map(|_| ()),
+        None => Err(anyhow!(
+            "model '{model}' is not installed in {} and no download location is configured",
+            dir.display()
+        )),
+    }
+}
+
+pub fn separate_track(store: &Store, settings: &Settings, track_id: i64, model: &str, job: &JobHandle) -> Result<Separation> {
+    let track = store.track(track_id)?.ok_or_else(|| anyhow!("track not found"))?;
+    ensure_model(settings, model, job)?;
+
+    job.set_total(0);
+    job.set_message("Loading model");
+    let mut demucs = Demucs::load(&settings.models_dir(), model)?;
+
+    job.set_message("Decoding audio");
+    let audio = decode::decode_file(&track.path).with_context(|| format!("decoding {}", track.path.display()))?;
+    let audio = resample::resample(audio.into_stereo(), demucs.manifest.sample_rate);
+    if job.is_cancelled() {
+        bail!("cancelled");
+    }
+
+    job.set_message("Separating");
+    job.set_fraction(0.0);
+    let stems = demucs.separate(&audio, |f| {
+        job.set_fraction(f * 0.97);
+        !job.is_cancelled()
+    })?;
+
+    job.set_message("Writing stems");
+    let final_dir = settings.stems_dir_for(track_id, model);
+    let tmp_dir = final_dir.with_extension("tmp");
+    if tmp_dir.exists() {
+        std::fs::remove_dir_all(&tmp_dir)?;
+    }
+    std::fs::create_dir_all(&tmp_dir)?;
+    let mut rows = Vec::new();
+    for (name, stem) in demucs.sources().iter().zip(&stems) {
+        encode::write_flac(&tmp_dir.join(format!("{name}.flac")), stem)?;
+        rows.push((name.clone(), final_dir.join(format!("{name}.flac"))));
+    }
+    if final_dir.exists() {
+        std::fs::remove_dir_all(&final_dir)?;
+    }
+    std::fs::rename(&tmp_dir, &final_dir)?;
+    store.save_separation(track_id, model, &rows)?;
+    job.set_fraction(1.0);
+    job.set_message("Done");
+    store.separation_for_track(track_id)?.ok_or_else(|| anyhow!("separation was not saved"))
+}

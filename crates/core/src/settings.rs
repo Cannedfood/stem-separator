@@ -1,0 +1,139 @@
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use directories::ProjectDirs;
+use serde::{Deserialize, Serialize};
+
+fn project_dirs() -> ProjectDirs {
+    ProjectDirs::from("", "", "stem-separator").expect("no home directory")
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Holds the database and (by default) models and stems.
+    pub data_dir: PathBuf,
+    /// Overrides `<data_dir>/stems`.
+    pub stems_dir: Option<PathBuf>,
+    pub library_folders: Vec<PathBuf>,
+    pub setup_completed: bool,
+    pub separation: SeparationSettings,
+    pub audio: AudioSettings,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SeparationSettings {
+    pub default_model: String,
+    /// auto | cpu | cuda | directml | coreml
+    pub device: String,
+    /// on_demand | upfront
+    pub download_models: String,
+    /// Where model files are downloaded from (`<base_url>/<file>`).
+    pub models_base_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioSettings {
+    pub output_device: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            data_dir: project_dirs().data_dir().to_path_buf(),
+            stems_dir: None,
+            library_folders: Vec::new(),
+            setup_completed: false,
+            separation: SeparationSettings::default(),
+            audio: AudioSettings::default(),
+        }
+    }
+}
+
+impl Default for SeparationSettings {
+    fn default() -> Self {
+        Self {
+            default_model: "htdemucs".into(),
+            device: "auto".into(),
+            download_models: "on_demand".into(),
+            models_base_url: None,
+        }
+    }
+}
+
+impl Default for AudioSettings {
+    fn default() -> Self {
+        Self { output_device: "default".into() }
+    }
+}
+
+impl Settings {
+    /// The one fixed location: `settings.toml` in the OS config directory.
+    /// `STEMSEP_CONFIG_DIR` overrides the directory (used for development and tests).
+    pub fn default_path() -> PathBuf {
+        if let Some(dir) = std::env::var_os("STEMSEP_CONFIG_DIR") {
+            return PathBuf::from(dir).join("settings.toml");
+        }
+        project_dirs().config_dir().join("settings.toml")
+    }
+
+    /// Loads settings, falling back to defaults if the file does not exist.
+    pub fn load(path: &Path) -> Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => toml::from_str(&text).with_context(|| format!("parsing {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, toml::to_string_pretty(self)?)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        self.data_dir.join("library.db")
+    }
+
+    pub fn models_dir(&self) -> PathBuf {
+        self.data_dir.join("models")
+    }
+
+    pub fn stems_dir(&self) -> PathBuf {
+        self.stems_dir.clone().unwrap_or_else(|| self.data_dir.join("stems"))
+    }
+
+    /// Directory holding the stems of one separation.
+    pub fn stems_dir_for(&self, track_id: i64, model: &str) -> PathBuf {
+        self.stems_dir().join(track_id.to_string()).join(model)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_and_partial_files() {
+        let dir = std::env::temp_dir().join(format!("stemsep-settings-{}", std::process::id()));
+        let path = dir.join("settings.toml");
+        let mut s = Settings::default();
+        s.library_folders.push("/music".into());
+        s.save(&path).unwrap();
+        let loaded = Settings::load(&path).unwrap();
+        assert_eq!(loaded.library_folders, s.library_folders);
+
+        std::fs::write(&path, "data_dir = \"/x\"\n").unwrap();
+        let partial = Settings::load(&path).unwrap();
+        assert_eq!(partial.data_dir, PathBuf::from("/x"));
+        assert_eq!(partial.separation.default_model, "htdemucs");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

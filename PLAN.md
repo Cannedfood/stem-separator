@@ -11,6 +11,44 @@ Status of the repo when this was written: empty Cargo project (`src/main.rs` hel
 
 ---
 
+## Status (2026-12-06)
+
+M0–M6 are implemented; M7 (setup wizard) and M8 (polish, packaging) are not started.
+
+| Milestone | State | Checked how |
+|---|---|---|
+| M0 spikes | done | gpui window runs here; Rust output matches PyTorch to 3e-5 on a reference segment |
+| M1 foundations | done | unit tests (settings, store, jobs, tempo map), CLI `scan` |
+| M2 separation | done | CLI `separate`: 3:18 song in ~22 s on CPU, stems sum back to the mix |
+| M3 playback | done | offline mixer tests (seek, loop wrap, gains); CLI `play` with a loop |
+| M4 app shell + library | built | screenshot only |
+| M5 DAW view | built | screenshot only |
+| M6 tempo map + sections | built | screenshot of stored data only |
+
+**Not exercised:** everything that needs mouse or keyboard in the app — search typing,
+Add folder, Separate button, play/pause, mute/solo/volume, zoom/scroll, dragging selections,
+creating/resizing/renaming sections, adding/editing tempo events, looping from the UI.
+There is no input-automation tool on this machine, so these were only compiled and read.
+
+Deviations from the plan below:
+
+* UI crate is `gpui-kit` 0.12 (gpui-component plus a pinned gpui snapshot published as
+  `gpui-pre`), not the `gpui` 0.2 crate — gpui-component no longer builds against that.
+* Resampling is an own windowed-sinc resampler instead of `rubato`.
+* Waveform peaks are computed when a song is opened (takes milliseconds), not cached in `peaks.bin`.
+* Stem FLAC files are padded with up to 4095 frames of silence: symphonia rejects flacenc
+  files ending in a short block.
+* Tempo events and section names are edited in the transport bar after selecting them, not
+  inline; tempo markers cannot be dragged (delete and re-add). The first downbeat is set with
+  "Set bar 1 here" at the playhead.
+* Until the wizard exists, folders are added with "Add folder…" in the library panel, and the
+  model is installed by hand (no download host yet, see open decision 2):
+  `cd tools/export && uv run export.py htdemucs`, then
+  `cargo run -p stemsep-cli -- install-model models htdemucs`.
+* `STEMSEP_CONFIG_DIR` points the app and CLI at a different settings directory (used for testing).
+
+---
+
 ## 1. Architecture overview
 
 ```

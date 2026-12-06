@@ -101,7 +101,8 @@ impl Demucs {
 
     /// Separates a whole song. `audio` must be stereo at the model's sample rate.
     /// Mirrors `demucs.apply.apply_model(split=True, overlap=0.25, shifts=0)`.
-    pub fn separate(&mut self, audio: &AudioBuffer, mut progress: impl FnMut(f32)) -> Result<Vec<AudioBuffer>> {
+    /// `progress` is called after every segment; returning `false` cancels.
+    pub fn separate(&mut self, audio: &AudioBuffer, mut progress: impl FnMut(f32) -> bool) -> Result<Vec<AudioBuffer>> {
         if audio.channels != 2 || audio.sample_rate != self.manifest.sample_rate {
             bail!("input must be stereo at {} Hz", self.manifest.sample_rate);
         }
@@ -162,7 +163,9 @@ impl Demucs {
             for i in 0..chunk_len {
                 wsum[offset + i] += weight[i];
             }
-            progress((k + 1) as f32 / offsets.len() as f32);
+            if !progress((k + 1) as f32 / offsets.len() as f32) {
+                bail!("cancelled");
+            }
         }
 
         Ok(acc

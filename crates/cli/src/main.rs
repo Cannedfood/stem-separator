@@ -1,10 +1,15 @@
 //! Developer CLI for the non-UI parts of the app.
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
-use stemsep_separator::Demucs;
+use anyhow::{Result, anyhow, bail};
+use stemsep_audio::engine::{Engine, Song};
+use stemsep_audio::loader;
+use stemsep_core::jobs::JobHandle;
+use stemsep_core::{Settings, Store, scanner};
+use stemsep_separator::{Demucs, models, pipeline};
 
 fn read_f32(path: &Path) -> Result<Vec<f32>> {
     let bytes = std::fs::read(path)?;
@@ -41,13 +46,113 @@ fn parity(models_dir: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
+fn open() -> Result<(Settings, Store)> {
+    let settings = Settings::load(&Settings::default_path())?;
+    let store = Store::open(&settings.db_path())?;
+    Ok((settings, store))
+}
+
+/// Runs `body` on a thread while printing the job's progress.
+fn with_progress<T: Send + 'static>(body: impl FnOnce(&JobHandle) -> Result<T> + Send + 'static) -> Result<T> {
+    let job = JobHandle::detached();
+    let j = job.clone();
+    let worker = std::thread::spawn(move || body(&j));
+    let mut last = String::new();
+    while !worker.is_finished() {
+        let msg = job.message();
+        if msg != last {
+            eprintln!("  {msg}");
+            last = msg;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    worker.join().map_err(|_| anyhow!("worker panicked"))?
+}
+
+fn load_song(store: &Store, track_id: i64, rate: u32) -> Result<Arc<Song>> {
+    let sep = store.separation_for_track(track_id)?.ok_or_else(|| anyhow!("track {track_id} has no stems"))?;
+    let paths: Vec<PathBuf> = sep.stems.iter().map(|s| s.path.clone()).collect();
+    Ok(loader::load_song(&paths, rate)?.song)
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let strs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     match strs.as_slice() {
         ["parity", models_dir, name] => parity(&PathBuf::from(models_dir), name),
+        ["install-model", src_dir, name] => {
+            let (settings, _) = open()?;
+            models::install_from_dir(Path::new(src_dir), &settings.models_dir(), name)?;
+            println!("installed {name} into {}", settings.models_dir().display());
+            Ok(())
+        }
+        ["scan", folder] => {
+            let (_, store) = open()?;
+            let folder = std::fs::canonicalize(folder)?;
+            let report = with_progress(move |job| scanner::scan(&store, &[folder], job))?;
+            println!(
+                "found {}, added/updated {}, unchanged {}, missing {}, skipped {}",
+                report.found,
+                report.added_or_updated,
+                report.unchanged,
+                report.missing,
+                report.skipped.len()
+            );
+            for (path, why) in &report.skipped {
+                println!("  skipped {}: {why}", path.display());
+            }
+            Ok(())
+        }
+        ["list", rest @ ..] => {
+            let (_, store) = open()?;
+            for t in store.search_tracks(&rest.join(" "))? {
+                println!(
+                    "{:>5}  {}{} — {} [{}:{:02}]",
+                    t.id,
+                    if t.separated { "● " } else { "  " },
+                    t.title,
+                    t.artist,
+                    t.duration_s as u64 / 60,
+                    t.duration_s as u64 % 60
+                );
+            }
+            Ok(())
+        }
+        ["separate", id] => {
+            let (settings, store) = open()?;
+            let id: i64 = id.parse()?;
+            let model = settings.separation.default_model.clone();
+            let t = Instant::now();
+            let sep = with_progress(move |job| pipeline::separate_track(&store, &settings, id, &model, job))?;
+            println!("separated into {} stems in {:.1}s", sep.stems.len(), t.elapsed().as_secs_f64());
+            for s in &sep.stems {
+                println!("  {}", s.path.display());
+            }
+            Ok(())
+        }
+        ["play", id, rest @ ..] => {
+            let (_, store) = open()?;
+            let engine = Engine::new()?;
+            let t = engine.transport().clone();
+            let song = load_song(&store, id.parse()?, t.sample_rate())?;
+            t.load(Some(song));
+            if let [a, b] = rest {
+                t.set_loop(Some((a.parse()?, b.parse()?)));
+            }
+            t.play();
+            println!("playing at {} Hz (ctrl-c to stop)", t.sample_rate());
+            while t.is_playing() {
+                eprint!("\r{:7.2}s / {:.2}s ", t.position_s(), t.duration_s());
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Ok(())
+        }
         _ => {
-            eprintln!("usage:\n  stemsep-cli parity <models_dir> <model>");
+            eprintln!(
+                "usage:\n  stemsep-cli parity <models_dir> <model>\n  stemsep-cli install-model <export_dir> <model>\n  \
+                 stemsep-cli scan <folder>\n  stemsep-cli list [query]\n  stemsep-cli separate <track_id>\n  \
+                 stemsep-cli play <track_id> [loop_start_s loop_end_s]"
+            );
             Ok(())
         }
     }
