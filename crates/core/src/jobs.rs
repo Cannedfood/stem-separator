@@ -753,12 +753,14 @@ impl Jobs {
         }
     }
 
-    /// Marks every task that has ended as hidden: the queue view leaves those out. They can
-    /// still be found by key.
-    pub fn hide_finished(&self) {
+    /// Marks the tasks among `ids` that have ended as hidden: the queue view leaves those
+    /// out. They can still be found by key.
+    pub fn hide(&self, ids: &[u64]) {
         let sched = self.0.sched.lock();
         for j in &sched.jobs {
-            if !matches!(j.0.status(), JobStatus::Queued | JobStatus::Running) {
+            if ids.contains(&j.0.id)
+                && !matches!(j.0.status(), JobStatus::Queued | JobStatus::Running)
+            {
                 j.0.hidden.store(true, Ordering::Relaxed);
             }
         }
@@ -1106,7 +1108,12 @@ mod tests {
         assert_eq!(jobs.summary("song:1:").unwrap().status, JobStatus::Done);
         assert!(jobs.summary("song:3:").is_none());
 
-        jobs.hide_finished();
+        // Only what was asked for is hidden, and it can still be found.
+        let all = jobs.snapshot();
+        jobs.hide(&[all[0].id]);
+        let hidden: Vec<bool> = jobs.snapshot().iter().map(|j| j.hidden).collect();
+        assert!(hidden[0] && hidden[1..].iter().all(|h| !h));
+        jobs.hide(&all.iter().map(|j| j.id).collect::<Vec<_>>());
         assert!(jobs.snapshot().iter().all(|j| j.hidden));
         assert!(jobs.find("song:1:a").is_some());
     }

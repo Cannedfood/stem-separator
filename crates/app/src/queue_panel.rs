@@ -1,6 +1,7 @@
 //! The processing queue, shown below the library in the main window while there is something
-//! in it: every task with its state, what it waits for and its progress, and a way to cancel
-//! it. Cancelling a task cancels what depends on it; the queue itself is `stemsep_core::jobs`.
+//! in it: the tasks that failed, those that run, those that wait and those that have ended,
+//! each with its state, what it waits for and its progress, and a way to cancel it.
+//! Cancelling a task cancels what depends on it; the queue itself is `stemsep_core::jobs`.
 
 use std::rc::Rc;
 
@@ -39,6 +40,45 @@ pub fn init(cx: &mut App) {
 /// The tasks the panel shows: everything that has not been cleared away.
 pub fn visible(jobs: &Jobs) -> Vec<JobSnapshot> {
     jobs.snapshot().into_iter().filter(|j| !j.hidden).collect()
+}
+
+/// The parts the queue is split into, in the order they are listed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Section {
+    /// First: a failure is the one thing in the queue that waits for the user.
+    Failed,
+    Running,
+    Pending,
+    Done,
+}
+
+impl Section {
+    const ALL: [Section; 4] = [
+        Section::Failed,
+        Section::Running,
+        Section::Pending,
+        Section::Done,
+    ];
+
+    fn of(status: JobStatus) -> Self {
+        match status {
+            JobStatus::Running => Section::Running,
+            JobStatus::Queued => Section::Pending,
+            JobStatus::Failed => Section::Failed,
+            // Finished, cancelled, or not run because of another task (whose failure, if
+            // that was the reason, is listed under "Failed").
+            JobStatus::Done | JobStatus::Cancelled => Section::Done,
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Section::Failed => "Failed",
+            Section::Running => "Running",
+            Section::Pending => "Pending",
+            Section::Done => "Done",
+        }
+    }
 }
 
 /// The state of a task in words, and whether that is bad news.
@@ -89,6 +129,9 @@ pub struct QueuePanel {
     scroll: ScrollHandle,
     /// The task the keyboard acts on.
     selected: Option<u64>,
+    /// Which sections are folded to their heading, by position in [`Section::ALL`]. What has
+    /// ended well is folded until someone wants to see it.
+    collapsed: [bool; 4],
 }
 
 impl EventEmitter<QueueLeft> for QueuePanel {}
@@ -100,15 +143,13 @@ impl QueuePanel {
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             selected: None,
+            collapsed: [false, false, false, true],
         }
     }
 
-    /// Whether there is anything to show: a task that runs or waits, or one that failed.
-    /// Otherwise the queue takes no room; tasks that ended well need no attention.
+    /// Whether there is anything to show. Without a task the queue takes no room.
     pub fn shown(&self) -> bool {
-        visible(&self.backend.jobs)
-            .iter()
-            .any(|t| t.is_active() || t.status == JobStatus::Failed)
+        !visible(&self.backend.jobs).is_empty()
     }
 
     pub fn is_focused(&self, window: &Window, cx: &App) -> bool {
@@ -130,19 +171,34 @@ impl QueuePanel {
         cx.notify();
     }
 
-    /// The visible tasks in the order they are listed: grouped, groups in order of their
-    /// first task.
-    fn rows(&self) -> Vec<JobSnapshot> {
+    fn is_collapsed(&self, section: Section) -> bool {
+        self.collapsed[section as usize]
+    }
+
+    /// The sections that have tasks, each with its tasks in the order of the queue.
+    fn sections(&self) -> Vec<(Section, Vec<JobSnapshot>)> {
         let tasks = visible(&self.backend.jobs);
-        let mut groups: Vec<&str> = Vec::new();
-        for t in &tasks {
-            if !groups.contains(&t.group.as_str()) {
-                groups.push(&t.group);
-            }
-        }
-        groups
-            .iter()
-            .flat_map(|g| tasks.iter().filter(move |t| t.group == *g).cloned())
+        Section::ALL
+            .into_iter()
+            .map(|section| {
+                let own = tasks
+                    .iter()
+                    .filter(|t| Section::of(t.status) == section)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                (section, own)
+            })
+            .filter(|(_, own)| !own.is_empty())
+            .collect()
+    }
+
+    /// The tasks that are listed, in the order they are listed: those of a folded section
+    /// are not among them.
+    fn rows(&self) -> Vec<JobSnapshot> {
+        self.sections()
+            .into_iter()
+            .filter(|(section, _)| !self.is_collapsed(*section))
+            .flat_map(|(_, tasks)| tasks)
             .collect()
     }
 
@@ -156,19 +212,21 @@ impl QueuePanel {
             Some(i) => (i as isize + step).clamp(0, tasks.len() as isize - 1) as usize,
             None => 0,
         };
-        self.selected = Some(tasks[next].id);
-        // Rows and group headings are children of the list in one sequence.
+        let id = tasks[next].id;
+        self.selected = Some(id);
+        // Headings and rows are children of the list in one sequence.
         let mut child = 0;
-        let mut group: Option<&str> = None;
-        for (i, t) in tasks.iter().enumerate() {
-            if group != Some(t.group.as_str()) {
-                group = Some(&t.group);
+        'sections: for (section, tasks) in self.sections() {
+            child += 1;
+            if self.is_collapsed(section) {
+                continue;
+            }
+            for task in tasks {
+                if task.id == id {
+                    break 'sections;
+                }
                 child += 1;
             }
-            if i == next {
-                break;
-            }
-            child += 1;
         }
         self.scroll.scroll_to_item(child);
         cx.notify();
@@ -180,21 +238,109 @@ impl QueuePanel {
             cx.notify();
         }
     }
+
+    fn render_task(
+        &self,
+        task: &JobSnapshot,
+        focused: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let theme = cx.theme();
+        let (muted, muted_fg, danger, ring) = (
+            theme.muted,
+            theme.muted_foreground,
+            theme.danger,
+            theme.ring,
+        );
+        let id = task.id;
+        let selected = self.selected == Some(id);
+        let (state, bad) = state_text(task);
+        div()
+            .id(("queue-task", id))
+            .v_flex()
+            .gap_1()
+            .mx_2()
+            .px_2()
+            .py_1p5()
+            .rounded_md()
+            .border_1()
+            .border_color(if selected && focused {
+                ring
+            } else {
+                gpui_kit::transparent_black()
+            })
+            .when(selected, |d| d.bg(muted))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.selected = Some(id);
+                this.focus.focus(window, cx);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .when(!task.is_active(), |d| d.text_color(muted_fg))
+                            .child(task.title.clone()),
+                    )
+                    .when(task.is_active(), |d| {
+                        d.child(
+                            Button::new(("queue-cancel", id))
+                                .xsmall()
+                                .label("Cancel")
+                                .disabled(task.cancelling)
+                                .tooltip("Cancels this task and every task that waits for it")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.backend.jobs.cancel(id);
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            // Which song it is for: the sections mix the tasks of all songs.
+            .when(!task.group.is_empty(), |d| {
+                d.child(
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .text_color(muted_fg)
+                        .child(task.group.clone()),
+                )
+            })
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(if bad { danger } else { muted_fg })
+                    .child(state),
+            )
+            .when(task.status == JobStatus::Running, |d| {
+                d.child(
+                    Progress::new(("queue-progress", id))
+                        .value(task.fraction().unwrap_or(0.0) * 100.0),
+                )
+            })
+    }
 }
 
 impl Render for QueuePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let sections = self.sections();
+        if sections.is_empty() {
+            return div().into_any_element();
+        }
         let focused = self.focus.contains_focused(window, cx);
         let theme = cx.theme();
-        let (border, muted, muted_fg, danger, bg) = (
+        let (border, muted_fg, danger, bg) = (
             theme.border,
-            theme.muted,
             theme.muted_foreground,
             theme.danger,
             theme.sidebar,
         );
-        let tasks = self.rows();
-        let finished = tasks.iter().any(|t| !t.is_active());
 
         let mut list = div()
             .id("queue-list")
@@ -202,114 +348,80 @@ impl Render for QueuePanel {
             // As tall as its tasks, up to a part of the column; beyond that it scrolls.
             .max_h(px(320.))
             .overflow_y_scroll()
+            .pb_1()
             .v_flex();
-        let mut group: Option<String> = None;
-        for task in &tasks {
-            if group.as_deref() != Some(task.group.as_str()) {
-                group = Some(task.group.clone());
-                let name = if task.group.is_empty() {
-                    "Library".to_string()
-                } else {
-                    task.group.clone()
-                };
-                let active: Vec<u64> = tasks
-                    .iter()
-                    .filter(|t| t.group == task.group && t.is_active())
-                    .map(|t| t.id)
-                    .collect();
-                list = list.child(
-                    div()
-                        .h_flex()
-                        .gap_2()
-                        .px_3()
-                        .pt_3()
-                        .pb_1()
-                        .child(div().flex_1().min_w_0().truncate().text_sm().child(name))
-                        .when(active.len() > 1, |d| {
-                            d.child(
-                                Button::new(("queue-cancel-group", task.id))
-                                    .xsmall()
-                                    .label("Cancel all")
-                                    .tooltip("Cancels every task of this group that has not ended")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.backend.jobs.cancel_many(&active);
-                                        cx.notify();
-                                    })),
-                            )
-                        }),
-                );
-            }
-            let id = task.id;
-            let selected = self.selected == Some(id);
-            let (state, bad) = state_text(task);
+        for (section, tasks) in &sections {
+            let section = *section;
+            let collapsed = self.is_collapsed(section);
+            let heading = format!(
+                "{} {} · {}",
+                if collapsed { "▸" } else { "▾" },
+                section.title(),
+                tasks.len()
+            );
+            let ended = matches!(section, Section::Failed | Section::Done);
+            let ids: Vec<u64> = tasks.iter().map(|t| t.id).collect();
             list = list.child(
                 div()
-                    .id(("queue-task", id))
-                    .v_flex()
-                    .gap_1()
-                    .mx_2()
-                    .px_2()
-                    .py_1p5()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(if selected && focused {
-                        theme.ring
-                    } else {
-                        gpui_kit::transparent_black()
-                    })
-                    .when(selected, |d| d.bg(muted))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.selected = Some(id);
-                        this.focus.focus(window, cx);
-                        cx.notify();
-                    }))
+                    .h_flex()
+                    .gap_2()
+                    .px_3()
+                    .pt_2()
+                    .pb_1()
                     .child(
                         div()
-                            .h_flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .when(!task.is_active(), |d| d.text_color(muted_fg))
-                                    .child(task.title.clone()),
-                            )
-                            .when(task.is_active(), |d| {
-                                d.child(
-                                    Button::new(("queue-cancel", id))
-                                        .xsmall()
-                                        .label("Cancel")
-                                        .disabled(task.cancelling)
-                                        .tooltip(
-                                            "Cancels this task and every task that waits for it",
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.backend.jobs.cancel(id);
-                                            cx.notify();
-                                        })),
-                                )
-                            }),
+                            .id(("queue-section", section as usize))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .cursor_pointer()
+                            .when(section == Section::Failed, |d| d.text_color(danger))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let at = section as usize;
+                                this.collapsed[at] = !this.collapsed[at];
+                                cx.notify();
+                            }))
+                            .child(heading),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(if bad { danger } else { muted_fg })
-                            .child(state),
-                    )
-                    .when(task.status == JobStatus::Running, |d| {
+                    .when(ended, |d| {
+                        let ids = ids.clone();
                         d.child(
-                            Progress::new(("queue-progress", id))
-                                .value(task.fraction().unwrap_or(0.0) * 100.0),
+                            Button::new(("queue-clear", section as usize))
+                                .xsmall()
+                                .label("Clear")
+                                .tooltip("Removes these tasks from the list")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.backend.jobs.hide(&ids);
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when(!ended && ids.len() > 1, |d| {
+                        d.child(
+                            Button::new(("queue-cancel-section", section as usize))
+                                .xsmall()
+                                .label("Cancel all")
+                                .tooltip(match section {
+                                    Section::Running => {
+                                        "Cancels every task that runs, and what waits for them"
+                                    }
+                                    _ => "Cancels every task that waits",
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.backend.jobs.cancel_many(&ids);
+                                    cx.notify();
+                                })),
                         )
                     }),
             );
+            if !collapsed {
+                for task in tasks {
+                    list = list.child(self.render_task(task, focused, cx));
+                }
+            }
         }
 
-        if !self.shown() {
-            return div().into_any_element();
-        }
         div()
             .key_context("Queue")
             .track_focus(&self.focus)
@@ -324,25 +436,6 @@ impl Render for QueuePanel {
             .border_r_1()
             .border_t_1()
             .border_color(border)
-            .child(
-                div()
-                    .h_flex()
-                    .gap_2()
-                    .p_2()
-                    .border_b_1()
-                    .border_color(border)
-                    .child(div().flex_1().text_sm().child("Queue"))
-                    .child(
-                        Button::new("queue-clear")
-                            .xsmall()
-                            .label("Clear finished")
-                            .disabled(!finished)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.backend.jobs.hide_finished();
-                                cx.notify();
-                            })),
-                    )
-            )
             .child(list)
             // The keys only matter while the queue has the keyboard.
             .when(focused, |d| {
@@ -357,5 +450,24 @@ impl Render for QueuePanel {
                 )
             })
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: the UI toolkit's prelude has a `test` attribute of its own.
+    use super::Section;
+    use stemsep_core::jobs::JobStatus;
+
+    #[test]
+    fn tasks_are_sorted_into_sections_by_how_they_stand() {
+        assert_eq!(Section::of(JobStatus::Running), Section::Running);
+        assert_eq!(Section::of(JobStatus::Queued), Section::Pending);
+        assert_eq!(Section::of(JobStatus::Failed), Section::Failed);
+        for ended in [JobStatus::Done, JobStatus::Cancelled] {
+            assert_eq!(Section::of(ended), Section::Done);
+        }
+        // Failures come first, and only what ended without one starts folded.
+        assert_eq!(Section::ALL[0], Section::Failed);
     }
 }

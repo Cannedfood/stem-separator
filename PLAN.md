@@ -408,11 +408,14 @@ again, which is cheap next to the models.
 The setup wizard's unattended run does not use this queue; it has its own step list with
 its own cancel, and analyses a song in one piece (`analyze_track`, also the CLI's).
 
-In the main window the queue is shown below the library while a task runs, waits or has
-failed (otherwise it takes no room), as tall as its tasks up to a limit and scrolling beyond
-it; Ctrl+J moves the keyboard into it and back. Tasks are
-grouped by song: state in words, what a waiting task waits for, progress and time left, the
-error of a failed task, "Cancel" per task and "Cancel all" per song, "Clear finished". The
+In the main window the queue is shown below the library while it has any task (otherwise it
+takes no room), as tall as its tasks up to a limit and scrolling beyond it; Ctrl+J moves the
+keyboard into it and back. It is split into the sections "Failed", "Running", "Pending" and
+"Done", in that order, and only those that have tasks are shown. A click on a heading folds
+or unfolds its section; "Done" (finished, cancelled, or not run because of another task)
+starts folded, the others open. Each task shows the song it is for, its state in words, what
+a waiting task waits for, progress and time left, or its error, with "Cancel" per task,
+"Cancel all" on "Running" and "Pending", and "Clear" on "Failed" and "Done". The
 screen of a song without stems shows everything the "Song data" dialog offers, in place:
 every separation model, the analysis with its options, notes and lyrics.
 
