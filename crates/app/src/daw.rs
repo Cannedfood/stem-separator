@@ -3808,6 +3808,9 @@ impl DawView {
                                 .max_w_full()
                                 .min_h_0()
                                 .overflow_y_scroll()
+                                // The wheel scrolls these options only, not the timeline
+                                // they sit in as well.
+                                .on_scroll(|_, _, cx| cx.stop_propagation())
                                 .pb_4()
                                 .text_color(cx.theme().foreground)
                                 .child(self.stems_dialog_body(cx.entity().downgrade(), cx)),
