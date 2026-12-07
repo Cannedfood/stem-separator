@@ -3731,6 +3731,7 @@ impl DawView {
         let muted_fg = theme.muted_foreground;
         let base = div()
             .flex_1()
+            .min_h_0()
             .v_flex()
             .items_center()
             .justify_center()
@@ -3798,11 +3799,18 @@ impl DawView {
                                 .child(format!("Separation failed: {e}"))
                         }))
                         .child(text)
+                        // Everything the "Song data" dialog offers, in place: which model to
+                        // separate with, and the analysis, notes and lyrics that follow from it.
                         .child(
-                            Button::new("separate")
-                                .primary()
-                                .label(format!("Separate with {model}"))
-                                .on_click(cx.listener(|this, _, _, cx| this.start_separation(cx))),
+                            div()
+                                .id("no-stems-options")
+                                .w(px(620.0))
+                                .max_w_full()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .pb_4()
+                                .text_color(cx.theme().foreground)
+                                .child(self.stems_dialog_body(cx.entity().downgrade(), cx)),
                         )
                         .into_any_element()
                     }

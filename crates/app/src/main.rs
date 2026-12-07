@@ -32,7 +32,7 @@ use gpui_kit::*;
 use crate::backend::Backend;
 use crate::daw::DawView;
 use crate::library::{LibraryPanel, OpenTrack};
-use crate::queue_panel::{QueueClosed, QueuePanel, ToggleQueue};
+use crate::queue_panel::{QueueLeft, QueuePanel, ToggleQueue};
 use crate::settings_view::{SettingsClosed, SettingsView};
 use crate::wizard::{SetupFinished, Wizard};
 use gpui_kit::component::button::Button;
@@ -58,7 +58,6 @@ struct Workspace {
     library: Entity<LibraryPanel>,
     daw: Entity<DawView>,
     queue: Entity<QueuePanel>,
-    queue_open: bool,
     last_generation: u64,
     was_active: bool,
     _subscriptions: Vec<Subscription>,
@@ -69,8 +68,8 @@ impl Workspace {
         let library = cx.new(|cx| LibraryPanel::new(backend.clone(), window, cx));
         let daw = cx.new(|cx| DawView::new(backend.clone(), window, cx));
         let queue = cx.new(|cx| QueuePanel::new(backend.clone(), cx));
-        let queue_sub = cx.subscribe_in(&queue, window, |this, _, _: &QueueClosed, window, cx| {
-            this.set_queue_open(false, window, cx)
+        let queue_sub = cx.subscribe_in(&queue, window, |this, _, _: &QueueLeft, window, cx| {
+            this.daw.update(cx, |daw, cx| daw.focus(window, cx));
         });
         let sub = cx.subscribe_in(
             &library,
@@ -119,22 +118,18 @@ impl Workspace {
             library,
             daw,
             queue,
-            // Development aid: start with the queue open.
-            queue_open: std::env::var_os("STEMSEP_OPEN_QUEUE").is_some(),
             last_generation: 0,
             was_active: false,
             _subscriptions: vec![sub, queue_sub],
         }
     }
 
-    /// Shows or hides the queue panel. Shown, it takes the keyboard; hidden, the song view
-    /// gets it back.
-    fn set_queue_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.queue_open = open;
-        if open {
-            self.queue.update(cx, |queue, cx| queue.focus(window, cx));
-        } else {
+    /// Moves the keyboard into the queue, or back to the song view when it is there already.
+    fn toggle_queue_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.queue.read(cx).is_focused(window, cx) {
             self.daw.update(cx, |daw, cx| daw.focus(window, cx));
+        } else {
+            self.queue.update(cx, |queue, cx| queue.focus(window, cx));
         }
         cx.notify();
     }
@@ -162,62 +157,30 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let library = self.library.clone();
-        let theme = cx.theme();
-        let (border, muted_fg, bar_bg) = (theme.border, theme.muted_foreground, theme.sidebar);
-        let tasks = queue_panel::visible(&self.backend.jobs);
-        let open = self.queue_open;
         daw::bind_shortcuts(div().key_context("Workspace"), &self.daw)
             .on_action(move |_: &FocusSearch, window, cx| {
                 library.update(cx, |library, cx| library.focus_search(window, cx))
             })
-            .on_action(cx.listener(|this, _: &ToggleQueue, window, cx| {
-                this.set_queue_open(!this.queue_open, window, cx)
-            }))
-            .v_flex()
+            .on_action(
+                cx.listener(|this, _: &ToggleQueue, window, cx| {
+                    this.toggle_queue_focus(window, cx)
+                }),
+            )
+            .h_flex()
             .flex_1()
             .min_h_0()
+            // The library with the queue below it: what runs in the background is always in
+            // the same place, next to the songs it is about.
             .child(
                 div()
-                    .h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.library.clone())
-                    .child(self.daw.clone())
-                    .children(open.then(|| self.queue.clone())),
-            )
-            // What runs in the background, always in the same place, and the door to the queue.
-            .child(
-                div()
-                    .h_flex()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
+                    .v_flex()
+                    .w(px(300.))
+                    .h_full()
                     .flex_shrink_0()
-                    .bg(bar_bg)
-                    .border_t_1()
-                    .border_color(border)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .child(queue_panel::summary_line(&tasks)),
-                    )
-                    .child(
-                        Button::new("queue-toggle")
-                            .xsmall()
-                            .label(if open { "Hide queue" } else { "Show queue" })
-                            .tooltip(format!(
-                                "Running and waiting tasks, with cancel ({})",
-                                shortcut("J")
-                            ))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.set_queue_open(!this.queue_open, window, cx)
-                            })),
-                    ),
+                    .child(div().flex_1().min_h_0().child(self.library.clone()))
+                    .child(self.queue.clone()),
             )
+            .child(self.daw.clone())
     }
 }
 

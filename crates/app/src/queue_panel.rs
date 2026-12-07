@@ -1,4 +1,4 @@
-//! The processing queue as a side panel of the main window: every task with its state, what
+//! The processing queue, shown below the library in the main window: every task with its state, what
 //! it waits for and its progress, and a way to cancel it. Cancelling a task cancels what
 //! depends on it; the queue itself is `stemsep_core::jobs`.
 
@@ -41,54 +41,6 @@ pub fn visible(jobs: &Jobs) -> Vec<JobSnapshot> {
     jobs.snapshot().into_iter().filter(|j| !j.hidden).collect()
 }
 
-/// One line on the whole queue, for the bar at the bottom of the window.
-pub fn summary_line(tasks: &[JobSnapshot]) -> String {
-    let running: Vec<&JobSnapshot> = tasks
-        .iter()
-        .filter(|t| t.status == JobStatus::Running)
-        .collect();
-    let waiting = tasks
-        .iter()
-        .filter(|t| t.status == JobStatus::Queued)
-        .count();
-    let failed = tasks
-        .iter()
-        .filter(|t| t.status == JobStatus::Failed)
-        .count();
-    let mut parts = Vec::new();
-    match running.as_slice() {
-        [] => {}
-        [one] => {
-            let percent = one
-                .fraction()
-                .map(|f| format!(" {:.0}%", f * 100.0))
-                .unwrap_or_default();
-            parts.push(format!("{}{percent}", described(one)));
-        }
-        many => parts.push(format!("{} tasks running", many.len())),
-    }
-    if waiting > 0 {
-        parts.push(format!("{waiting} waiting"));
-    }
-    if failed > 0 {
-        parts.push(format!("{failed} failed"));
-    }
-    if parts.is_empty() {
-        "Nothing running or waiting".to_string()
-    } else {
-        parts.join(" · ")
-    }
-}
-
-/// A task with what it belongs to: "Chords · Song title".
-fn described(task: &JobSnapshot) -> String {
-    if task.group.is_empty() {
-        task.title.clone()
-    } else {
-        format!("{} · {}", task.title, task.group)
-    }
-}
-
 /// The state of a task in words, and whether that is bad news.
 fn state_text(task: &JobSnapshot) -> (String, bool) {
     match task.status {
@@ -128,7 +80,8 @@ fn state_text(task: &JobSnapshot) -> (String, bool) {
     }
 }
 
-pub struct QueueClosed;
+/// The keyboard should leave the queue (Esc).
+pub struct QueueLeft;
 
 pub struct QueuePanel {
     backend: Rc<Backend>,
@@ -138,7 +91,7 @@ pub struct QueuePanel {
     selected: Option<u64>,
 }
 
-impl EventEmitter<QueueClosed> for QueuePanel {}
+impl EventEmitter<QueueLeft> for QueuePanel {}
 
 impl QueuePanel {
     pub fn new(backend: Rc<Backend>, cx: &mut Context<Self>) -> Self {
@@ -148,6 +101,10 @@ impl QueuePanel {
             scroll: ScrollHandle::new(),
             selected: None,
         }
+    }
+
+    pub fn is_focused(&self, window: &Window, cx: &App) -> bool {
+        self.focus.contains_focused(window, cx)
     }
 
     /// Gives the panel the keyboard, with a task selected if there is one.
@@ -234,8 +191,8 @@ impl Render for QueuePanel {
         let mut list = div()
             .id("queue-list")
             .track_scroll(&self.scroll)
-            .flex_1()
-            .min_h_0()
+            // As tall as its tasks, up to a part of the column; beyond that it scrolls.
+            .max_h(px(320.))
             .overflow_y_scroll()
             .v_flex();
         let mut group: Option<String> = None;
@@ -342,24 +299,29 @@ impl Render for QueuePanel {
             );
         }
         if tasks.is_empty() {
-            list = list.child(div().p_4().text_sm().text_color(muted_fg).child(
-                "Nothing in the queue. Separating, analysing and transcribing a song show up here.",
-            ));
+            list = list.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .text_xs()
+                    .text_color(muted_fg)
+                    .child("Nothing running or waiting"),
+            );
         }
 
         div()
             .key_context("Queue")
             .track_focus(&self.focus)
-            .on_action(cx.listener(|_, _: &CloseQueue, _, cx| cx.emit(QueueClosed)))
+            .on_action(cx.listener(|_, _: &CloseQueue, _, cx| cx.emit(QueueLeft)))
             .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.select_by(-1, cx)))
             .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.select_by(1, cx)))
             .on_action(cx.listener(|this, _: &CancelSelected, _, cx| this.cancel_selected(cx)))
             .v_flex()
-            .w(px(360.))
-            .h_full()
+            .w_full()
             .flex_shrink_0()
             .bg(bg)
-            .border_l_1()
+            .border_r_1()
+            .border_t_1()
             .border_color(border)
             .child(
                 div()
@@ -379,23 +341,19 @@ impl Render for QueuePanel {
                                 cx.notify();
                             })),
                     )
-                    .child(
-                        Button::new("queue-close")
-                            .xsmall()
-                            .label("Close")
-                            .tooltip("Esc")
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(QueueClosed))),
-                    ),
             )
             .child(list)
-            .child(
-                div()
-                    .p_2()
-                    .border_t_1()
-                    .border_color(border)
-                    .text_xs()
-                    .text_color(muted_fg)
-                    .child("Up/Down select a task · Delete cancels it and what waits for it · Esc closes"),
-            )
+            // The keys only matter while the queue has the keyboard.
+            .when(focused && !tasks.is_empty(), |d| {
+                d.child(
+                    div()
+                        .p_2()
+                        .border_t_1()
+                        .border_color(border)
+                        .text_xs()
+                        .text_color(muted_fg)
+                        .child("Up/Down select · Delete cancels a task and what waits for it · Esc leaves"),
+                )
+            })
     }
 }

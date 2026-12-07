@@ -45,8 +45,7 @@ The app is operated for checks in a headless Wayland session
 Development aids: `STEMSEP_CONFIG_DIR` points the app and CLI at another settings
 directory (sandbox for testing); `STEMSEP_WIZARD=1` shows the wizard even after setup;
 `STEMSEP_OPEN_TRACK`, `STEMSEP_OPEN_STEMS_DIALOG` and `STEMSEP_OPEN_SETTINGS` open the app in
-a given state (table in the run-headless skill); `STEMSEP_OPEN_QUEUE=1` starts it with the
-queue panel open.
+a given state (table in the run-headless skill).
 
 ---
 
@@ -347,10 +346,12 @@ again, which is cheap next to the models.
 The setup wizard's unattended run does not use this queue; it has its own step list with
 its own cancel, and analyses a song in one piece (`analyze_track`, also the CLI's).
 
-In the main window the queue is a panel on the right ("Show queue" in the bar at the bottom,
-Ctrl+J), tasks grouped by song: state in words, what a waiting task waits for, progress and
-time left, the error of a failed task, "Cancel" per task and "Cancel all" per song, "Clear
-finished". The bar at the bottom always says in one line what runs and how much waits.
+In the main window the queue is always shown below the library, as tall as its tasks up to
+a limit and scrolling beyond it; Ctrl+J moves the keyboard into it and back. Tasks are
+grouped by song: state in words, what a waiting task waits for, progress and time left, the
+error of a failed task, "Cancel" per task and "Cancel all" per song, "Clear finished". The
+screen of a song without stems shows everything the "Song data" dialog offers, in place:
+every separation model, the analysis with its options, notes and lyrics.
 
 ---
 
