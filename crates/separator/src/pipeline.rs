@@ -72,7 +72,8 @@ pub fn separate_track(
     })?;
 
     job.set_message("Writing stems");
-    let final_dir = stemsep_core::stem_layout::separation_dir(store, settings, &track, model)?;
+    // Makes the song's folder if it has none; from here on the folder has to stay.
+    let final_dir = store.separation_dir(track_id, model)?;
     let tmp_dir = final_dir.with_extension("tmp");
     if tmp_dir.exists() {
         std::fs::remove_dir_all(&tmp_dir)?;

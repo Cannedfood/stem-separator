@@ -1,0 +1,906 @@
+//! The song folders in the stems dir, and everything the store reads from and writes to them.
+//!
+//! Which folder is whose is remembered in memory only, from looking at the stems dir: a
+//! folder belongs to the song whose music file its `song.json` names. Every access checks
+//! that the folder is still there, so a folder that was deleted (with the app closed or
+//! running) is at once a song that was never opened.
+//!
+//! One lock covers the index and every file access, so the steps of an analysis that run
+//! side by side do not overwrite each other's changes to `song.json`. Two programs writing
+//! to the same song at the same moment are not protected from each other.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Result, anyhow, bail};
+use serde::Deserialize;
+
+use super::song_files::{
+    self, BEATS_FILE, BeatsFile, FORMAT, LYRICS_FILE, LyricsFile, NOTES_FILE, NotesFile,
+    SEPARATION_FILE, SONG_FILE, SeparationFile, SongFile, Source, StemFile, TempoFile,
+};
+use super::{
+    Analysis, AutoSection, Beat, Check, Chord, KeyChange, Note, Section, Separation, Stem,
+    StemActivity, Store, Track, Word,
+};
+use crate::stem_layout::folder_name;
+use crate::tempo::TempoMap;
+
+/// Modification time and size of a `song.json`: changed means someone wrote to it.
+type Stamp = Option<(SystemTime, u64)>;
+
+fn stamp(path: &Path) -> Stamp {
+    let meta = std::fs::metadata(path).ok()?;
+    meta.is_file()
+        .then(|| (meta.modified().unwrap_or(UNIX_EPOCH), meta.len()))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Entry {
+    /// Name of the song's folder in the stems dir.
+    folder: String,
+    /// The models it has a separation of, by name.
+    models: Vec<String>,
+    stamp: Stamp,
+}
+
+/// A song folder as a look at the stems dir found it.
+struct Found {
+    source: PathBuf,
+    entry: Entry,
+}
+
+/// What the stems dir was last seen to hold.
+pub(super) struct Songs {
+    pub(super) root: PathBuf,
+    /// Music file → its folder.
+    entries: HashMap<PathBuf, Entry>,
+    /// Folders this store wrote to while a look at the stems dir was under way: what that
+    /// look saw of them may be out of date.
+    touched: HashSet<String>,
+    /// Music files whose folder was found deleted, until someone asks ([`Store::take_reset_songs`]).
+    reset: Vec<PathBuf>,
+    /// Remove `root` when the store goes.
+    temporary: bool,
+}
+
+impl Drop for Songs {
+    fn drop(&mut self) {
+        if self.temporary {
+            std::fs::remove_dir_all(&self.root).ok();
+        }
+    }
+}
+
+/// Whether a song has a folder.
+enum Lookup {
+    Found(PathBuf),
+    /// It had one the last time anyone looked, and it is gone now.
+    Deleted,
+    None,
+}
+
+/// What a write does for a song without a folder.
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    /// Makes the folder: something the user does to a song, or the start of work on it.
+    Create,
+    /// Fails: results of work that was started when the folder was there. A folder that was
+    /// deleted meanwhile is not brought back by a task that was still running.
+    Existing,
+}
+
+/// Only the part of `song.json` that says whose folder it is.
+#[derive(Deserialize)]
+struct Header {
+    #[serde(default)]
+    source: HeaderSource,
+}
+
+#[derive(Default, Deserialize)]
+struct HeaderSource {
+    #[serde(default)]
+    path: String,
+}
+
+/// The models a song folder has a separation of.
+fn models_in(dir: &Path) -> Vec<String> {
+    let mut models: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().join(SEPARATION_FILE).is_file())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    models.sort();
+    models
+}
+
+/// Looks at every folder in the stems dir. `known` says whose a folder was the last time,
+/// which saves reading a `song.json` that has not changed.
+fn scan(root: &Path, known: &HashMap<String, (Stamp, PathBuf)>) -> Vec<Found> {
+    let mut found = Vec::new();
+    for dir in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let folder = dir.file_name().to_string_lossy().into_owned();
+        let file = dir.path().join(SONG_FILE);
+        let stamp = stamp(&file);
+        if stamp.is_none() {
+            continue;
+        }
+        let source = match known.get(&folder) {
+            Some((seen, source)) if *seen == stamp => source.clone(),
+            // A file that cannot be read says nothing: the folder is nobody's.
+            _ => match song_files::read::<Header>(&file) {
+                Ok(Some(h)) if !h.source.path.is_empty() => PathBuf::from(h.source.path),
+                _ => continue,
+            },
+        };
+        let models = models_in(&dir.path());
+        found.push(Found {
+            source,
+            entry: Entry {
+                folder,
+                models,
+                stamp,
+            },
+        });
+    }
+    // Two folders that name the same music file: the first by name is the song's.
+    found.sort_by(|a, b| a.entry.folder.cmp(&b.entry.folder));
+    found
+}
+
+/// A name is free for a new folder if nothing is there, or only an empty folder.
+fn is_free(path: &Path) -> bool {
+    match std::fs::read_dir(path) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(_) => !path.exists(),
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+impl Songs {
+    pub(super) fn new(root: PathBuf, temporary: bool) -> Self {
+        Self {
+            root,
+            entries: HashMap::new(),
+            touched: HashSet::new(),
+            reset: Vec::new(),
+            temporary,
+        }
+    }
+
+    pub(super) fn temporary() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "stemsep-store-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::remove_dir_all(&root).ok();
+        Self::new(root, true)
+    }
+
+    /// What a store knows that was just opened, before its first look at the stems dir.
+    #[cfg(test)]
+    pub(super) fn forget_everything(&mut self) {
+        self.entries.clear();
+    }
+
+    pub(super) fn has_stems(&self, source: &Path) -> bool {
+        self.entries
+            .get(source)
+            .is_some_and(|e| !e.models.is_empty())
+    }
+
+    /// The folder of a song, after checking that it is still there.
+    fn lookup(&mut self, source: &Path) -> Lookup {
+        let Some(entry) = self.entries.get(source) else {
+            return Lookup::None;
+        };
+        let dir = self.root.join(&entry.folder);
+        if dir.join(SONG_FILE).is_file() {
+            return Lookup::Found(dir);
+        }
+        self.entries.remove(source);
+        self.reset.push(source.to_path_buf());
+        Lookup::Deleted
+    }
+
+    /// Takes what a look at the stems dir found. True if it differs from what was known.
+    fn apply(&mut self, found: Vec<Found>) -> bool {
+        let mut entries: HashMap<PathBuf, Entry> = HashMap::new();
+        for f in found {
+            if !self.touched.contains(&f.entry.folder) {
+                entries.entry(f.source).or_insert(f.entry);
+            }
+        }
+        for (source, entry) in &self.entries {
+            if self.touched.contains(&entry.folder) {
+                entries.insert(source.clone(), entry.clone());
+            } else if !entries.contains_key(source) {
+                self.reset.push(source.clone());
+            }
+        }
+        self.touched.clear();
+        let changed = entries != self.entries;
+        self.entries = entries;
+        changed
+    }
+
+    /// A folder name for `track` that no song has and nothing unknown is using. Names that
+    /// differ only in letter case are the same folder on Windows and macOS.
+    fn free_name(&self, track: &Track) -> String {
+        let wanted = folder_name(track);
+        let used: HashSet<String> = self
+            .entries
+            .values()
+            .map(|e| e.folder.to_lowercase())
+            .collect();
+        (1..)
+            .map(|n| match n {
+                1 => wanted.clone(),
+                n => format!("{wanted} ({n})"),
+            })
+            .find(|name| !used.contains(&name.to_lowercase()) && is_free(&self.root.join(name)))
+            .expect("an endless range")
+    }
+
+    /// Makes the folder of a song that has none, with a `song.json` that says whose it is.
+    fn create(&mut self, track: &Track) -> Result<PathBuf> {
+        let name = self.free_name(track);
+        let dir = self.root.join(&name);
+        std::fs::create_dir_all(&dir)?;
+        let song = SongFile {
+            source: source_of(track),
+            ..Default::default()
+        };
+        song_files::write(&dir.join(SONG_FILE), &song)?;
+        self.adopt(&track.path, &name);
+        Ok(dir)
+    }
+
+    /// Records a folder this store made or wrote to as the song's.
+    fn adopt(&mut self, source: &Path, folder: &str) {
+        let dir = self.root.join(folder);
+        self.entries.insert(
+            source.to_path_buf(),
+            Entry {
+                folder: folder.to_string(),
+                models: models_in(&dir),
+                stamp: stamp(&dir.join(SONG_FILE)),
+            },
+        );
+        self.touched.insert(folder.to_string());
+    }
+
+    /// After a write to a song's folder: what is known of it is what is there now.
+    fn wrote(&mut self, source: &Path) {
+        if let Some(folder) = self.entries.get(source).map(|e| e.folder.clone()) {
+            self.adopt(source, &folder);
+        }
+    }
+
+    /// The folder a write goes to.
+    fn dir_for_write(&mut self, track: &Track, mode: Mode) -> Result<PathBuf> {
+        match self.lookup(&track.path) {
+            Lookup::Found(dir) => Ok(dir),
+            Lookup::Deleted => Err(anyhow!(
+                "the folder of '{}' in the stems folder was deleted",
+                track.title
+            )),
+            Lookup::None if mode == Mode::Create => self.create(track),
+            Lookup::None => Err(anyhow!(
+                "'{}' has no folder in the stems folder (it was deleted, or the song was never opened)",
+                track.title
+            )),
+        }
+    }
+}
+
+fn source_of(track: &Track) -> Source {
+    Source {
+        path: track.path.to_string_lossy().into_owned(),
+        title: track.title.clone(),
+        artist: track.artist.clone(),
+        album: track.album.clone(),
+        duration_s: track.duration_s,
+    }
+}
+
+/// The separations in a song folder whose stem files are all there, the latest first.
+fn separations(dir: &Path) -> Vec<SeparationFile> {
+    let mut list: Vec<SeparationFile> = models_in(dir)
+        .into_iter()
+        .filter_map(|model| {
+            let folder = dir.join(&model);
+            let file: SeparationFile = song_files::read(&folder.join(SEPARATION_FILE)).ok()??;
+            let complete =
+                !file.stems.is_empty() && file.stems.iter().all(|s| folder.join(&s.file).is_file());
+            // The folder name is what the model is called, whatever the file says.
+            complete.then_some(SeparationFile { model, ..file })
+        })
+        .collect();
+    list.sort_by(|a, b| {
+        (b.separated_at_unix_ms, &b.model).cmp(&(a.separated_at_unix_ms, &a.model))
+    });
+    list
+}
+
+fn separation_of(track_id: i64, dir: &Path, file: SeparationFile) -> Separation {
+    let folder = dir.join(&file.model);
+    Separation {
+        track_id,
+        model: file.model,
+        stems: file
+            .stems
+            .into_iter()
+            .map(|s| Stem {
+                path: folder.join(&s.file),
+                name: s.name,
+                gain_db: s.gain_db,
+                muted: s.muted,
+                soloed: s.soloed,
+                view: s.view,
+                show_lyrics: s.show_lyrics,
+            })
+            .collect(),
+    }
+}
+
+impl Store {
+    // ---- the folders ----------------------------------------------------------------------
+
+    /// The stems dir this store keeps the song folders in.
+    pub fn stems_dir(&self) -> PathBuf {
+        self.songs.lock().root.clone()
+    }
+
+    /// Looks at the stems dir again: folders that were deleted, added, renamed or edited by
+    /// someone else since the last look. Reading the disk happens without holding up other
+    /// users of the store. True if anything changed.
+    pub fn rescan_songs(&self) -> bool {
+        let (root, known) = {
+            let mut songs = self.songs.lock();
+            songs.touched.clear();
+            let known = songs
+                .entries
+                .iter()
+                .map(|(source, e)| (e.folder.clone(), (e.stamp, source.clone())))
+                .collect();
+            (songs.root.clone(), known)
+        };
+        let found = scan(&root, &known);
+        let changed = self.songs.lock().apply(found);
+        if changed {
+            self.songs_generation.fetch_add(1, Ordering::Relaxed);
+        }
+        changed
+    }
+
+    /// Changes whenever the song folders were found changed from outside: by a look at the
+    /// stems dir, or by an access that found a folder gone.
+    pub fn songs_generation(&self) -> u64 {
+        self.songs_generation.load(Ordering::Relaxed)
+    }
+
+    /// The songs whose folder was found deleted since this was last asked. They are songs
+    /// that were never opened now; whoever holds work or state for them drops it.
+    pub fn take_reset_songs(&self) -> Result<Vec<i64>> {
+        let sources = std::mem::take(&mut self.songs.lock().reset);
+        let conn = self.conn.lock();
+        let mut ids = Vec::new();
+        for source in sources {
+            let id: Option<i64> = rusqlite::OptionalExtension::optional(conn.query_row(
+                "SELECT id FROM tracks WHERE path = ?1",
+                [source.to_string_lossy()],
+                |r| r.get(0),
+            ))?;
+            ids.extend(id);
+        }
+        ids.sort();
+        ids.dedup();
+        Ok(ids)
+    }
+
+    fn lookup(&self, songs: &mut Songs, source: &Path) -> Lookup {
+        let found = songs.lookup(source);
+        if matches!(found, Lookup::Deleted) {
+            self.songs_generation.fetch_add(1, Ordering::Relaxed);
+        }
+        found
+    }
+
+    /// The folder of a song; `None` if it has none (any more).
+    pub fn song_folder(&self, track_id: i64) -> Result<Option<PathBuf>> {
+        let Some(track) = self.track_row(track_id)? else {
+            return Ok(None);
+        };
+        let mut songs = self.songs.lock();
+        Ok(match self.lookup(&mut songs, &track.path) {
+            Lookup::Found(dir) => Some(dir),
+            _ => None,
+        })
+    }
+
+    /// Makes the folder of a song if it has none, and returns it. Called where work on a
+    /// song starts; what the work finds is only stored while the folder is still there.
+    pub fn create_song_folder(&self, track_id: i64) -> Result<PathBuf> {
+        self.write_dir(track_id, Mode::Create, |dir| Ok(dir.to_path_buf()))
+    }
+
+    /// The folder a separation of the song with `model` is written to: `<song folder>/<model>`.
+    /// Makes the song folder if the song has none.
+    pub fn separation_dir(&self, track_id: i64, model: &str) -> Result<PathBuf> {
+        Ok(self.create_song_folder(track_id)?.join(model))
+    }
+
+    /// Runs `f` on the song's folder, with the lock held; `None` without a folder.
+    fn read_dir<T>(
+        &self,
+        track_id: i64,
+        f: impl FnOnce(&Path) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        let Some(track) = self.track_row(track_id)? else {
+            return Ok(None);
+        };
+        let mut songs = self.songs.lock();
+        match self.lookup(&mut songs, &track.path) {
+            Lookup::Found(dir) => f(&dir),
+            _ => Ok(None),
+        }
+    }
+
+    /// Runs `f` on the folder a write to the song goes to, with the lock held.
+    fn write_dir<T>(
+        &self,
+        track_id: i64,
+        mode: Mode,
+        f: impl FnOnce(&Path) -> Result<T>,
+    ) -> Result<T> {
+        let track = self.known_track(track_id)?;
+        let mut songs = self.songs.lock();
+        let dir = songs.dir_for_write(&track, mode);
+        if dir.is_err() {
+            // Whatever it was, someone may want to know that the song is not what it was.
+            self.songs_generation.fetch_add(1, Ordering::Relaxed);
+        }
+        let result = f(&dir?);
+        songs.wrote(&track.path);
+        result
+    }
+
+    fn song(&self, track_id: i64) -> Result<Option<SongFile>> {
+        self.read_dir(track_id, |dir| song_files::read(&dir.join(SONG_FILE)))
+    }
+
+    fn file<T: serde::de::DeserializeOwned>(&self, track_id: i64, name: &str) -> Result<Option<T>> {
+        self.read_dir(track_id, |dir| song_files::read(&dir.join(name)))
+    }
+
+    /// Changes `song.json`.
+    fn edit_song<T>(
+        &self,
+        track_id: i64,
+        mode: Mode,
+        f: impl FnOnce(&mut SongFile) -> Result<T>,
+    ) -> Result<T> {
+        self.edit_song_in(track_id, mode, |song, _| f(song))
+    }
+
+    /// Changes `song.json`, and whatever else in the song's folder.
+    fn edit_song_in<T>(
+        &self,
+        track_id: i64,
+        mode: Mode,
+        f: impl FnOnce(&mut SongFile, &Path) -> Result<T>,
+    ) -> Result<T> {
+        let track = self.known_track(track_id)?;
+        self.write_dir(track_id, mode, |dir| {
+            let path = dir.join(SONG_FILE);
+            let mut song: SongFile = song_files::read(&path)?
+                .ok_or_else(|| anyhow!("the folder of '{}' was deleted", track.title))?;
+            let before = song.clone();
+            // The tags as they are now, for whoever reads the file; the path stays.
+            song.source = Source {
+                path: before.source.path.clone(),
+                ..source_of(&track)
+            };
+            let result = f(&mut song, dir)?;
+            if song != before {
+                song_files::write(&path, &song)?;
+            }
+            Ok(result)
+        })
+    }
+
+    /// For results of the analysis: stored only while the song's folder is there.
+    pub(super) fn store_results<T>(
+        &self,
+        track_id: i64,
+        f: impl FnOnce(&mut SongFile, &Path) -> Result<T>,
+    ) -> Result<T> {
+        self.edit_song_in(track_id, Mode::Existing, f)
+    }
+
+    // ---- separations ----------------------------------------------------------------------
+
+    /// Records a finished separation, replacing an earlier one with the same model. `stems`
+    /// is `(name, path)` in display order; the files are in the folder [`Store::separation_dir`]
+    /// gave.
+    pub fn save_separation(
+        &self,
+        track_id: i64,
+        model: &str,
+        stems: &[(String, PathBuf)],
+    ) -> Result<()> {
+        self.write_dir(track_id, Mode::Existing, |dir| {
+            let folder = dir.join(model);
+            let mut rows = Vec::new();
+            for (name, path) in stems {
+                let file = path.file_name().map(|f| f.to_string_lossy().into_owned());
+                let Some(file) = file.filter(|_| path.parent() == Some(folder.as_path())) else {
+                    bail!(
+                        "stem '{name}' is not in the song's folder ({})",
+                        folder.display()
+                    );
+                };
+                rows.push(StemFile {
+                    name: name.clone(),
+                    file,
+                    ..Default::default()
+                });
+            }
+            // Later than every other separation of the song, whatever the clock says.
+            let latest = separations(dir)
+                .iter()
+                .map(|s| s.separated_at_unix_ms)
+                .max()
+                .unwrap_or(0);
+            let file = SeparationFile {
+                format: FORMAT,
+                model: model.to_string(),
+                separated_at_unix_ms: now_ms().max(latest + 1),
+                stems: rows,
+            };
+            song_files::write(&folder.join(SEPARATION_FILE), &file)
+        })
+    }
+
+    /// The most recent finished separation of a track.
+    pub fn separation_for_track(&self, track_id: i64) -> Result<Option<Separation>> {
+        self.separation(track_id, None)
+    }
+
+    /// Models a track has stems of, most recent first.
+    pub fn separated_models(&self, track_id: i64) -> Result<Vec<String>> {
+        let models = self.read_dir(track_id, |dir| {
+            Ok(Some(
+                separations(dir).into_iter().map(|s| s.model).collect(),
+            ))
+        })?;
+        Ok(models.unwrap_or_default())
+    }
+
+    /// The separation of a track made with `model`, or the most recent one for `None`. A
+    /// separation counts while all of its stem files are there.
+    pub fn separation(&self, track_id: i64, model: Option<&str>) -> Result<Option<Separation>> {
+        self.read_dir(track_id, |dir| {
+            Ok(separations(dir)
+                .into_iter()
+                .find(|s| model.is_none_or(|m| m == s.model))
+                .map(|s| separation_of(track_id, dir, s)))
+        })
+    }
+
+    fn edit_stem(
+        &self,
+        track_id: i64,
+        model: &str,
+        stem: &str,
+        f: impl FnOnce(&mut StemFile),
+    ) -> Result<()> {
+        self.write_dir(track_id, Mode::Existing, |dir| {
+            let path = dir.join(model).join(SEPARATION_FILE);
+            let mut file: SeparationFile = song_files::read(&path)?
+                .ok_or_else(|| anyhow!("the stems made with {model} are gone"))?;
+            if let Some(s) = file.stems.iter_mut().find(|s| s.name == stem) {
+                f(s);
+                song_files::write(&path, &file)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Saves the mixer state of one stem of a separation.
+    pub fn update_stem_mix(
+        &self,
+        track_id: i64,
+        model: &str,
+        stem: &str,
+        gain_db: f64,
+        muted: bool,
+        soloed: bool,
+    ) -> Result<()> {
+        self.edit_stem(track_id, model, stem, |s| {
+            (s.gain_db, s.muted, s.soloed) = (gain_db, muted, soloed);
+        })
+    }
+
+    /// Saves what a stem's track shows (`wave` or `notes`) and whether its lyrics are visible.
+    pub fn update_stem_view(
+        &self,
+        track_id: i64,
+        model: &str,
+        stem: &str,
+        view: &str,
+        show_lyrics: bool,
+    ) -> Result<()> {
+        self.edit_stem(track_id, model, stem, |s| {
+            s.view = view.to_string();
+            s.show_lyrics = show_lyrics;
+        })
+    }
+
+    // ---- tempo map ------------------------------------------------------------------------
+
+    pub fn load_tempo_map(&self, track_id: i64) -> Result<TempoMap> {
+        let tempo = self.song(track_id)?.and_then(|s| s.tempo);
+        Ok(tempo.map(|t| t.map()).unwrap_or_default())
+    }
+
+    /// Saves the tempo map the user made or changed.
+    pub fn save_tempo_map(&self, track_id: i64, map: &TempoMap) -> Result<()> {
+        self.edit_song(track_id, Mode::Create, |song| {
+            song.tempo = Some(TempoFile::of(map));
+            Ok(())
+        })
+    }
+
+    /// Saves the tempo map the analysis found: only while the song's folder is there.
+    pub fn save_detected_tempo_map(&self, track_id: i64, map: &TempoMap) -> Result<()> {
+        self.edit_song(track_id, Mode::Existing, |song| {
+            song.tempo = Some(TempoFile::of(map));
+            Ok(())
+        })
+    }
+
+    /// True once a tempo map was saved for the track, by the user or by the analysis.
+    pub fn has_tempo_map(&self, track_id: i64) -> Result<bool> {
+        Ok(self.song(track_id)?.is_some_and(|s| s.tempo.is_some()))
+    }
+
+    // ---- sections -------------------------------------------------------------------------
+
+    pub fn sections(&self, track_id: i64) -> Result<Vec<Section>> {
+        let mut sections = self.song(track_id)?.map(|s| s.sections).unwrap_or_default();
+        for s in &mut sections {
+            s.track_id = track_id;
+        }
+        sections.sort_by(|a, b| a.start_s.total_cmp(&b.start_s));
+        Ok(sections)
+    }
+
+    pub fn insert_section(
+        &self,
+        track_id: i64,
+        name: &str,
+        start_s: f64,
+        end_s: f64,
+        color: u32,
+    ) -> Result<Section> {
+        self.edit_song(track_id, Mode::Create, |song| {
+            let section = Section {
+                id: song.next_id(),
+                track_id,
+                name: name.to_string(),
+                start_s,
+                end_s,
+                color,
+            };
+            song.sections.push(section.clone());
+            Ok(section)
+        })
+    }
+
+    /// Saves an edited section.
+    pub fn update_section(&self, s: &Section) -> Result<()> {
+        self.edit_song(s.track_id, Mode::Existing, |song| {
+            if let Some(stored) = song.sections.iter_mut().find(|x| x.id == s.id) {
+                *stored = s.clone();
+            }
+            Ok(())
+        })
+    }
+
+    pub fn delete_section(&self, track_id: i64, id: i64) -> Result<()> {
+        self.edit_song(track_id, Mode::Existing, |song| {
+            song.sections.retain(|s| s.id != id);
+            Ok(())
+        })
+    }
+
+    /// Replaces all sections of a track with the given ones. Nothing records where a
+    /// section came from: whoever calls this decides that the song's sections may go (the
+    /// analysis does so for a song without sections, or when asked to overwrite them).
+    pub fn replace_sections(&self, track_id: i64, sections: &[AutoSection]) -> Result<()> {
+        self.edit_song(track_id, Mode::Existing, |song| {
+            song.sections.clear();
+            for (name, start_s, end_s, color) in sections {
+                song.sections.push(Section {
+                    id: song.next_id(),
+                    track_id,
+                    name: name.clone(),
+                    start_s: *start_s,
+                    end_s: *end_s,
+                    color: *color,
+                });
+            }
+            Ok(())
+        })
+    }
+
+    // ---- analysis -------------------------------------------------------------------------
+
+    pub fn analysis(&self, track_id: i64) -> Result<Option<Analysis>> {
+        Ok(self.song(track_id)?.and_then(|s| s.analysis))
+    }
+
+    pub fn beats(&self, track_id: i64) -> Result<Vec<Beat>> {
+        let file: Option<BeatsFile> = self.file(track_id, BEATS_FILE)?;
+        let mut beats = file.map(|f| f.beats).unwrap_or_default();
+        beats.sort_by(|a, b| a.time_s.total_cmp(&b.time_s));
+        Ok(beats)
+    }
+
+    pub fn chords(&self, track_id: i64) -> Result<Vec<Chord>> {
+        let mut chords = self.song(track_id)?.map(|s| s.chords).unwrap_or_default();
+        chords.sort_by(|a, b| a.start_s.total_cmp(&b.start_s));
+        Ok(chords)
+    }
+
+    /// Stores a chord the user set: a new one, or with `id` an existing one that was renamed,
+    /// moved or resized. Chords never overlap: whatever lies under the chord is cut back,
+    /// split or removed. Returns the chord's id.
+    pub fn put_chord(
+        &self,
+        track_id: i64,
+        id: Option<i64>,
+        start_s: f64,
+        end_s: f64,
+        label: &str,
+    ) -> Result<i64> {
+        self.edit_song(track_id, Mode::Create, |song| {
+            let mut split = Vec::new();
+            let mut next_id = song.next_id();
+            song.chords.retain_mut(|c| {
+                if Some(c.id) == id || c.end_s <= start_s || c.start_s >= end_s {
+                    return true;
+                }
+                let (before, after) = (start_s - c.start_s > 1e-6, c.end_s - end_s > 1e-6);
+                match (before, after) {
+                    (false, false) => return false,
+                    (true, false) => c.end_s = start_s,
+                    (false, true) => c.start_s = end_s,
+                    (true, true) => {
+                        split.push(Chord {
+                            id: next_id,
+                            start_s: end_s,
+                            end_s: c.end_s,
+                            label: c.label.clone(),
+                        });
+                        next_id += 1;
+                        c.end_s = start_s;
+                    }
+                }
+                true
+            });
+            song.chords.extend(split);
+            let id = match id.filter(|id| song.chords.iter().any(|c| c.id == *id)) {
+                Some(id) => {
+                    let chord = song.chords.iter_mut().find(|c| c.id == id).expect("found");
+                    (chord.start_s, chord.end_s) = (start_s, end_s);
+                    chord.label = label.to_string();
+                    id
+                }
+                None => {
+                    song.chords.push(Chord {
+                        id: next_id,
+                        start_s,
+                        end_s,
+                        label: label.to_string(),
+                    });
+                    next_id
+                }
+            };
+            song.chords.sort_by(|a, b| a.start_s.total_cmp(&b.start_s));
+            Ok(id)
+        })
+    }
+
+    pub fn delete_chord(&self, track_id: i64, id: i64) -> Result<()> {
+        self.edit_song(track_id, Mode::Existing, |song| {
+            song.chords.retain(|c| c.id != id);
+            Ok(())
+        })
+    }
+
+    /// All notes of a track, ordered by stem and start.
+    pub fn notes(&self, track_id: i64) -> Result<Vec<Note>> {
+        let file: Option<NotesFile> = self.file(track_id, NOTES_FILE)?;
+        let mut notes = Vec::new();
+        for (stem, list) in file.map(|f| f.stems).unwrap_or_default() {
+            let from = notes.len();
+            notes.extend(list.into_iter().map(|n| Note {
+                stem: stem.clone(),
+                ..n
+            }));
+            notes[from..]
+                .sort_by(|a, b| a.start_s.total_cmp(&b.start_s).then(a.pitch.cmp(&b.pitch)));
+        }
+        Ok(notes)
+    }
+
+    pub fn key_changes(&self, track_id: i64) -> Result<Vec<KeyChange>> {
+        let mut keys = self
+            .song(track_id)?
+            .map(|s| s.key_changes)
+            .unwrap_or_default();
+        keys.sort_by(|a, b| a.start_s.total_cmp(&b.start_s));
+        Ok(keys)
+    }
+
+    pub fn checks(&self, track_id: i64) -> Result<Vec<Check>> {
+        Ok(self.song(track_id)?.map(|s| s.checks).unwrap_or_default())
+    }
+
+    pub fn stem_activity(&self, track_id: i64) -> Result<Vec<StemActivity>> {
+        let mut activity = self
+            .song(track_id)?
+            .map(|s| s.stem_activity)
+            .unwrap_or_default();
+        activity.sort_by(|a, b| a.stem.cmp(&b.stem).then(a.start_s.total_cmp(&b.start_s)));
+        Ok(activity)
+    }
+
+    // ---- lyrics ---------------------------------------------------------------------------
+
+    /// Stores the transcribed lyrics of a track, replacing earlier ones.
+    pub fn save_lyrics(
+        &self,
+        track_id: i64,
+        language: &str,
+        model: &str,
+        words: &[Word],
+    ) -> Result<()> {
+        self.write_dir(track_id, Mode::Existing, |dir| {
+            let file = LyricsFile {
+                format: FORMAT,
+                language: language.to_string(),
+                model: model.to_string(),
+                words: words.to_vec(),
+            };
+            song_files::write(&dir.join(LYRICS_FILE), &file)
+        })
+    }
+
+    pub fn lyrics(&self, track_id: i64) -> Result<Vec<Word>> {
+        let file: Option<LyricsFile> = self.file(track_id, LYRICS_FILE)?;
+        let mut words = file.map(|f| f.words).unwrap_or_default();
+        words.sort_by(|a, b| a.start_s.total_cmp(&b.start_s));
+        Ok(words)
+    }
+
+    /// `(language, model)` of the stored lyrics; `None` if the song was never transcribed.
+    pub fn lyrics_info(&self, track_id: i64) -> Result<Option<(String, String)>> {
+        let file: Option<LyricsFile> = self.file(track_id, LYRICS_FILE)?;
+        Ok(file.map(|f| (f.language, f.model)))
+    }
+}

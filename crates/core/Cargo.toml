@@ -11,6 +11,7 @@ fs4 = "1.1.1"
 lofty = "0.26.0"
 parking_lot = "0.13.0"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.2.3"
 walkdir = "2.5.1"

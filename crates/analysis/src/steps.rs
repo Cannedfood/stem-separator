@@ -182,6 +182,10 @@ pub fn beats(
     let mut warnings = Vec::new();
     job.set_message("Reading the song");
     job.set_fraction(0.0);
+    // The first step of an analysis, and the one that does not wait for stems: the song's
+    // folder is made here if there is none. What this and the later steps find is stored
+    // only while it is still there.
+    store.create_song_folder(track_id)?;
     let mix = read_mix(store, track_id)?;
     job.check_cancelled()?;
 

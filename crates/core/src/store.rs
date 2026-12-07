@@ -1,18 +1,28 @@
-//! SQLite-backed library.
+//! The library: which songs there are (SQLite), and what is known about each of them (files
+//! in the song's folder in the stems dir, see [`song_files`]).
+//!
+//! The database only lists the music files that were scanned. Everything the app makes for a
+//! song or the user edits (stems, mixer state, tempo map, sections, chords, analysis results,
+//! notes, lyrics) is in the song's folder, and the folders are what is looked at: the
+//! database holds no reference to them. A song whose folder is deleted is a song that was
+//! never opened.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
-
-use crate::tempo::{SignatureEvent, TempoEvent, TempoMap};
+use serde::{Deserialize, Serialize};
 
 mod analysis_steps;
+pub mod song_files;
+mod songs;
 
-const MIGRATIONS: &[&str] = &[
-    // 1
-    "
+use songs::Songs;
+
+/// What the database holds: the music files of the library and the index for the search bar.
+const SCHEMA: &str = "
     CREATE TABLE tracks (
         id INTEGER PRIMARY KEY,
         path TEXT NOT NULL UNIQUE,
@@ -29,138 +39,23 @@ const MIGRATIONS: &[&str] = &[
         missing INTEGER NOT NULL DEFAULT 0
     );
     CREATE VIRTUAL TABLE tracks_fts USING fts5(title, artist, album, tokenize = 'unicode61 remove_diacritics 2');
+";
 
-    CREATE TABLE separations (
-        id INTEGER PRIMARY KEY,
-        track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
-        model TEXT NOT NULL,
-        status TEXT NOT NULL,
-        error TEXT,
-        created_at INTEGER NOT NULL DEFAULT (unixepoch()),
-        finished_at INTEGER
-    );
-    CREATE INDEX separations_track ON separations(track_id);
+/// `PRAGMA user_version` of a database in this layout. A change to the schema raises it by
+/// one and adds the step that brings a database of the version before to it to
+/// [`MIGRATIONS`]; [`SCHEMA`] always describes the newest layout, for a new database.
+const VERSION: i64 = FIRST_VERSION + MIGRATIONS.len() as i64;
 
-    CREATE TABLE stems (
-        id INTEGER PRIMARY KEY,
-        separation_id INTEGER NOT NULL REFERENCES separations(id) ON DELETE CASCADE,
-        name TEXT NOT NULL,
-        path TEXT NOT NULL,
-        sort_order INTEGER NOT NULL,
-        gain_db REAL NOT NULL DEFAULT 0,
-        muted INTEGER NOT NULL DEFAULT 0,
-        soloed INTEGER NOT NULL DEFAULT 0
-    );
-    CREATE INDEX stems_separation ON stems(separation_id);
+/// The oldest version [`MIGRATIONS`] starts from. Versions 1 to 3 were made while the app
+/// was still developed without users; such a database is set aside, not converted.
+const FIRST_VERSION: i64 = 4;
 
-    CREATE TABLE tempo_events (
-        id INTEGER PRIMARY KEY,
-        track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
-        bar INTEGER NOT NULL,
-        bpm REAL NOT NULL
-    );
-    CREATE TABLE signature_events (
-        id INTEGER PRIMARY KEY,
-        track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
-        bar INTEGER NOT NULL,
-        numerator INTEGER NOT NULL,
-        denominator INTEGER NOT NULL
-    );
-    CREATE TABLE grid_anchor (
-        track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
-        first_downbeat_s REAL NOT NULL
-    );
-
-    CREATE TABLE sections (
-        id INTEGER PRIMARY KEY,
-        track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
-        name TEXT NOT NULL,
-        start_s REAL NOT NULL,
-        end_s REAL NOT NULL,
-        color INTEGER NOT NULL DEFAULT 0
-    );
-    CREATE INDEX sections_track ON sections(track_id);
-    ",
-    // 2: results of the automatic analysis. (`sections.auto` once told detected sections
-    // from the user's; it is no longer read or written.)
-    "
-    ALTER TABLE sections ADD COLUMN auto INTEGER NOT NULL DEFAULT 0;
-
-    CREATE TABLE analysis (
-        track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
-        analyzed_at INTEGER NOT NULL DEFAULT (unixepoch()),
-        key TEXT NOT NULL DEFAULT '',
-        key_confidence REAL NOT NULL DEFAULT 0,
-        tuning_cents REAL NOT NULL DEFAULT 0,
-        loudness_lufs REAL,
-        peak_db REAL NOT NULL DEFAULT 0,
-        bpm REAL
-    );
-    CREATE TABLE beats (
-        track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
-        time_s REAL NOT NULL,
-        downbeat INTEGER NOT NULL DEFAULT 0
-    );
-    CREATE INDEX beats_track ON beats(track_id, time_s);
-    CREATE TABLE chords (
-        id INTEGER PRIMARY KEY,
-        track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
-        start_s REAL NOT NULL,
-        end_s REAL NOT NULL,
-        label TEXT NOT NULL
-    );
-    CREATE INDEX chords_track ON chords(track_id, start_s);
-    CREATE TABLE stem_activity (
-        id INTEGER PRIMARY KEY,
-        track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
-        stem TEXT NOT NULL,
-        start_s REAL NOT NULL,
-        end_s REAL NOT NULL
-    );
-    CREATE INDEX stem_activity_track ON stem_activity(track_id);
-    ",
-    // 3: notes, key changes, lyrics, quality checks; how each stem is shown
-    "
-    ALTER TABLE stems ADD COLUMN view TEXT NOT NULL DEFAULT 'wave';
-    ALTER TABLE stems ADD COLUMN show_lyrics INTEGER NOT NULL DEFAULT 1;
-
-    CREATE TABLE notes (
-        track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
-        stem TEXT NOT NULL,
-        start_s REAL NOT NULL,
-        end_s REAL NOT NULL,
-        pitch INTEGER NOT NULL,
-        velocity REAL NOT NULL DEFAULT 0.8
-    );
-    CREATE INDEX notes_track ON notes(track_id, stem, start_s);
-    CREATE TABLE key_changes (
-        track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
-        start_s REAL NOT NULL,
-        key TEXT NOT NULL
-    );
-    CREATE INDEX key_changes_track ON key_changes(track_id, start_s);
-    CREATE TABLE checks (
-        track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
-        stem TEXT NOT NULL DEFAULT '',
-        kind TEXT NOT NULL,
-        message TEXT NOT NULL
-    );
-    CREATE INDEX checks_track ON checks(track_id);
-    CREATE TABLE lyrics (
-        track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
-        start_s REAL NOT NULL,
-        end_s REAL NOT NULL,
-        text TEXT NOT NULL,
-        line_start INTEGER NOT NULL DEFAULT 0
-    );
-    CREATE INDEX lyrics_track ON lyrics(track_id, start_s);
-    CREATE TABLE lyrics_info (
-        track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
-        language TEXT NOT NULL DEFAULT '',
-        model TEXT NOT NULL DEFAULT ''
-    );
-    ",
-];
+/// SQL that takes a database from one version to the next: entry 0 from [`FIRST_VERSION`]
+/// to the one after it, and so on. They run in one transaction with the new version number,
+/// so a start that is interrupted leaves the database as it was. Empty until the schema
+/// changes for the first time. A change to the song files in the song folders is not for
+/// here: those carry their own number, [`song_files::FORMAT`].
+const MIGRATIONS: &[&str] = &[];
 
 #[derive(Clone, Debug, Default)]
 pub struct NewTrack {
@@ -190,7 +85,6 @@ pub struct Track {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stem {
-    pub id: i64,
     pub name: String,
     pub path: PathBuf,
     pub gain_db: f64,
@@ -204,15 +98,16 @@ pub struct Stem {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Separation {
-    pub id: i64,
     pub track_id: i64,
     pub model: String,
     pub stems: Vec<Stem>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Section {
+    /// Tells the sections of one song apart; no chord of the song has the same id.
     pub id: i64,
+    #[serde(skip)]
     pub track_id: i64,
     pub name: String,
     pub start_s: f64,
@@ -222,7 +117,8 @@ pub struct Section {
 }
 
 /// Song-level results of the automatic analysis.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Analysis {
     /// E.g. "A minor"; empty if no key was found.
     pub key: String,
@@ -238,9 +134,10 @@ pub struct Analysis {
     pub bpm: Option<f64>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Chord {
-    /// Row id; ignored when the chords of an analysis run are stored.
+    /// Tells the chords of one song apart; ignored when the chords of an analysis run are
+    /// stored.
     pub id: i64,
     pub start_s: f64,
     pub end_s: f64,
@@ -252,14 +149,14 @@ pub struct Chord {
 pub const NO_CHORD: &str = "N.C.";
 
 /// A stretch of time in which a stem plays.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StemActivity {
     pub stem: String,
     pub start_s: f64,
     pub end_s: f64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Beat {
     pub time_s: f64,
     pub downbeat: bool,
@@ -267,8 +164,10 @@ pub struct Beat {
 
 /// A detected note of one stem. For the drums, `pitch` is the General MIDI drum number
 /// ([`DRUM_KICK`], [`DRUM_SNARE`], [`DRUM_HAT`]).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Note {
+    /// In `notes.json` the notes are grouped by stem instead.
+    #[serde(skip)]
     pub stem: String,
     pub start_s: f64,
     pub end_s: f64,
@@ -283,14 +182,14 @@ pub const DRUM_SNARE: u8 = 38;
 pub const DRUM_HAT: u8 = 42;
 
 /// From `start_s` on (until the next change) the song is in `key`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct KeyChange {
     pub start_s: f64,
     pub key: String,
 }
 
 /// Something a quality check found. `stem` is empty for a finding about the whole song.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Check {
     pub stem: String,
     /// `clipping`, `silent` or `bleed`.
@@ -299,7 +198,7 @@ pub struct Check {
 }
 
 /// One sung word.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Word {
     pub start_s: f64,
     pub end_s: f64,
@@ -313,11 +212,14 @@ pub type AutoSection = (String, f64, f64, u32);
 
 pub struct Store {
     conn: Mutex<Connection>,
+    songs: Mutex<Songs>,
+    /// Bumped when the song folders were found changed by something other than this store.
+    songs_generation: AtomicU64,
 }
 
-const TRACK_COLUMNS: &str = "t.id, t.path, t.title, t.artist, t.album, t.duration_s, t.missing,
-    EXISTS (SELECT 1 FROM separations s WHERE s.track_id = t.id AND s.status = 'done')";
+const TRACK_COLUMNS: &str = "t.id, t.path, t.title, t.artist, t.album, t.duration_s, t.missing";
 
+/// A track as the database has it; whether it has stems is for the song folders to say.
 fn track_from_row(row: &rusqlite::Row) -> rusqlite::Result<Track> {
     Ok(Track {
         id: row.get(0)?,
@@ -327,36 +229,75 @@ fn track_from_row(row: &rusqlite::Row) -> rusqlite::Result<Track> {
         album: row.get(4)?,
         duration_s: row.get(5)?,
         missing: row.get(6)?,
-        separated: row.get(7)?,
+        separated: false,
     })
 }
 
 impl Store {
-    pub fn open(path: &Path) -> Result<Self> {
+    /// Opens the library: the database at `path`, and the song folders in `stems_dir`.
+    pub fn open(path: &Path, stems_dir: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
-        Self::init(conn)
+        let open = || Connection::open(path).with_context(|| format!("opening {}", path.display()));
+        let mut conn = open()?;
+        let version = Self::version(&conn)?;
+        if (1..FIRST_VERSION).contains(&version) {
+            // From before there were migrations: start a new database next to it. The list
+            // of music files comes back with the next scan of the library folders.
+            drop(conn);
+            let aside = path.with_extension(format!("v{version}.db"));
+            std::fs::rename(path, &aside)
+                .with_context(|| format!("setting aside {}", path.display()))?;
+            for suffix in ["-wal", "-shm"] {
+                let mut file = path.as_os_str().to_owned();
+                file.push(suffix);
+                std::fs::remove_file(file).ok();
+            }
+            conn = open()?;
+        }
+        Self::init(conn, Songs::new(stems_dir.to_path_buf(), false))
     }
 
+    fn version(conn: &Connection) -> Result<i64> {
+        Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)
+    }
+
+    /// A library that is gone when the store is dropped: the database in memory, the song
+    /// folders in a temporary folder.
     pub fn open_in_memory() -> Result<Self> {
-        Self::init(Connection::open_in_memory()?)
+        Self::init(Connection::open_in_memory()?, Songs::temporary())
     }
 
-    fn init(mut conn: Connection) -> Result<Self> {
+    fn init(mut conn: Connection, songs: Songs) -> Result<Self> {
         conn.pragma_update(None, "journal_mode", "WAL").ok();
         conn.pragma_update(None, "foreign_keys", true)?;
-        let version = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? as usize;
-        for (i, sql) in MIGRATIONS.iter().enumerate().skip(version) {
+        let version = Self::version(&conn)?;
+        if version > VERSION {
+            bail!(
+                "the library database was made by a newer version of the app (database \
+                 version {version}, this app knows up to {VERSION})"
+            );
+        }
+        if version < VERSION {
             let tx = conn.transaction()?;
-            tx.execute_batch(sql)?;
-            tx.pragma_update(None, "user_version", (i + 1) as i64)?;
+            if version == 0 {
+                tx.execute_batch(SCHEMA)?;
+            } else {
+                for sql in &MIGRATIONS[(version - FIRST_VERSION) as usize..] {
+                    tx.execute_batch(sql)?;
+                }
+            }
+            tx.pragma_update(None, "user_version", VERSION)?;
             tx.commit()?;
         }
-        Ok(Self {
+        let store = Self {
             conn: Mutex::new(conn),
-        })
+            songs: Mutex::new(songs),
+            songs_generation: AtomicU64::new(0),
+        };
+        store.rescan_songs();
+        Ok(store)
     }
 
     // ---- tracks -------------------------------------------------------------------------
@@ -397,6 +338,15 @@ impl Store {
     }
 
     pub fn track(&self, id: i64) -> Result<Option<Track>> {
+        let mut track = self.track_row(id)?;
+        if let Some(t) = &mut track {
+            t.separated = self.songs.lock().has_stems(&t.path);
+        }
+        Ok(track)
+    }
+
+    /// The track as the database has it, without looking at its folder.
+    fn track_row(&self, id: i64) -> Result<Option<Track>> {
         let conn = self.conn.lock();
         Ok(conn
             .query_row(
@@ -405,6 +355,11 @@ impl Store {
                 track_from_row,
             )
             .optional()?)
+    }
+
+    fn known_track(&self, id: i64) -> Result<Track> {
+        self.track_row(id)?
+            .ok_or_else(|| anyhow!("track {id} is not in the library"))
     }
 
     pub fn track_count(&self) -> Result<u64> {
@@ -419,6 +374,15 @@ impl Store {
     /// Lists tracks matching `query` (prefix match on every word over title, artist and album);
     /// an empty query lists everything.
     pub fn search_tracks(&self, query: &str) -> Result<Vec<Track>> {
+        let mut rows = self.search_rows(query)?;
+        let songs = self.songs.lock();
+        for t in &mut rows {
+            t.separated = songs.has_stems(&t.path);
+        }
+        Ok(rows)
+    }
+
+    fn search_rows(&self, query: &str) -> Result<Vec<Track>> {
         let conn = self.conn.lock();
         let terms: Vec<String> = query
             .split_whitespace()
@@ -497,639 +461,12 @@ impl Store {
         tx.commit()?;
         Ok(count)
     }
-
-    // ---- separations ----------------------------------------------------------------------
-
-    /// Records a finished separation, replacing earlier ones of the same track and model.
-    /// `stems` is `(name, path)` in display order.
-    pub fn save_separation(
-        &self,
-        track_id: i64,
-        model: &str,
-        stems: &[(String, PathBuf)],
-    ) -> Result<i64> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        tx.execute(
-            "DELETE FROM separations WHERE track_id = ?1 AND model = ?2",
-            params![track_id, model],
-        )?;
-        tx.execute(
-            "INSERT INTO separations (track_id, model, status, finished_at) VALUES (?1, ?2, 'done', unixepoch())",
-            params![track_id, model],
-        )?;
-        let id = tx.last_insert_rowid();
-        for (i, (name, path)) in stems.iter().enumerate() {
-            tx.execute(
-                "INSERT INTO stems (separation_id, name, path, sort_order) VALUES (?1, ?2, ?3, ?4)",
-                params![id, name, path.to_string_lossy(), i as i64],
-            )?;
-        }
-        tx.commit()?;
-        Ok(id)
-    }
-
-    /// Every stem file the library knows, as `(stem id, track id, path)`.
-    pub fn stem_files(&self) -> Result<Vec<(i64, i64, PathBuf)>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT stems.id, separations.track_id, stems.path FROM stems
-             JOIN separations ON separations.id = stems.separation_id ORDER BY stems.id",
-        )?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((r.get(0)?, r.get(1)?, PathBuf::from(r.get::<_, String>(2)?)))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    }
-
-    /// Points stems at where their files are now: `(stem id, path)`. All or nothing.
-    pub fn set_stem_paths(&self, paths: &[(i64, PathBuf)]) -> Result<()> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        for (id, path) in paths {
-            tx.execute(
-                "UPDATE stems SET path = ?2 WHERE id = ?1",
-                params![id, path.to_string_lossy()],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// The most recent finished separation of a track.
-    pub fn separation_for_track(&self, track_id: i64) -> Result<Option<Separation>> {
-        self.separation(track_id, None)
-    }
-
-    /// Models a track has finished separations for, most recent first.
-    pub fn separated_models(&self, track_id: i64) -> Result<Vec<String>> {
-        let conn = self.conn.lock();
-        let mut stmt =
-            conn.prepare("SELECT model FROM separations WHERE track_id = ?1 AND status = 'done' ORDER BY id DESC")?;
-        let rows = stmt
-            .query_map([track_id], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<String>>>()?;
-        Ok(rows)
-    }
-
-    /// The finished separation of a track made with `model`, or the most recent one for `None`.
-    pub fn separation(&self, track_id: i64, model: Option<&str>) -> Result<Option<Separation>> {
-        let conn = self.conn.lock();
-        let head: Option<(i64, String)> = conn
-            .query_row(
-                "SELECT id, model FROM separations
-                 WHERE track_id = ?1 AND status = 'done' AND (?2 IS NULL OR model = ?2) ORDER BY id DESC LIMIT 1",
-                params![track_id, model],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let Some((id, model)) = head else {
-            return Ok(None);
-        };
-        let mut stmt = conn.prepare(
-            "SELECT id, name, path, gain_db, muted, soloed, view, show_lyrics FROM stems WHERE separation_id = ?1 ORDER BY sort_order",
-        )?;
-        let stems = stmt
-            .query_map([id], |r| {
-                Ok(Stem {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    path: PathBuf::from(r.get::<_, String>(2)?),
-                    gain_db: r.get(3)?,
-                    muted: r.get(4)?,
-                    soloed: r.get(5)?,
-                    view: r.get(6)?,
-                    show_lyrics: r.get(7)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(Some(Separation {
-            id,
-            track_id,
-            model,
-            stems,
-        }))
-    }
-
-    pub fn update_stem_mix(
-        &self,
-        stem_id: i64,
-        gain_db: f64,
-        muted: bool,
-        soloed: bool,
-    ) -> Result<()> {
-        self.conn.lock().execute(
-            "UPDATE stems SET gain_db = ?2, muted = ?3, soloed = ?4 WHERE id = ?1",
-            params![stem_id, gain_db, muted, soloed],
-        )?;
-        Ok(())
-    }
-
-    /// Saves what a track shows (`wave` or `notes`) and whether its lyrics are visible.
-    pub fn update_stem_view(&self, stem_id: i64, view: &str, show_lyrics: bool) -> Result<()> {
-        self.conn.lock().execute(
-            "UPDATE stems SET view = ?2, show_lyrics = ?3 WHERE id = ?1",
-            params![stem_id, view, show_lyrics],
-        )?;
-        Ok(())
-    }
-
-    // ---- tempo map ------------------------------------------------------------------------
-
-    pub fn load_tempo_map(&self, track_id: i64) -> Result<TempoMap> {
-        let conn = self.conn.lock();
-        let anchor: f64 = conn
-            .query_row(
-                "SELECT first_downbeat_s FROM grid_anchor WHERE track_id = ?1",
-                [track_id],
-                |r| r.get(0),
-            )
-            .optional()?
-            .unwrap_or(0.0);
-        let mut stmt =
-            conn.prepare("SELECT bar, bpm FROM tempo_events WHERE track_id = ?1 ORDER BY bar")?;
-        let tempos = stmt
-            .query_map([track_id], |r| {
-                Ok(TempoEvent {
-                    bar: r.get(0)?,
-                    bpm: r.get(1)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut stmt =
-            conn.prepare("SELECT bar, numerator, denominator FROM signature_events WHERE track_id = ?1 ORDER BY bar")?;
-        let signatures = stmt
-            .query_map([track_id], |r| {
-                Ok(SignatureEvent {
-                    bar: r.get(0)?,
-                    numerator: r.get(1)?,
-                    denominator: r.get(2)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(TempoMap::from_events(anchor, tempos, signatures))
-    }
-
-    pub fn save_tempo_map(&self, track_id: i64, map: &TempoMap) -> Result<()> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        tx.execute("DELETE FROM tempo_events WHERE track_id = ?1", [track_id])?;
-        tx.execute(
-            "DELETE FROM signature_events WHERE track_id = ?1",
-            [track_id],
-        )?;
-        for e in map.tempos() {
-            tx.execute(
-                "INSERT INTO tempo_events (track_id, bar, bpm) VALUES (?1, ?2, ?3)",
-                params![track_id, e.bar, e.bpm],
-            )?;
-        }
-        for e in map.signatures() {
-            tx.execute(
-                "INSERT INTO signature_events (track_id, bar, numerator, denominator) VALUES (?1, ?2, ?3, ?4)",
-                params![track_id, e.bar, e.numerator, e.denominator],
-            )?;
-        }
-        tx.execute(
-            "INSERT INTO grid_anchor (track_id, first_downbeat_s) VALUES (?1, ?2)
-             ON CONFLICT(track_id) DO UPDATE SET first_downbeat_s = ?2",
-            params![track_id, map.first_downbeat_s()],
-        )?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    // ---- sections -------------------------------------------------------------------------
-
-    pub fn sections(&self, track_id: i64) -> Result<Vec<Section>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn
-            .prepare("SELECT id, track_id, name, start_s, end_s, color FROM sections WHERE track_id = ?1 ORDER BY start_s")?;
-        let rows = stmt
-            .query_map([track_id], |r| {
-                Ok(Section {
-                    id: r.get(0)?,
-                    track_id: r.get(1)?,
-                    name: r.get(2)?,
-                    start_s: r.get(3)?,
-                    end_s: r.get(4)?,
-                    color: r.get(5)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    }
-
-    pub fn insert_section(
-        &self,
-        track_id: i64,
-        name: &str,
-        start_s: f64,
-        end_s: f64,
-        color: u32,
-    ) -> Result<Section> {
-        let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO sections (track_id, name, start_s, end_s, color) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![track_id, name, start_s, end_s, color],
-        )?;
-        Ok(Section {
-            id: conn.last_insert_rowid(),
-            track_id,
-            name: name.to_string(),
-            start_s,
-            end_s,
-            color,
-        })
-    }
-
-    /// Saves an edited section.
-    pub fn update_section(&self, s: &Section) -> Result<()> {
-        self.conn.lock().execute(
-            "UPDATE sections SET name = ?2, start_s = ?3, end_s = ?4, color = ?5 WHERE id = ?1",
-            params![s.id, s.name, s.start_s, s.end_s, s.color],
-        )?;
-        Ok(())
-    }
-
-    pub fn delete_section(&self, id: i64) -> Result<()> {
-        self.conn
-            .lock()
-            .execute("DELETE FROM sections WHERE id = ?1", [id])?;
-        Ok(())
-    }
-
-    /// Replaces all sections of a track with the given ones. Nothing records where a
-    /// section came from: whoever calls this decides that the song's sections may go (the
-    /// analysis does so for a song without sections, or when asked to overwrite them).
-    pub fn replace_sections(&self, track_id: i64, sections: &[AutoSection]) -> Result<()> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        tx.execute("DELETE FROM sections WHERE track_id = ?1", [track_id])?;
-        for (name, start_s, end_s, color) in sections {
-            tx.execute(
-                "INSERT INTO sections (track_id, name, start_s, end_s, color) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![track_id, name, start_s, end_s, color],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    // ---- analysis -------------------------------------------------------------------------
-
-    /// True once a tempo map was saved for the track, by the user or by the analysis.
-    pub fn has_tempo_map(&self, track_id: i64) -> Result<bool> {
-        let conn = self.conn.lock();
-        Ok(conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM grid_anchor WHERE track_id = ?1)",
-            [track_id],
-            |r| r.get(0),
-        )?)
-    }
-
-    /// Stores the results of an analysis run that cannot be edited by hand, replacing those
-    /// of an earlier run. Chords are stored with [`Store::save_chords`].
-    pub fn save_analysis(
-        &self,
-        track_id: i64,
-        analysis: &Analysis,
-        beats: &[Beat],
-        activity: &[StemActivity],
-    ) -> Result<()> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT OR REPLACE INTO analysis (track_id, key, key_confidence, tuning_cents, loudness_lufs, peak_db, bpm)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                track_id,
-                analysis.key,
-                analysis.key_confidence,
-                analysis.tuning_cents,
-                analysis.loudness_lufs,
-                analysis.peak_db,
-                analysis.bpm
-            ],
-        )?;
-        tx.execute("DELETE FROM beats WHERE track_id = ?1", [track_id])?;
-        tx.execute("DELETE FROM stem_activity WHERE track_id = ?1", [track_id])?;
-        {
-            let mut stmt =
-                tx.prepare("INSERT INTO beats (track_id, time_s, downbeat) VALUES (?1, ?2, ?3)")?;
-            for b in beats {
-                stmt.execute(params![track_id, b.time_s, b.downbeat])?;
-            }
-            let mut stmt = tx.prepare("INSERT INTO stem_activity (track_id, stem, start_s, end_s) VALUES (?1, ?2, ?3, ?4)")?;
-            for a in activity {
-                stmt.execute(params![track_id, a.stem, a.start_s, a.end_s])?;
-            }
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn analysis(&self, track_id: i64) -> Result<Option<Analysis>> {
-        let conn = self.conn.lock();
-        Ok(conn
-            .query_row(
-                "SELECT key, key_confidence, tuning_cents, loudness_lufs, peak_db, bpm FROM analysis WHERE track_id = ?1",
-                [track_id],
-                |r| {
-                    Ok(Analysis {
-                        key: r.get(0)?,
-                        key_confidence: r.get(1)?,
-                        tuning_cents: r.get(2)?,
-                        loudness_lufs: r.get(3)?,
-                        peak_db: r.get(4)?,
-                        bpm: r.get(5)?,
-                    })
-                },
-            )
-            .optional()?)
-    }
-
-    pub fn beats(&self, track_id: i64) -> Result<Vec<Beat>> {
-        let conn = self.conn.lock();
-        let mut stmt =
-            conn.prepare("SELECT time_s, downbeat FROM beats WHERE track_id = ?1 ORDER BY time_s")?;
-        let rows = stmt
-            .query_map([track_id], |r| {
-                Ok(Beat {
-                    time_s: r.get(0)?,
-                    downbeat: r.get(1)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    }
-
-    pub fn chords(&self, track_id: i64) -> Result<Vec<Chord>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT id, start_s, end_s, label FROM chords WHERE track_id = ?1 ORDER BY start_s",
-        )?;
-        let rows = stmt
-            .query_map([track_id], |r| {
-                Ok(Chord {
-                    id: r.get(0)?,
-                    start_s: r.get(1)?,
-                    end_s: r.get(2)?,
-                    label: r.get(3)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    }
-
-    /// Stores a chord the user set: a new one, or with `id` an existing one that was renamed,
-    /// moved or resized. Chords never overlap: whatever lies under the chord is cut back,
-    /// split or removed. Returns the chord's id.
-    pub fn put_chord(
-        &self,
-        track_id: i64,
-        id: Option<i64>,
-        start_s: f64,
-        end_s: f64,
-        label: &str,
-    ) -> Result<i64> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        let under: Vec<(i64, f64, f64, String)> = tx
-            .prepare(
-                "SELECT id, start_s, end_s, label FROM chords
-                 WHERE track_id = ?1 AND end_s > ?2 AND start_s < ?3 AND id IS NOT ?4",
-            )?
-            .query_map(params![track_id, start_s, end_s, id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        for (other, a, b, other_label) in under {
-            let (before, after) = (start_s - a > 1e-6, b - end_s > 1e-6);
-            match (before, after) {
-                (false, false) => {
-                    tx.execute("DELETE FROM chords WHERE id = ?1", [other])?;
-                }
-                (true, false) => {
-                    tx.execute(
-                        "UPDATE chords SET end_s = ?2 WHERE id = ?1",
-                        params![other, start_s],
-                    )?;
-                }
-                (false, true) => {
-                    tx.execute(
-                        "UPDATE chords SET start_s = ?2 WHERE id = ?1",
-                        params![other, end_s],
-                    )?;
-                }
-                (true, true) => {
-                    tx.execute(
-                        "UPDATE chords SET end_s = ?2 WHERE id = ?1",
-                        params![other, start_s],
-                    )?;
-                    tx.execute(
-                        "INSERT INTO chords (track_id, start_s, end_s, label) VALUES (?1, ?2, ?3, ?4)",
-                        params![track_id, end_s, b, other_label],
-                    )?;
-                }
-            }
-        }
-        let id = match id {
-            Some(id) => {
-                tx.execute(
-                    "UPDATE chords SET start_s = ?2, end_s = ?3, label = ?4 WHERE id = ?1",
-                    params![id, start_s, end_s, label],
-                )?;
-                id
-            }
-            None => {
-                tx.execute(
-                    "INSERT INTO chords (track_id, start_s, end_s, label) VALUES (?1, ?2, ?3, ?4)",
-                    params![track_id, start_s, end_s, label],
-                )?;
-                tx.last_insert_rowid()
-            }
-        };
-        tx.commit()?;
-        Ok(id)
-    }
-
-    pub fn delete_chord(&self, id: i64) -> Result<()> {
-        self.conn
-            .lock()
-            .execute("DELETE FROM chords WHERE id = ?1", [id])?;
-        Ok(())
-    }
-
-    /// Stores the detected notes, key changes and check findings of an analysis run, replacing
-    /// those of an earlier run.
-    pub fn save_analysis_details(
-        &self,
-        track_id: i64,
-        notes: &[Note],
-        key_changes: &[KeyChange],
-        checks: &[Check],
-    ) -> Result<()> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        tx.execute("DELETE FROM notes WHERE track_id = ?1", [track_id])?;
-        tx.execute("DELETE FROM key_changes WHERE track_id = ?1", [track_id])?;
-        tx.execute("DELETE FROM checks WHERE track_id = ?1", [track_id])?;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT INTO notes (track_id, stem, start_s, end_s, pitch, velocity) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )?;
-            for n in notes {
-                stmt.execute(params![
-                    track_id, n.stem, n.start_s, n.end_s, n.pitch, n.velocity
-                ])?;
-            }
-            let mut stmt =
-                tx.prepare("INSERT INTO key_changes (track_id, start_s, key) VALUES (?1, ?2, ?3)")?;
-            for k in key_changes {
-                stmt.execute(params![track_id, k.start_s, k.key])?;
-            }
-            let mut stmt = tx.prepare(
-                "INSERT INTO checks (track_id, stem, kind, message) VALUES (?1, ?2, ?3, ?4)",
-            )?;
-            for c in checks {
-                stmt.execute(params![track_id, c.stem, c.kind, c.message])?;
-            }
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// All notes of a track, ordered by stem and start.
-    pub fn notes(&self, track_id: i64) -> Result<Vec<Note>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT stem, start_s, end_s, pitch, velocity FROM notes WHERE track_id = ?1 ORDER BY stem, start_s, pitch",
-        )?;
-        let rows = stmt
-            .query_map([track_id], |r| {
-                Ok(Note {
-                    stem: r.get(0)?,
-                    start_s: r.get(1)?,
-                    end_s: r.get(2)?,
-                    pitch: r.get(3)?,
-                    velocity: r.get(4)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    }
-
-    pub fn key_changes(&self, track_id: i64) -> Result<Vec<KeyChange>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn
-            .prepare("SELECT start_s, key FROM key_changes WHERE track_id = ?1 ORDER BY start_s")?;
-        let rows = stmt
-            .query_map([track_id], |r| {
-                Ok(KeyChange {
-                    start_s: r.get(0)?,
-                    key: r.get(1)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    }
-
-    pub fn checks(&self, track_id: i64) -> Result<Vec<Check>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn
-            .prepare("SELECT stem, kind, message FROM checks WHERE track_id = ?1 ORDER BY rowid")?;
-        let rows = stmt
-            .query_map([track_id], |r| {
-                Ok(Check {
-                    stem: r.get(0)?,
-                    kind: r.get(1)?,
-                    message: r.get(2)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    }
-
-    /// Stores the transcribed lyrics of a track, replacing earlier ones.
-    pub fn save_lyrics(
-        &self,
-        track_id: i64,
-        language: &str,
-        model: &str,
-        words: &[Word],
-    ) -> Result<()> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        tx.execute("DELETE FROM lyrics WHERE track_id = ?1", [track_id])?;
-        tx.execute(
-            "INSERT OR REPLACE INTO lyrics_info (track_id, language, model) VALUES (?1, ?2, ?3)",
-            params![track_id, language, model],
-        )?;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT INTO lyrics (track_id, start_s, end_s, text, line_start) VALUES (?1, ?2, ?3, ?4, ?5)",
-            )?;
-            for w in words {
-                stmt.execute(params![track_id, w.start_s, w.end_s, w.text, w.line_start])?;
-            }
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn lyrics(&self, track_id: i64) -> Result<Vec<Word>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT start_s, end_s, text, line_start FROM lyrics WHERE track_id = ?1 ORDER BY start_s",
-        )?;
-        let rows = stmt
-            .query_map([track_id], |r| {
-                Ok(Word {
-                    start_s: r.get(0)?,
-                    end_s: r.get(1)?,
-                    text: r.get(2)?,
-                    line_start: r.get(3)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    }
-
-    /// `(language, model)` of the stored lyrics; `None` if the song was never transcribed.
-    pub fn lyrics_info(&self, track_id: i64) -> Result<Option<(String, String)>> {
-        let conn = self.conn.lock();
-        Ok(conn
-            .query_row(
-                "SELECT language, model FROM lyrics_info WHERE track_id = ?1",
-                [track_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?)
-    }
-
-    pub fn stem_activity(&self, track_id: i64) -> Result<Vec<StemActivity>> {
-        let conn = self.conn.lock();
-        let mut stmt =
-            conn.prepare("SELECT stem, start_s, end_s FROM stem_activity WHERE track_id = ?1 ORDER BY stem, start_s")?;
-        let rows = stmt
-            .query_map([track_id], |r| {
-                Ok(StemActivity {
-                    stem: r.get(0)?,
-                    start_s: r.get(1)?,
-                    end_s: r.get(2)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tempo::TempoMap;
 
     fn track(path: &str, title: &str, artist: &str) -> NewTrack {
         NewTrack {
@@ -1182,67 +519,558 @@ mod tests {
         assert_eq!(s.search_tracks("").unwrap().len(), 2);
     }
 
+    /// A store with one song that has no folder yet.
+    fn one_song() -> (Store, i64) {
+        let s = Store::open_in_memory().unwrap();
+        let id = s
+            .upsert_track(&track("/m/a.mp3", "Under Pressure", "Queen"))
+            .unwrap();
+        (s, id)
+    }
+
+    /// Writes stem files where the store wants them and records them as a separation.
+    fn separate(s: &Store, id: i64, model: &str, stems: &[&str]) -> PathBuf {
+        let dir = s.separation_dir(id, model).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let rows: Vec<(String, PathBuf)> = stems
+            .iter()
+            .map(|stem| {
+                let path = dir.join(format!("{stem}.flac"));
+                std::fs::write(&path, format!("{stem} of {id}")).unwrap();
+                (stem.to_string(), path)
+            })
+            .collect();
+        s.save_separation(id, model, &rows).unwrap();
+        dir
+    }
+
+    fn note(stem: &str, pitch: u8) -> Note {
+        Note {
+            stem: stem.into(),
+            start_s: 1.0,
+            end_s: 1.5,
+            pitch,
+            velocity: 0.7,
+        }
+    }
+
+    fn word(text: &str) -> Word {
+        Word {
+            start_s: 3.0,
+            end_s: 3.4,
+            text: text.into(),
+            line_start: true,
+        }
+    }
+
+    /// Gives the song stems and something of every kind of data.
+    fn fill(s: &Store, id: i64) {
+        separate(s, id, "htdemucs", &["drums", "bass", "vocals"]);
+        let mut map = TempoMap::new(0.42, 93.5, 3, 4);
+        map.set_signature(8, 7, 8);
+        s.save_tempo_map(id, &map).unwrap();
+        s.insert_section(id, "Intro", 0.0, 10.0, 0).unwrap();
+        s.put_chord(id, None, 0.0, 2.0, "Am").unwrap();
+        let beat = Beat {
+            time_s: 0.5,
+            downbeat: true,
+        };
+        s.save_beats(id, &[beat], Some(93.5)).unwrap();
+        s.save_key(id, "A minor", 0.3, -12.0).unwrap();
+        let activity = StemActivity {
+            stem: "bass".into(),
+            start_s: 1.0,
+            end_s: 2.0,
+        };
+        let check = Check {
+            stem: "vocals".into(),
+            kind: "clipping".into(),
+            message: "clipped".into(),
+        };
+        s.save_levels(id, Some(-9.5), -0.1, &[activity], &[check])
+            .unwrap();
+        let key = KeyChange {
+            start_s: 0.0,
+            key: "A minor".into(),
+        };
+        s.save_key_changes(id, &[key]).unwrap();
+        s.save_stem_notes(id, "bass", &[note("bass", 40)]).unwrap();
+        s.save_lyrics(id, "en", "whisper", &[word("Pressure")])
+            .unwrap();
+        s.update_stem_mix(id, "htdemucs", "bass", -6.0, true, false)
+            .unwrap();
+    }
+
+    /// Everything about the song is what it is for a song that was never opened.
+    fn assert_never_opened(s: &Store, id: i64) {
+        assert!(s.song_folder(id).unwrap().is_none());
+        assert!(s.track(id).unwrap().is_none_or(|t| !t.separated));
+        let listed = s.search_tracks("").unwrap();
+        assert!(!listed.iter().any(|t| t.id == id && t.separated));
+        assert!(s.separation_for_track(id).unwrap().is_none());
+        assert!(s.separated_models(id).unwrap().is_empty());
+        assert!(!s.has_tempo_map(id).unwrap());
+        assert_eq!(s.load_tempo_map(id).unwrap(), TempoMap::default());
+        assert!(s.sections(id).unwrap().is_empty());
+        assert!(s.chords(id).unwrap().is_empty());
+        assert!(s.analysis(id).unwrap().is_none());
+        assert!(s.beats(id).unwrap().is_empty());
+        assert!(s.notes(id).unwrap().is_empty());
+        assert!(s.key_changes(id).unwrap().is_empty());
+        assert!(s.checks(id).unwrap().is_empty());
+        assert!(s.stem_activity(id).unwrap().is_empty());
+        assert!(s.lyrics(id).unwrap().is_empty());
+        assert!(s.lyrics_info(id).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_song_without_a_folder_reads_as_empty_and_reading_makes_no_folder() {
+        let (s, id) = one_song();
+        assert_never_opened(&s, id);
+        assert_never_opened(&s, 999); // a track the library does not have
+        assert!(!s.stems_dir().exists());
+        assert!(s.take_reset_songs().unwrap().is_empty());
+    }
+
+    #[test]
+    fn everything_about_a_song_is_in_its_folder() {
+        let (s, id) = one_song();
+        fill(&s, id);
+        let dir = s.song_folder(id).unwrap().unwrap();
+        assert_eq!(dir, s.stems_dir().join("Queen - Under Pressure"));
+        let mut files: Vec<String> = walkdir::WalkDir::new(&dir)
+            .into_iter()
+            .map(|e| e.unwrap())
+            .filter(|e| e.file_type().is_file())
+            .map(|e| {
+                let rest = e.path().strip_prefix(&dir).unwrap();
+                rest.to_string_lossy().replace('\\', "/")
+            })
+            .collect();
+        files.sort();
+        assert_eq!(
+            files,
+            [
+                "beats.json",
+                "htdemucs/bass.flac",
+                "htdemucs/drums.flac",
+                "htdemucs/separation.json",
+                "htdemucs/vocals.flac",
+                "lyrics.json",
+                "notes.json",
+                "song.json"
+            ]
+        );
+        // Another program can read it: plain JSON that says which music file it is about.
+        let song: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("song.json")).unwrap()).unwrap();
+        assert_eq!(song["format"], 1);
+        assert_eq!(song["source"]["path"], "/m/a.mp3");
+        assert_eq!(song["source"]["artist"], "Queen");
+        assert_eq!(song["tempo"]["first_downbeat_s"], 0.42);
+        assert_eq!(song["tempo"]["signatures"][1]["numerator"], 7);
+        assert_eq!(song["chords"][0]["label"], "Am");
+        assert_eq!(song["analysis"]["key"], "A minor");
+
+        // A second store on the same folders (the app, started again) reads the same.
+        let again = Store::open_in_memory().unwrap();
+        again.songs.lock().root = s.stems_dir();
+        let id2 = again
+            .upsert_track(&track("/m/other.mp3", "Other", ""))
+            .unwrap();
+        let id1 = again
+            .upsert_track(&track("/m/a.mp3", "Under Pressure", "Queen"))
+            .unwrap();
+        again.rescan_songs();
+        assert_never_opened(&again, id2);
+        assert!(again.track(id1).unwrap().unwrap().separated);
+        assert_eq!(
+            again.load_tempo_map(id1).unwrap(),
+            s.load_tempo_map(id).unwrap()
+        );
+        assert_eq!(again.sections(id1).unwrap()[0].name, "Intro");
+        assert_eq!(again.sections(id1).unwrap()[0].track_id, id1);
+        assert_eq!(again.chords(id1).unwrap(), s.chords(id).unwrap());
+        assert_eq!(again.analysis(id1).unwrap(), s.analysis(id).unwrap());
+        assert_eq!(again.analysis(id1).unwrap().unwrap().bpm, Some(93.5));
+        assert_eq!(again.beats(id1).unwrap().len(), 1);
+        assert_eq!(again.notes(id1).unwrap(), [note("bass", 40)]);
+        assert_eq!(again.lyrics(id1).unwrap(), [word("Pressure")]);
+        assert_eq!(
+            again.lyrics_info(id1).unwrap(),
+            Some(("en".to_string(), "whisper".to_string()))
+        );
+        assert_eq!(again.key_changes(id1).unwrap().len(), 1);
+        assert_eq!(again.checks(id1).unwrap()[0].kind, "clipping");
+        assert_eq!(again.stem_activity(id1).unwrap()[0].stem, "bass");
+        let bass = &again.separation_for_track(id1).unwrap().unwrap().stems[1];
+        assert_eq!((bass.gain_db, bass.muted, bass.soloed), (-6.0, true, false));
+        again.songs.lock().root = PathBuf::from("/nowhere"); // the folder is `s`'s to remove
+    }
+
     #[test]
     fn separations_and_mix_state() {
-        let s = Store::open_in_memory().unwrap();
-        let id = s.upsert_track(&track("/m/a.mp3", "A", "")).unwrap();
+        let (s, id) = one_song();
         assert!(!s.track(id).unwrap().unwrap().separated);
-        assert!(s.separation_for_track(id).unwrap().is_none());
-        let stems = vec![
-            ("drums".to_string(), PathBuf::from("/s/drums.flac")),
-            ("bass".to_string(), PathBuf::from("/s/bass.flac")),
-        ];
-        s.save_separation(id, "htdemucs", &stems).unwrap();
-        s.save_separation(id, "htdemucs", &stems).unwrap(); // replaces
+        let dir = separate(&s, id, "htdemucs", &["drums", "bass"]);
+        s.update_stem_mix(id, "htdemucs", "bass", -6.0, true, false)
+            .unwrap();
+        separate(&s, id, "htdemucs", &["drums", "bass"]); // replaces: the mix starts over
         assert_eq!(s.separated_models(id).unwrap(), ["htdemucs"]);
-        s.save_separation(id, "htdemucs_6s", &stems[..1]).unwrap();
+        assert_eq!(
+            s.separation(id, None).unwrap().unwrap().stems[1].gain_db,
+            0.0
+        );
+        separate(&s, id, "htdemucs_6s", &["drums"]);
         assert_eq!(s.separated_models(id).unwrap(), ["htdemucs_6s", "htdemucs"]);
         assert_eq!(
             s.separation(id, None).unwrap().unwrap().model,
             "htdemucs_6s"
         );
-        assert_eq!(
-            s.separation(id, Some("htdemucs"))
-                .unwrap()
-                .unwrap()
-                .stems
-                .len(),
-            2
-        );
+        let first = s.separation(id, Some("htdemucs")).unwrap().unwrap();
+        assert_eq!(first.stems.len(), 2);
+        assert_eq!(first.stems[0].path, dir.join("drums.flac"));
         assert!(s.separation(id, Some("htdemucs_ft")).unwrap().is_none());
-        s.save_separation(id, "htdemucs", &stems).unwrap(); // most recent again
+        separate(&s, id, "htdemucs", &["drums", "bass"]); // most recent again
         let sep = s.separation_for_track(id).unwrap().unwrap();
+        let names: Vec<&str> = sep.stems.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(
-            sep.stems
-                .iter()
-                .map(|s| s.name.as_str())
-                .collect::<Vec<_>>(),
-            ["drums", "bass"]
+            (sep.model.as_str(), names),
+            ("htdemucs", vec!["drums", "bass"])
         );
-        s.update_stem_mix(sep.stems[1].id, -6.0, true, false)
+        s.update_stem_mix(id, "htdemucs", "bass", -6.0, true, false)
+            .unwrap();
+        s.update_stem_view(id, "htdemucs", "drums", "notes", false)
             .unwrap();
         let sep = s.separation_for_track(id).unwrap().unwrap();
-        assert_eq!(
-            (
-                sep.stems[1].gain_db,
-                sep.stems[1].muted,
-                sep.stems[1].soloed
-            ),
-            (-6.0, true, false)
+        let (drums, bass) = (&sep.stems[0], &sep.stems[1]);
+        assert_eq!((bass.gain_db, bass.muted, bass.soloed), (-6.0, true, false));
+        assert_eq!((bass.view.as_str(), bass.show_lyrics), ("wave", true));
+        assert_eq!((drums.view.as_str(), drums.show_lyrics), ("notes", false));
+        assert_eq!(drums.gain_db, 0.0);
+        // The other separation of the song has a mix of its own.
+        assert!(
+            !s.separation(id, Some("htdemucs_6s"))
+                .unwrap()
+                .unwrap()
+                .stems[0]
+                .muted
         );
         assert!(s.track(id).unwrap().unwrap().separated);
+        assert!(s.search_tracks("").unwrap()[0].separated);
+        // Stems that are not in the folder the store gave are not taken.
+        let stray = [("drums".to_string(), PathBuf::from("/elsewhere/drums.flac"))];
+        assert!(s.save_separation(id, "htdemucs", &stray).is_err());
+    }
+
+    #[test]
+    fn one_folder_per_song_named_after_it() {
+        let s = Store::open_in_memory().unwrap();
+        let root = s.stems_dir();
+        let a = s
+            .upsert_track(&track("/m/a.mp3", "Under Pressure", "Queen"))
+            .unwrap();
+        let b = s
+            .upsert_track(&track("/m/b.mp3", "Under Pressure", "Queen"))
+            .unwrap();
+        let c = s
+            .upsert_track(&track("/m/c.mp3", "under pressure", "QUEEN"))
+            .unwrap();
+        let folder = root.join("Queen - Under Pressure");
+        assert_eq!(
+            separate(&s, a, "htdemucs", &["drums"]),
+            folder.join("htdemucs")
+        );
+        // Again, and with another model: the same song folder.
+        assert_eq!(
+            separate(&s, a, "htdemucs", &["drums"]),
+            folder.join("htdemucs")
+        );
+        assert_eq!(
+            separate(&s, a, "htdemucs_6s", &["drums"]),
+            folder.join("htdemucs_6s")
+        );
+        // Another song with the same tags, and one that differs only in letter case.
+        assert_eq!(
+            separate(&s, b, "htdemucs", &["drums"]),
+            root.join("Queen - Under Pressure (2)/htdemucs")
+        );
+        assert_eq!(
+            separate(&s, c, "htdemucs", &["drums"]),
+            root.join("QUEEN - under pressure (3)/htdemucs")
+        );
+        // Each song has its own data.
+        s.insert_section(a, "A", 0.0, 1.0, 0).unwrap();
+        s.insert_section(b, "B", 0.0, 1.0, 0).unwrap();
+        assert_eq!(s.sections(a).unwrap()[0].name, "A");
+        assert_eq!(s.sections(b).unwrap()[0].name, "B");
+        assert!(s.sections(c).unwrap().is_empty());
+
+        // A folder of the wanted name that is not a song's is left alone, unless it is empty.
+        let d = s.upsert_track(&track("/m/d.mp3", "Taken", "")).unwrap();
+        std::fs::create_dir_all(root.join("Taken/htdemucs")).unwrap();
+        assert_eq!(s.create_song_folder(d).unwrap(), root.join("Taken (2)"));
+        let e = s.upsert_track(&track("/m/e.mp3", "Empty", "")).unwrap();
+        std::fs::create_dir_all(root.join("Empty")).unwrap();
+        assert_eq!(s.create_song_folder(e).unwrap(), root.join("Empty"));
+    }
+
+    #[test]
+    fn a_folder_is_a_songs_by_its_song_file_not_by_its_name() {
+        let (s, id) = one_song();
+        let root = s.stems_dir();
+        fill(&s, id);
+        // Retagged: the folder stays, and the file says what the song is called now.
+        let same = s
+            .upsert_track(&track("/m/a.mp3", "Under Pressure (Live)", "Queen & Bowie"))
+            .unwrap();
+        assert_eq!(same, id);
+        s.insert_section(id, "Outro", 10.0, 20.0, 1).unwrap();
+        let dir = root.join("Queen - Under Pressure");
+        assert_eq!(s.song_folder(id).unwrap(), Some(dir.clone()));
+        let text = std::fs::read_to_string(dir.join("song.json")).unwrap();
+        assert!(text.contains("Under Pressure (Live)") && text.contains("\"/m/a.mp3\""));
+
+        // Renamed by hand while the app runs: found again at the next look, with everything.
+        std::fs::rename(&dir, root.join("My favourite")).unwrap();
+        assert!(s.rescan_songs());
+        assert_eq!(s.song_folder(id).unwrap(), Some(root.join("My favourite")));
+        assert_eq!(s.sections(id).unwrap().len(), 2);
+        assert_eq!(s.separated_models(id).unwrap(), ["htdemucs"]);
+        assert!(
+            s.take_reset_songs().unwrap().is_empty(),
+            "renamed, not deleted"
+        );
+
+        // A copy of the folder names the same music file: the first by name is the song's,
+        // and another song never gets either of them.
+        let copy = root.join("A copy");
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::copy(root.join("My favourite/song.json"), copy.join("song.json")).unwrap();
+        s.rescan_songs();
+        assert_eq!(s.song_folder(id).unwrap(), Some(copy));
+        assert!(s.separated_models(id).unwrap().is_empty());
+        let other = s.upsert_track(&track("/m/b.mp3", "A copy", "")).unwrap();
+        assert_eq!(
+            s.create_song_folder(other).unwrap(),
+            root.join("A copy (2)")
+        );
+
+        // A song file that cannot be read makes the folder nobody's; nothing is overwritten.
+        std::fs::write(root.join("A copy (2)/song.json"), "{ oops").unwrap();
+        s.rescan_songs();
+        assert!(s.song_folder(other).unwrap().is_none());
+        assert_eq!(
+            s.create_song_folder(other).unwrap(),
+            root.join("A copy (3)")
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("A copy (2)/song.json")).unwrap(),
+            "{ oops"
+        );
+    }
+
+    #[test]
+    fn a_deleted_folder_is_a_song_that_was_never_opened() {
+        // Deleted while the app was closed: the next start finds nothing.
+        let (s, id) = one_song();
+        fill(&s, id);
+        std::fs::remove_dir_all(s.song_folder(id).unwrap().unwrap()).unwrap();
+        s.songs.lock().forget_everything(); // the app is started again
+        s.rescan_songs();
+        assert_never_opened(&s, id);
+
+        // Deleted while the app runs, noticed by the next look at the stems dir.
+        fill(&s, id);
+        let generation = s.songs_generation();
+        std::fs::remove_dir_all(s.song_folder(id).unwrap().unwrap()).unwrap();
+        assert!(s.rescan_songs());
+        assert_ne!(s.songs_generation(), generation);
+        assert_eq!(s.take_reset_songs().unwrap(), [id]);
+        assert!(s.take_reset_songs().unwrap().is_empty(), "reported once");
+        assert_never_opened(&s, id);
+
+        // Deleted while the app runs, noticed by whoever reads the song first.
+        fill(&s, id);
+        let generation = s.songs_generation();
+        std::fs::remove_dir_all(s.song_folder(id).unwrap().unwrap()).unwrap();
+        assert!(s.sections(id).unwrap().is_empty());
+        assert_ne!(s.songs_generation(), generation);
+        assert_eq!(s.take_reset_songs().unwrap(), [id]);
+        assert_never_opened(&s, id);
+        assert!(!s.rescan_songs(), "nothing left to notice");
+
+        // Opened again, it starts from nothing: no data of before comes back.
+        separate(&s, id, "htdemucs", &["drums"]);
+        assert!(s.track(id).unwrap().unwrap().separated);
+        assert!(s.sections(id).unwrap().is_empty() && s.analysis(id).unwrap().is_none());
+        assert_eq!(
+            s.separation_for_track(id).unwrap().unwrap().stems[0].gain_db,
+            0.0
+        );
+    }
+
+    #[test]
+    fn a_folder_deleted_between_two_operations_is_not_brought_back() {
+        let (s, id) = one_song();
+        let root = s.stems_dir();
+        let dir = s.create_song_folder(id).unwrap();
+        s.save_beats(id, &[], Some(120.0)).unwrap();
+
+        // The analysis is under way when the folder goes: what it finds next is refused,
+        // whoever notices the deletion first.
+        std::fs::remove_dir_all(&dir).unwrap();
+        let refused = s.save_key(id, "A minor", 0.3, 0.0).unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("was deleted"),
+            "{refused:#}"
+        );
+        assert_eq!(s.take_reset_songs().unwrap(), [id]);
+        let results: [Result<()>; 8] = [
+            s.save_key(id, "A minor", 0.3, 0.0),
+            s.save_beats(id, &[], None),
+            s.save_levels(id, None, 0.0, &[], &[]),
+            s.save_chords(id, &[]),
+            s.save_key_changes(id, &[]),
+            s.save_stem_notes(id, "bass", &[]),
+            s.save_detected_tempo_map(id, &TempoMap::default()),
+            s.replace_sections(id, &[]),
+        ];
+        assert!(results.iter().all(|r| r.is_err()));
+        assert!(s.save_lyrics(id, "en", "whisper", &[]).is_err());
+        assert!(s.save_separation(id, "htdemucs", &[]).is_err());
+        assert!(
+            s.update_stem_mix(id, "htdemucs", "bass", 0.0, false, false)
+                .is_err()
+        );
+        assert!(!root.exists() || std::fs::read_dir(&root).unwrap().next().is_none());
+        assert_never_opened(&s, id);
+
+        // The same with the deletion noticed by a look at the stems dir first.
+        let dir = s.create_song_folder(id).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        s.rescan_songs();
+        assert!(s.save_key(id, "A minor", 0.3, 0.0).is_err());
+        assert!(!dir.exists());
+
+        // A separation that was writing its stems when the folder went: its files are gone
+        // with it, and it is not recorded.
+        let stems = s.separation_dir(id, "htdemucs").unwrap();
+        std::fs::remove_dir_all(stems.parent().unwrap()).unwrap();
+        let rows = [("drums".to_string(), stems.join("drums.flac"))];
+        assert!(s.save_separation(id, "htdemucs", &rows).is_err());
+        assert_never_opened(&s, id);
+
+        // What the user does to the song afterwards starts a new folder, with that alone.
+        s.insert_section(id, "Mine", 0.0, 5.0, 0).unwrap();
+        assert_eq!(s.sections(id).unwrap().len(), 1);
+        assert!(s.analysis(id).unwrap().is_none());
+        // And an edit of something that went with the folder is refused once, not applied.
+        let section = s.sections(id).unwrap()[0].clone();
+        std::fs::remove_dir_all(s.song_folder(id).unwrap().unwrap()).unwrap();
+        assert!(s.update_section(&section).is_err());
+        assert!(s.put_chord(id, None, 0.0, 1.0, "C").is_ok(), "a new start");
+        assert!(s.sections(id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn deleting_one_models_folder_removes_that_separation_only() {
+        let (s, id) = one_song();
+        fill(&s, id); // htdemucs, with data
+        let six = separate(&s, id, "htdemucs_6s", &["drums", "guitar"]);
+        assert_eq!(s.separated_models(id).unwrap(), ["htdemucs_6s", "htdemucs"]);
+        std::fs::remove_dir_all(&six).unwrap();
+        assert_eq!(s.separated_models(id).unwrap(), ["htdemucs"]);
+        assert!(s.separation(id, Some("htdemucs_6s")).unwrap().is_none());
+        assert_eq!(
+            s.separation_for_track(id).unwrap().unwrap().model,
+            "htdemucs"
+        );
+        assert!(s.rescan_songs(), "the library list hears of it");
+        assert!(
+            s.take_reset_songs().unwrap().is_empty(),
+            "the song was not reset"
+        );
+        // The other separation keeps its mix, and the song its data.
+        assert!(s.separation_for_track(id).unwrap().unwrap().stems[1].muted);
+        assert_eq!(s.sections(id).unwrap().len(), 1);
+        assert_eq!(s.analysis(id).unwrap().unwrap().key, "A minor");
+        assert_eq!(s.notes(id).unwrap().len(), 1);
+
+        // A separation with a stem file missing does not count as one.
+        let dir = s.song_folder(id).unwrap().unwrap();
+        std::fs::remove_file(dir.join("htdemucs/bass.flac")).unwrap();
+        assert!(s.separation_for_track(id).unwrap().is_none());
+        // The last one gone: a song without stems that still has its data.
+        std::fs::remove_dir_all(dir.join("htdemucs")).unwrap();
+        s.rescan_songs();
+        assert!(!s.track(id).unwrap().unwrap().separated);
+        assert_eq!(s.chords(id).unwrap().len(), 1);
+        assert!(s.has_tempo_map(id).unwrap());
+    }
+
+    #[test]
+    fn only_changes_from_outside_count_as_changes() {
+        let (s, id) = one_song();
+        fill(&s, id);
+        let generation = s.songs_generation();
+        assert!(!s.rescan_songs(), "the store's own writes are known to it");
+        s.insert_section(id, "Verse", 10.0, 20.0, 1).unwrap();
+        s.save_key(id, "C major", 0.4, 0.0).unwrap();
+        assert!(!s.rescan_songs());
+        assert_eq!(s.songs_generation(), generation);
+
+        // Someone edits the song file by hand.
+        let path = s.song_folder(id).unwrap().unwrap().join("song.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace("\"Verse\"", "\"Strophe\"")).unwrap();
+        assert!(s.rescan_songs());
+        assert_ne!(s.songs_generation(), generation);
+        assert_eq!(s.sections(id).unwrap()[1].name, "Strophe");
+        assert!(s.take_reset_songs().unwrap().is_empty());
+    }
+
+    #[test]
+    fn steps_that_finish_at_the_same_time_all_land() {
+        let (s, id) = one_song();
+        s.create_song_folder(id).unwrap();
+        let s = std::sync::Arc::new(s);
+        let threads: Vec<_> = (0..8u8)
+            .map(|i| {
+                let s = s.clone();
+                std::thread::spawn(move || {
+                    for round in 0..5 {
+                        s.save_stem_notes(id, &format!("stem{i}"), &[note("", 40 + i)])
+                            .unwrap();
+                        s.insert_section(id, &format!("{i}.{round}"), 0.0, 1.0, 0)
+                            .unwrap();
+                        s.rescan_songs();
+                    }
+                })
+            })
+            .collect();
+        threads.into_iter().for_each(|t| t.join().unwrap());
+        assert_eq!(s.notes(id).unwrap().len(), 8);
+        let sections = s.sections(id).unwrap();
+        assert_eq!(sections.len(), 40);
+        let mut ids: Vec<i64> = sections.iter().map(|x| x.id).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 40);
+        assert!(s.take_reset_songs().unwrap().is_empty());
     }
 
     #[test]
     fn tempo_map_and_sections_roundtrip() {
-        let s = Store::open_in_memory().unwrap();
-        let id = s.upsert_track(&track("/m/a.mp3", "A", "")).unwrap();
+        let (s, id) = one_song();
         assert_eq!(s.load_tempo_map(id).unwrap(), TempoMap::default());
+        assert!(!s.has_tempo_map(id).unwrap());
         let mut map = TempoMap::new(0.42, 93.5, 3, 4);
         map.set_tempo(16, 140.0);
         map.set_signature(8, 7, 8);
         s.save_tempo_map(id, &map).unwrap();
         assert_eq!(s.load_tempo_map(id).unwrap(), map);
+        assert!(s.has_tempo_map(id).unwrap());
 
         let mut sec = s.insert_section(id, "Verse", 10.0, 20.0, 1).unwrap();
         s.insert_section(id, "Intro", 0.0, 10.0, 0).unwrap();
@@ -1253,74 +1081,8 @@ mod tests {
             list.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
             ["Intro", "Verse 1"]
         );
-        s.delete_section(sec.id).unwrap();
+        s.delete_section(id, sec.id).unwrap();
         assert_eq!(s.sections(id).unwrap().len(), 1);
-    }
-
-    #[test]
-    fn analysis_roundtrip_and_replacement() {
-        let s = Store::open_in_memory().unwrap();
-        let id = s.upsert_track(&track("/m/a.mp3", "A", "")).unwrap();
-        assert!(s.analysis(id).unwrap().is_none());
-        assert!(!s.has_tempo_map(id).unwrap());
-        s.save_tempo_map(id, &TempoMap::default()).unwrap();
-        assert!(s.has_tempo_map(id).unwrap());
-
-        let analysis = Analysis {
-            key: "A minor".into(),
-            key_confidence: 0.2,
-            tuning_cents: -12.0,
-            loudness_lufs: Some(-9.5),
-            peak_db: -0.1,
-            bpm: Some(128.0),
-        };
-        let beats = [
-            Beat {
-                time_s: 0.5,
-                downbeat: true,
-            },
-            Beat {
-                time_s: 1.0,
-                downbeat: false,
-            },
-        ];
-        let chords = [Chord {
-            id: 0,
-            start_s: 0.5,
-            end_s: 2.5,
-            label: "Am".into(),
-        }];
-        let activity = [StemActivity {
-            stem: "vocals".into(),
-            start_s: 10.0,
-            end_s: 20.0,
-        }];
-        s.save_analysis(id, &analysis, &beats, &activity).unwrap();
-        s.save_chords(id, &chords).unwrap();
-        s.save_analysis(
-            id,
-            &Analysis {
-                loudness_lufs: None,
-                bpm: None,
-                ..analysis.clone()
-            },
-            &beats,
-            &activity,
-        )
-        .unwrap();
-        let got = s.analysis(id).unwrap().unwrap();
-        assert_eq!(
-            (got.key.as_str(), got.loudness_lufs, got.bpm),
-            ("A minor", None, None)
-        );
-        assert_eq!(s.beats(id).unwrap(), beats);
-        let got = s.chords(id).unwrap();
-        assert_eq!(got.len(), 1);
-        assert_eq!(
-            (got[0].start_s, got[0].end_s, got[0].label.as_str()),
-            (0.5, 2.5, "Am")
-        );
-        assert_eq!(s.stem_activity(id).unwrap(), activity);
     }
 
     /// Chords as `(start, end, label)`.
@@ -1345,15 +1107,12 @@ mod tests {
             .collect()
     }
 
-    fn save_chords(s: &Store, id: i64, chords: &[Chord]) {
-        s.save_chords(id, chords).unwrap();
-    }
-
     #[test]
     fn the_users_chords_cut_into_what_lies_under_them() {
-        let s = Store::open_in_memory().unwrap();
-        let id = s.upsert_track(&track("/m/a.mp3", "A", "")).unwrap();
-        save_chords(&s, id, &detected_chords(&["C", "F", "G"])); // 0–2, 2–4, 4–6
+        let (s, id) = one_song();
+        s.create_song_folder(id).unwrap();
+        s.save_chords(id, &detected_chords(&["C", "F", "G"]))
+            .unwrap(); // 0–2, 2–4, 4–6
 
         // A new chord over the end of one and the start of the next.
         let am = s.put_chord(id, None, 1.0, 3.0, "Am").unwrap();
@@ -1389,102 +1148,39 @@ mod tests {
         // Touching is not overlapping.
         s.put_chord(id, Some(am), 1.0, 4.0, "A").unwrap();
         assert_eq!(chord_list(&s, id).len(), 5);
+        // Every chord can be told from the others, and from the sections.
+        let section = s.insert_section(id, "Intro", 0.0, 1.0, 0).unwrap();
+        let mut ids: Vec<i64> = s.chords(id).unwrap().iter().map(|c| c.id).collect();
+        ids.push(section.id);
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 6);
+        s.delete_chord(id, am).unwrap();
+        assert_eq!(chord_list(&s, id).len(), 4);
     }
 
     #[test]
     fn saving_chords_replaces_all_of_them_whoever_made_them() {
-        let s = Store::open_in_memory().unwrap();
-        let id = s.upsert_track(&track("/m/a.mp3", "A", "")).unwrap();
+        let (s, id) = one_song();
+        s.create_song_folder(id).unwrap();
         let labels = |s: &Store| -> Vec<String> {
             s.chords(id).unwrap().into_iter().map(|c| c.label).collect()
         };
-        save_chords(&s, id, &detected_chords(&["C", "F", "G"]));
+        s.save_chords(id, &detected_chords(&["C", "F", "G"]))
+            .unwrap();
         // The user's chords are chords like any other ...
         s.put_chord(id, None, 1.0, 3.0, "Am").unwrap();
         s.put_chord(id, None, 4.0, 6.0, NO_CHORD).unwrap();
         assert_eq!(labels(&s), ["C", "Am", "F", NO_CHORD]);
         // ... and saving a new set takes all of them and leaves exactly the new ones.
-        save_chords(&s, id, &detected_chords(&["D", "E"]));
+        s.save_chords(id, &detected_chords(&["D", "E"])).unwrap();
         assert_eq!(labels(&s), ["D", "E"]);
     }
 
     #[test]
-    fn details_lyrics_and_stem_view_roundtrip() {
-        let s = Store::open_in_memory().unwrap();
-        let id = s.upsert_track(&track("/m/a.mp3", "A", "")).unwrap();
-        let notes = [
-            Note {
-                stem: "bass".into(),
-                start_s: 1.0,
-                end_s: 1.5,
-                pitch: 40,
-                velocity: 0.7,
-            },
-            Note {
-                stem: "drums".into(),
-                start_s: 0.5,
-                end_s: 0.55,
-                pitch: DRUM_KICK,
-                velocity: 1.0,
-            },
-        ];
-        let keys = [
-            KeyChange {
-                start_s: 0.0,
-                key: "A minor".into(),
-            },
-            KeyChange {
-                start_s: 90.0,
-                key: "B minor".into(),
-            },
-        ];
-        let checks = [Check {
-            stem: "piano".into(),
-            kind: "silent".into(),
-            message: "Nearly silent".into(),
-        }];
-        s.save_analysis_details(id, &notes, &keys, &checks).unwrap();
-        s.save_analysis_details(id, &notes, &keys, &checks).unwrap(); // replaces
-        assert_eq!(s.notes(id).unwrap(), notes);
-        assert_eq!(s.key_changes(id).unwrap(), keys);
-        assert_eq!(s.checks(id).unwrap(), checks);
-
-        assert!(s.lyrics_info(id).unwrap().is_none());
-        let words = [
-            Word {
-                start_s: 3.0,
-                end_s: 3.4,
-                text: "Hold".into(),
-                line_start: true,
-            },
-            Word {
-                start_s: 3.4,
-                end_s: 3.9,
-                text: "on".into(),
-                line_start: false,
-            },
-        ];
-        s.save_lyrics(id, "en", "whisper", &words).unwrap();
-        s.save_lyrics(id, "en", "whisper", &words).unwrap();
-        assert_eq!(s.lyrics(id).unwrap(), words);
-        assert_eq!(
-            s.lyrics_info(id).unwrap(),
-            Some(("en".to_string(), "whisper".to_string()))
-        );
-
-        s.save_separation(id, "htdemucs", &[("vocals".into(), "/s/v.flac".into())])
-            .unwrap();
-        let stem = s.separation_for_track(id).unwrap().unwrap().stems[0].clone();
-        assert_eq!((stem.view.as_str(), stem.show_lyrics), ("wave", true));
-        s.update_stem_view(stem.id, "notes", false).unwrap();
-        let stem = s.separation_for_track(id).unwrap().unwrap().stems[0].clone();
-        assert_eq!((stem.view.as_str(), stem.show_lyrics), ("notes", false));
-    }
-
-    #[test]
     fn replacing_sections_replaces_all_of_them_whoever_made_them() {
-        let s = Store::open_in_memory().unwrap();
-        let id = s.upsert_track(&track("/m/a.mp3", "A", "")).unwrap();
+        let (s, id) = one_song();
+        s.create_song_folder(id).unwrap();
         let detected = |names: &[&str]| -> Vec<AutoSection> {
             names
                 .iter()
@@ -1518,5 +1214,73 @@ mod tests {
         // Replacing takes all of them, edited or not, and leaves exactly the new ones.
         s.replace_sections(id, &detected(&["X", "Y"])).unwrap();
         assert_eq!(names(&s), ["X", "Y"]);
+    }
+
+    #[test]
+    fn a_new_database_has_only_the_library_listing() {
+        let s = Store::open_in_memory().unwrap();
+        let conn = s.conn.lock();
+        let tables: Vec<String> = conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table'
+                 AND name NOT LIKE 'tracks_fts_%' ORDER BY name",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(tables, ["tracks", "tracks_fts"]);
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, VERSION);
+    }
+
+    #[test]
+    fn a_database_from_before_the_migrations_is_set_aside() {
+        let dir = std::env::temp_dir().join(format!("stemsep-old-db-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("library.db");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE tracks (id INTEGER PRIMARY KEY, old_column TEXT);
+                 INSERT INTO tracks (old_column) VALUES ('x');
+                 PRAGMA user_version = 3;",
+            )
+            .unwrap();
+        }
+        for _ in 0..2 {
+            let s = Store::open(&db, &dir.join("stems")).unwrap();
+            assert!(s.search_tracks("").unwrap().is_empty());
+            assert_eq!(Store::version(&s.conn.lock()).unwrap(), VERSION);
+        }
+        // The old file is kept, untouched, under a name that says which version it is.
+        let old = Connection::open(dir.join("library.v3.db")).unwrap();
+        let rows: i64 = old
+            .query_row("SELECT count(*) FROM tracks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+        drop(old);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_database_of_a_newer_version_is_refused() {
+        let dir = std::env::temp_dir().join(format!("stemsep-new-db-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("library.db");
+        Connection::open(&db)
+            .unwrap()
+            .pragma_update(None, "user_version", VERSION + 1)
+            .unwrap();
+        let error = Store::open(&db, &dir.join("stems")).err().unwrap();
+        assert!(format!("{error:#}").contains("newer version"));
+        // Nothing was changed or moved.
+        assert!(db.is_file());
+        std::fs::remove_dir_all(dir).ok();
     }
 }

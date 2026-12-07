@@ -1,32 +1,27 @@
 //! Storing the results of the analysis one step at a time. Every function replaces what an
 //! earlier run of the same step stored and leaves the results of the other steps alone, so
 //! the steps can run, fail and be cancelled separately.
+//!
+//! All of them need the song's folder to be there and fail without it: a step that was
+//! still running when the folder was deleted does not bring it back.
 
 use anyhow::Result;
-use rusqlite::params;
 
+use super::song_files::{self, BEATS_FILE, BeatsFile, FORMAT, NOTES_FILE, NotesFile};
 use super::{Beat, Check, Chord, KeyChange, Note, StemActivity, Store};
 
 impl Store {
     /// The detected beats and the main tempo (`None` if no tempo could be fitted).
     pub fn save_beats(&self, track_id: i64, beats: &[Beat], bpm: Option<f64>) -> Result<()> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT INTO analysis (track_id, bpm) VALUES (?1, ?2)
-             ON CONFLICT (track_id) DO UPDATE SET bpm = excluded.bpm, analyzed_at = unixepoch()",
-            params![track_id, bpm],
-        )?;
-        tx.execute("DELETE FROM beats WHERE track_id = ?1", [track_id])?;
-        {
-            let mut stmt =
-                tx.prepare("INSERT INTO beats (track_id, time_s, downbeat) VALUES (?1, ?2, ?3)")?;
-            for b in beats {
-                stmt.execute(params![track_id, b.time_s, b.downbeat])?;
-            }
-        }
-        tx.commit()?;
-        Ok(())
+        self.store_results(track_id, |song, dir| {
+            let file = BeatsFile {
+                format: FORMAT,
+                beats: beats.to_vec(),
+            };
+            song_files::write(&dir.join(BEATS_FILE), &file)?;
+            song.analysis.get_or_insert_default().bpm = bpm;
+            Ok(())
+        })
     }
 
     /// The detected key of the song (empty if none was found) and its tuning.
@@ -37,15 +32,13 @@ impl Store {
         key_confidence: f64,
         tuning_cents: f64,
     ) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO analysis (track_id, key, key_confidence, tuning_cents) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (track_id) DO UPDATE SET key = excluded.key,
-                 key_confidence = excluded.key_confidence, tuning_cents = excluded.tuning_cents,
-                 analyzed_at = unixepoch()",
-            params![track_id, key, key_confidence, tuning_cents],
-        )?;
-        Ok(())
+        self.store_results(track_id, |song, _| {
+            let a = song.analysis.get_or_insert_default();
+            a.key = key.to_string();
+            a.key_confidence = key_confidence;
+            a.tuning_cents = tuning_cents;
+            Ok(())
+        })
     }
 
     /// Loudness and peak of the song, where each stem plays, and what the quality checks
@@ -58,108 +51,67 @@ impl Store {
         activity: &[StemActivity],
         checks: &[Check],
     ) -> Result<()> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT INTO analysis (track_id, loudness_lufs, peak_db) VALUES (?1, ?2, ?3)
-             ON CONFLICT (track_id) DO UPDATE SET loudness_lufs = excluded.loudness_lufs,
-                 peak_db = excluded.peak_db, analyzed_at = unixepoch()",
-            params![track_id, loudness_lufs, peak_db],
-        )?;
-        tx.execute("DELETE FROM stem_activity WHERE track_id = ?1", [track_id])?;
-        tx.execute("DELETE FROM checks WHERE track_id = ?1", [track_id])?;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT INTO stem_activity (track_id, stem, start_s, end_s) VALUES (?1, ?2, ?3, ?4)",
-            )?;
-            for a in activity {
-                stmt.execute(params![track_id, a.stem, a.start_s, a.end_s])?;
-            }
-            let mut stmt = tx.prepare(
-                "INSERT INTO checks (track_id, stem, kind, message) VALUES (?1, ?2, ?3, ?4)",
-            )?;
-            for c in checks {
-                stmt.execute(params![track_id, c.stem, c.kind, c.message])?;
-            }
-        }
-        tx.commit()?;
-        Ok(())
+        self.store_results(track_id, |song, _| {
+            let a = song.analysis.get_or_insert_default();
+            a.loudness_lufs = loudness_lufs;
+            a.peak_db = peak_db;
+            song.stem_activity = activity.to_vec();
+            song.checks = checks.to_vec();
+            Ok(())
+        })
     }
 
     /// Replaces all chords of a track with the given ones. Nothing records where a chord
     /// came from: whoever calls this decides that the song's chords may go (the analysis does
     /// so for a song without chords, or when asked to overwrite them).
     pub fn save_chords(&self, track_id: i64, chords: &[Chord]) -> Result<()> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        tx.execute("DELETE FROM chords WHERE track_id = ?1", [track_id])?;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT INTO chords (track_id, start_s, end_s, label) VALUES (?1, ?2, ?3, ?4)",
-            )?;
+        self.store_results(track_id, |song, _| {
+            song.chords.clear();
             for c in chords {
-                stmt.execute(params![track_id, c.start_s, c.end_s, c.label])?;
+                song.chords.push(Chord {
+                    id: song.next_id(),
+                    ..c.clone()
+                });
             }
-        }
-        tx.commit()?;
-        Ok(())
+            Ok(())
+        })
     }
 
     /// The stretches of the song in different keys.
     pub fn save_key_changes(&self, track_id: i64, key_changes: &[KeyChange]) -> Result<()> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        tx.execute("DELETE FROM key_changes WHERE track_id = ?1", [track_id])?;
-        {
-            let mut stmt =
-                tx.prepare("INSERT INTO key_changes (track_id, start_s, key) VALUES (?1, ?2, ?3)")?;
-            for k in key_changes {
-                stmt.execute(params![track_id, k.start_s, k.key])?;
-            }
-        }
-        tx.commit()?;
-        Ok(())
+        self.store_results(track_id, |song, _| {
+            song.key_changes = key_changes.to_vec();
+            Ok(())
+        })
     }
 
     /// The detected notes (or drum hits) of one stem.
     pub fn save_stem_notes(&self, track_id: i64, stem: &str, notes: &[Note]) -> Result<()> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        tx.execute(
-            "DELETE FROM notes WHERE track_id = ?1 AND stem = ?2",
-            params![track_id, stem],
-        )?;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT INTO notes (track_id, stem, start_s, end_s, pitch, velocity) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )?;
-            for n in notes {
-                stmt.execute(params![
-                    track_id, stem, n.start_s, n.end_s, n.pitch, n.velocity
-                ])?;
-            }
-        }
-        tx.commit()?;
-        Ok(())
+        self.edit_notes(track_id, |file| {
+            file.stems.insert(stem.to_string(), notes.to_vec());
+        })
     }
 
     /// Removes the notes of stems the song no longer has (it was separated again with a
     /// model that has other stems).
     pub fn delete_notes_except(&self, track_id: i64, stems: &[String]) -> Result<()> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        let stored: Vec<String> = tx
-            .prepare("SELECT DISTINCT stem FROM notes WHERE track_id = ?1")?
-            .query_map([track_id], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        for stem in stored.iter().filter(|s| !stems.contains(s)) {
-            tx.execute(
-                "DELETE FROM notes WHERE track_id = ?1 AND stem = ?2",
-                params![track_id, stem],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
+        self.edit_notes(track_id, |file| {
+            file.stems.retain(|stem, _| stems.contains(stem));
+        })
+    }
+
+    fn edit_notes(&self, track_id: i64, f: impl FnOnce(&mut NotesFile)) -> Result<()> {
+        self.store_results(track_id, |_, dir| {
+            let path = dir.join(NOTES_FILE);
+            let mut file: NotesFile = song_files::read(&path)?.unwrap_or_default();
+            let before = file.clone();
+            f(&mut file);
+            if file != before || !path.exists() {
+                file.format = FORMAT;
+                song_files::write(&path, &file)?;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -176,6 +128,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
+        s.create_song_folder(id).unwrap();
         (s, id)
     }
 

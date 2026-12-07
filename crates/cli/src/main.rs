@@ -92,10 +92,7 @@ fn bench(models_dir: &Path, name: &str, device: Device, seconds: f64) -> Result<
 
 fn open() -> Result<(Settings, Arc<Store>)> {
     let settings = Settings::load(&Settings::default_path())?;
-    let store = Arc::new(Store::open(&settings.db_path())?);
-    for problem in stemsep_core::stem_layout::migrate(&store, &settings)?.problems {
-        eprintln!("could not rename a stems folder: {problem}");
-    }
+    let store = Arc::new(Store::open(&settings.db_path(), &settings.stems_dir())?);
     Ok((settings, store))
 }
 

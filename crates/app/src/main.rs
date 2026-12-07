@@ -59,6 +59,8 @@ struct Workspace {
     daw: Entity<DawView>,
     queue: Entity<QueuePanel>,
     last_generation: u64,
+    /// `Store::songs_generation` as of the last tick.
+    last_songs: u64,
     was_active: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -114,6 +116,7 @@ impl Workspace {
         // Shortcuts need the focus somewhere inside the workspace.
         daw.update(cx, |daw, cx| daw.focus(window, cx));
         Self {
+            last_songs: backend.store.songs_generation(),
             backend,
             library,
             daw,
@@ -126,7 +129,9 @@ impl Workspace {
 
     /// Moves the keyboard into the queue, or back to the song view when it is there already.
     fn toggle_queue_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.queue.read(cx).is_focused(window, cx) {
+        let queue = self.queue.read(cx);
+        // Hidden while empty: then there is nothing to move the keyboard to.
+        if queue.is_focused(window, cx) || !queue.shown() {
             self.daw.update(cx, |daw, cx| daw.focus(window, cx));
         } else {
             self.queue.update(cx, |queue, cx| queue.focus(window, cx));
@@ -136,6 +141,15 @@ impl Workspace {
 
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.backend.housekeeping();
+        // Song folders deleted or changed behind the app's back: drop what was queued for
+        // songs that were reset, and show every song as it is now.
+        let songs = self.backend.store.songs_generation();
+        if songs != self.last_songs {
+            self.last_songs = songs;
+            self.backend.songs_changed();
+            self.library.update(cx, |library, cx| library.refresh(cx));
+            self.daw.update(cx, |daw, cx| daw.songs_changed(window, cx));
+        }
         let generation = self.backend.jobs.generation();
         let active = self.backend.jobs.has_active();
         if generation != self.last_generation {
@@ -149,6 +163,11 @@ impl Workspace {
             self.daw.update(cx, |_, cx| cx.notify());
             self.queue.update(cx, |_, cx| cx.notify());
             cx.notify();
+        }
+        // The queue hides itself when its last task ends; the keyboard must not stay in it.
+        let queue = self.queue.read(cx);
+        if queue.is_focused(window, cx) && !queue.shown() {
+            self.daw.update(cx, |daw, cx| daw.focus(window, cx));
         }
         self.was_active = active;
     }

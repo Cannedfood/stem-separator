@@ -177,7 +177,7 @@ fn execute(plan: &SetupPlan, run: &SetupRun) {
         std::fs::create_dir_all(settings.models_dir())?;
         std::fs::create_dir_all(settings.stems_dir())?;
         job.set_message("Opening database");
-        let store = Store::open(&settings.db_path())?;
+        let store = Store::open(&settings.db_path(), &settings.stems_dir())?;
         // Saved now so the chosen locations survive a cancelled or interrupted run;
         // `setup_completed` is only set at the very end.
         let mut partial = settings.clone();

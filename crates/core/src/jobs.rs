@@ -179,6 +179,8 @@ struct JobState {
     total: AtomicU64,
     cancelled: AtomicBool,
     hidden: AtomicBool,
+    /// Dropped from the queue with [`Jobs::forget`]; it may still be running to its end.
+    forgotten: AtomicBool,
     eta: Mutex<EtaEstimator>,
     /// For a handle made by [`JobHandle::part`]: the task it reports to and the stretch of
     /// that task's progress it covers.
@@ -203,6 +205,7 @@ impl JobState {
             total: AtomicU64::new(0),
             cancelled: AtomicBool::new(false),
             hidden: AtomicBool::new(false),
+            forgotten: AtomicBool::new(false),
             eta: Mutex::new(EtaEstimator::default()),
             part_of: None,
         }
@@ -310,6 +313,11 @@ impl JobHandle {
     /// [`Jobs::cancel`], which also cancels the dependents.
     pub fn cancel(&self) {
         self.0.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    /// False once the queue was told to forget the task.
+    fn known(&self) -> bool {
+        !self.0.forgotten.load(Ordering::Relaxed)
     }
 
     pub fn snapshot(&self) -> JobSnapshot {
@@ -646,7 +654,12 @@ impl Jobs {
     /// Every task, in submission order.
     pub fn snapshot(&self) -> Vec<JobSnapshot> {
         let sched = self.0.sched.lock();
-        sched.jobs.iter().map(|j| j.snapshot()).collect()
+        sched
+            .jobs
+            .iter()
+            .filter(|j| j.known())
+            .map(|j| j.snapshot())
+            .collect()
     }
 
     /// The most recent task with this key, if any.
@@ -656,7 +669,7 @@ impl Jobs {
             .jobs
             .iter()
             .rev()
-            .find(|j| j.0.key == key)
+            .find(|j| j.known() && j.0.key == key)
             .map(|j| j.snapshot())
     }
 
@@ -668,13 +681,13 @@ impl Jobs {
             .jobs
             .iter()
             .rev()
-            .find(|j| j.0.key.starts_with(prefix))?
+            .find(|j| j.known() && j.0.key.starts_with(prefix))?
             .0
             .batch;
         let tasks: Vec<JobSnapshot> = sched
             .jobs
             .iter()
-            .filter(|j| j.0.batch == batch && j.0.key.starts_with(prefix))
+            .filter(|j| j.known() && j.0.batch == batch && j.0.key.starts_with(prefix))
             .map(|j| j.snapshot())
             .collect();
         let count = |s: JobStatus| tasks.iter().filter(|t| t.status == s).count();
@@ -720,6 +733,24 @@ impl Jobs {
 
     pub fn generation(&self) -> u64 {
         self.0.generation.load(Ordering::Relaxed)
+    }
+
+    /// Drops the tasks whose key `matches` from the queue, as if they had never been added:
+    /// those that have not ended are cancelled (with what depends on them), and none of them
+    /// is listed, found by key or counted in a summary any more. For work on something that
+    /// no longer exists.
+    pub fn forget(&self, matches: impl Fn(&str) -> bool) {
+        let mut sched = self.0.sched.lock();
+        let mut any = false;
+        for j in sched.jobs.iter().filter(|j| matches(&j.0.key)) {
+            j.0.cancelled.store(true, Ordering::Relaxed);
+            j.0.forgotten.store(true, Ordering::Relaxed);
+            any = true;
+        }
+        if any {
+            Self::schedule(&self.0, &mut sched);
+            self.0.generation.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Marks every task that has ended as hidden: the queue view leaves those out. They can
@@ -1095,5 +1126,53 @@ mod tests {
         wait_for("a to run", || status(&jobs, "a") == JobStatus::Running);
         drop(jobs);
         wait_for("a to stop", || stopped.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn forgotten_tasks_are_stopped_and_no_longer_known() {
+        let jobs = Jobs::new();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let flag = stopped.clone();
+        let running = jobs.submit(Lane::Io, "separate:7", "Separate", move |h| {
+            while !h.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            flag.store(true, Ordering::Relaxed);
+            Ok(())
+        });
+        // Waits for the one above, belongs to the same song; and one of another song.
+        jobs.add(
+            Task::new(Lane::Cpu, "analyze:7:key", "Key").after([running]),
+            |_| Ok(()),
+        );
+        jobs.submit(Lane::Cpu, "analyze:8:key", "Key", |_| Ok(()));
+        wait_for("the other song's task", || {
+            status(&jobs, "analyze:8:key") == JobStatus::Done
+        });
+        wait_for("the first to run", || {
+            status(&jobs, "separate:7") == JobStatus::Running
+        });
+        let before = jobs.generation();
+
+        jobs.forget(|key| key == "separate:7" || key.starts_with("analyze:7:"));
+        assert_ne!(jobs.generation(), before);
+        assert!(jobs.find("separate:7").is_none());
+        assert!(jobs.find("analyze:7:key").is_none());
+        assert!(jobs.summary("analyze:7:").is_none());
+        let left: Vec<String> = jobs.snapshot().into_iter().map(|j| j.key).collect();
+        assert_eq!(left, ["analyze:8:key"]);
+        wait_for("the forgotten task to stop", || {
+            stopped.load(Ordering::Relaxed)
+        });
+        wait_for("the queue to be idle", || !jobs.has_active());
+        // The same work can be queued again as if it had never been there.
+        jobs.submit(Lane::Io, "separate:7", "Separate", |_| Ok(()));
+        wait_for("the new task", || {
+            status(&jobs, "separate:7") == JobStatus::Done
+        });
+        // Forgetting what is not there changes nothing.
+        let before = jobs.generation();
+        jobs.forget(|key| key == "nothing");
+        assert_eq!(jobs.generation(), before);
     }
 }

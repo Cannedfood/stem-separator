@@ -33,7 +33,8 @@ M0–M7 are implemented; M8 (polish, packaging) is not started.
 | Incremental stem loading + peaks cache | built | loader tested against one-shot decoding (unit test); growing waveform, cached waveform with a veil over the unloaded part and playback during loading seen in screenshots |
 | Typed stem volume, double-click reset | built | typed a value and reset by double-click in the headless session |
 | Stem formats (FLAC, WAV, Ogg Vorbis, MP3) | built | unit tests: WAV exact, MP3 and Ogg come back with the same length and clicks within 2 samples of where they were; one song separated in each format through the CLI; MP3 stems opened in the app; format picked and saved in Settings |
-| Readable stem folders, "Stems folder" button | built | unit tests for the names (reserved characters and names, dots and spaces at the ends, length, other scripts), same-named songs, several models, retagging and the migration (collisions, an unknown folder of the same name, a song with stems in both layouts, an interrupted run, missing files). In a sandbox with a copy of a real library: both songs' folders renamed on start with all 48 files, the song loaded from the new place; two new same-named songs separated through the CLI into "AC_DC - What_ _Live_" and "… (2)". In the headless session the button and Ctrl+Shift+R called `xdg-open` (a stand-in that logs its arguments) with the right folder, and the button was disabled with its reason on a song without stems. Not tried: a real file manager opening, Windows and macOS |
+| Readable stem folders, "Stems folder" button | built | unit tests for the names (reserved characters and names, dots and spaces at the ends, length, other scripts), same-named songs, several models and retagging. Two new same-named songs separated through the CLI into "AC_DC - What_ _Live_" and "… (2)". In the headless session the button and Ctrl+Shift+R called `xdg-open` (a stand-in that logs its arguments) with the right folder, and the button was disabled with its reason on a song without stems. Not tried: a real file manager opening, Windows and macOS |
+| Song data in the song folders (§3) | built | unit tests: reading and writing every kind of data, a song without a folder, a folder deleted with the app closed, while it runs and between two operations, one model's folder deleted, folders renamed or copied by hand, a database from before December 2026 being set aside and one of a newer version being refused, dropping a song's tasks from the queue. In the headless session with two real songs: a folder deleted while the app was closed, while the song was open and while its analysis ran (the view, the library list and the queue showed a song never opened, nothing was written afterwards); separated and analysed afresh; one model's folder deleted; mute saved to `separation.json`; a section renamed in `song.json` from outside showed in the app. Not tried: Windows and macOS, a stems dir on a disk that is disconnected, the app and the CLI writing to one song at the same time, libraries of thousands of songs |
 | Keyboard shortcuts | built | Space, Ctrl+R and Esc tried; the others not |
 | Processing queue (§4, §5) | built | unit tests: a task starts only after what it depends on, cancelling takes direct and indirect dependents along and leaves the rest, a running task stops, a failure does the same as a cancel to its dependents, lanes limit what runs at once, which analysis step waits for which. In the headless session on two real songs: "Separate" queued 2 model installs (from a folder) and 11 tasks; beats ran next to the separation and the tempo map showed before the stems; a waiting task cancelled with its button; the running separation cancelled with Delete (stopped within 2 s, no stems folder left, dependents "Not run", the finished beats untouched); Ctrl+J, Up/Down and Delete; cancelling "Key and tuning" kept the notes of bass and vocals from running while everything else finished and was stored; a model source that does not exist showed the download as failed with its error and the steps behind it as not run; "Cancel all" stopped two running analysis steps within 1.5 s. Not tried: cancelling a real download from the web or a transcription, "Clear finished" beyond one click, playing a song while its tasks run, a queue with more than two songs |
 | macOS and Windows | prepared | never built or run there |
@@ -70,7 +71,7 @@ a given state (table in the run-headless skill).
 
 | Crate | Contents | Depends on gpui? |
 |---|---|---|
-| `crates/core` | Data model, SQLite store, settings, tempo map maths, scanner, job system | no |
+| `crates/core` | Data model, library store (SQLite listing, song folders), settings, tempo map maths, scanner, job system | no |
 | `crates/audio` | Decoding, resampling, stem file I/O, peaks, playback engine | no |
 | `crates/separator` | Model management, download, Demucs inference | no |
 | `crates/analysis` | Beat tracking, tempo-map fitting, key and key changes, chords, sections, loudness, stem activity, notes, drum hits, quality checks, lyrics, MIDI export | no |
@@ -161,33 +162,116 @@ length. The downloader verifies the hash and supports resume. The beat model for
 
 ```
 <data_dir>/
-  library.db            SQLite
+  library.db            SQLite: the music files of the library, nothing about what was made of them
   models/               *.onnx and their manifests
-  stems/<Artist - Title>/<model>/
-      drums.flac  bass.flac  other.flac  vocals.flac   (or .wav / .ogg / .mp3)
-      drums.peaks …     waveform peaks per stem (cache, rebuilt when missing or stale)
+  stems/<Artist - Title>/                 one folder per song: everything the app knows about it
+      song.json         which music file this is; tempo map, sections, chords, key, loudness,
+                        key changes, where each stem plays, check findings
+      beats.json        the detected beats
+      notes.json        the detected notes and drum hits of each stem
+      lyrics.json       the transcribed words
+      <model>/          one folder per model the song was separated with
+          separation.json   the stems in display order, and their mix (gain, mute, solo, view)
+          drums.flac  bass.flac  other.flac  vocals.flac   (or .wav / .ogg / .mp3)
+          drums.peaks …     waveform peaks per stem (cache, rebuilt when missing or stale)
 ```
 
 The stems dir can be set separately from the DB dir (stems are large; users may want them on
-another disk).
+another disk). It holds the song data too, so pointing the app at another stems dir shows the
+songs as that folder has them.
 
-**Stem folders** (`crates/core/src/stem_layout.rs`). One folder per song, named from its tags
-so that a person browsing the stems dir finds the song: "Artist - Title", the title alone
-without an artist, the name of the music file without a title. Inside, one folder per model
-the song was separated with. The name is made valid for Windows, macOS and Linux: `< > : " /
-\ | ? *` become `_`, control characters and runs of white space one space, no dots or spaces
-at the ends, at most 100 characters and 180 bytes, `_` in front of a Windows device name
-(`CON`, `NUL`, `COM1` …). Two songs with the same name, also when they differ only in letter
-case, get "Name" and "Name (2)". The database holds the full path of every stem file and is
-what decides which folder is whose: a song keeps the folder it once got (retagging does not
-move stems), and stems in any other place keep loading from there.
+**The song folder is the song.** Everything the app derives for a song or the user edits is
+in the song's folder; the database lists the scanned music files and has no reference to the
+folders. Deleting a song's folder, with the app closed or running, leaves the song as if it
+had never been opened: no stems, no analysis, no error, and opening it separates and analyses
+it afresh. Deleting only a model's folder removes that separation and its mix; what is known
+about the song stays.
 
-Until December 2026 the song folder was the track id (`stems/<track_id>/<model>/`). On start,
-the app and the CLI rename such folders inside the current stems dir to the new names and
-update the paths in the database (`stem_layout::migrate`): renames only, nothing is copied,
-deleted or overwritten; a folder that cannot be renamed stays and keeps working, and is tried
-again on the next start; a rename that was interrupted before the database was updated is
-picked up. Stems outside the current stems dir are not touched.
+*What is per song and what per model.* The tempo map, sections and chords describe the song,
+and they are what the user edits; they do not belong to one separation, so they sit in the
+song folder and are the same whichever model's stems are shown. The analysis results sit
+there too, as before: they are detected once per song (from the song itself, or from the
+stems of its latest separation) and kept by stem name. Only what exists per separation is in
+the model folder: the audio and the mix of its stems.
+
+*Format* (`crates/core/src/store/song_files.rs`, where every field is described). JSON, one
+record per line in the long lists, so the files can be read, compared and edited without the
+app; each has a `format` number (1). No file is kept open, so a folder can be deleted or moved
+while the app runs, on Windows too. Every file is written whole next to itself and renamed
+into place. Fields the app does not know are kept when it rewrites `song.json`. Times are
+seconds from the start of the audio; sections and chords carry an `id` that only tells them
+apart within the song.
+
+```json
+{
+  "format": 1,
+  "source": {"path":"/music/a.flac","title":"…","artist":"…","album":"…","duration_s":198.4},
+  "tempo": {
+    "first_downbeat_s": 0.61,
+    "tempos": [ {"bar":0,"bpm":145.0} ],
+    "signatures": [ {"bar":0,"numerator":4,"denominator":4} ]
+  },
+  "sections": [ {"id":1,"name":"Intro","start_s":0.0,"end_s":7.2,"color":0} ],
+  "chords": [ {"id":10,"start_s":0.6,"end_s":2.3,"label":"Gm"} ],
+  "analysis": {"key":"D minor","key_confidence":0.07,"tuning_cents":0.3,"loudness_lufs":-7.4,"peak_db":0.0,"bpm":145.0},
+  "key_changes": [ {"start_s":0.0,"key":"D minor"} ],
+  "stem_activity": [ {"stem":"bass","start_s":4.1,"end_s":60.2} ],
+  "checks": [ {"stem":"vocals","kind":"clipping","message":"…"} ]
+}
+```
+
+`beats.json`: `{"beats": [{"time_s", "downbeat"}]}`. `notes.json`: `{"stems": {"<stem>":
+[{"start_s", "end_s", "pitch", "velocity"}]}}`, pitch as a MIDI note number (drums: General
+MIDI drum numbers). `lyrics.json`: `{"language", "model", "words": [{"start_s", "end_s",
+"text", "line_start"}]}`. `separation.json`: `{"model", "separated_at_unix_ms", "stems":
+[{"name", "file", "gain_db", "muted", "soloed", "view", "show_lyrics"}]}`; the separation
+made last is the one a song opens with, and a separation counts while all its files are there.
+
+*Whose folder* (`crates/core/src/store/songs.rs`). A folder is a song's because its
+`song.json` names the song's music file (`source.path`), not because of its name. The app
+looks through the stems dir on start and every two seconds while it runs, and checks that
+the folder is there on every access. So a folder renamed by hand is still found; two songs
+never share a folder; of two folders that name the same music file the first by name counts;
+a folder without a readable `song.json` is nobody's and is neither used nor overwritten. A
+music file that is moved or renamed is a new song to the library, as before, and its old
+folder stays behind.
+
+*While the app runs.* A deleted folder is noticed by the next look or the next access,
+whichever comes first. The song's tasks are then dropped from the queue (running ones are
+stopped), the library list and the open song show it as never opened. What a task still
+finds for a song whose folder is gone is refused, not written: only the start of work on a
+song (a separation, the beat step of an analysis) or an edit by the user makes a folder. A
+`song.json` changed by another program shows in the app within two seconds. Writes of
+several analysis steps to one song are serialised in the app; two programs (the app and the
+CLI) writing to the same song at the same moment are not protected from each other.
+
+**Folder names** (`crates/core/src/stem_layout.rs`). A new folder is named from the song's
+tags so that a person browsing the stems dir finds it: "Artist - Title", the title alone
+without an artist, the name of the music file without a title. The name is made valid for
+Windows, macOS and Linux: `< > : " / \ | ? *` become `_`, control characters and runs of
+white space one space, no dots or spaces at the ends, at most 100 characters and 180 bytes,
+`_` in front of a Windows device name (`CON`, `NUL`, `COM1` …). If the name is taken by
+another song, also one that differs only in letter case, or by a folder that is not a song's
+(unless it is empty), the folder gets "Name (2)". The name is only chosen when the folder is
+made: retagging a song does not rename its folder, it only updates the tags in `song.json`.
+
+**Versions and migrations.** Two places say which layout something on disk has:
+
+* every song file has a `format` number (`song_files::FORMAT`, 1 now);
+* the database has `PRAGMA user_version` (`store::VERSION`, 4 now). `Store::init` brings an
+  older database up to date with the SQL steps in `store::MIGRATIONS`, one per version, in
+  one transaction with the new number. The list is empty: nothing has changed since
+  `FIRST_VERSION` (4). A change to the schema adds a step and thereby raises `VERSION`. A
+  database with a higher number than the app knows is refused with a message instead of
+  being opened.
+
+There are no steps for what was on disk before December 2026, when the app had no users
+besides its developer: the database versions 1 to 3 (song data in tables) and stem folders
+named by track id. Such a database is set aside as `library.v<n>.db` and a new one is
+started, which the next scan of the library folders fills again; old stem folders have no
+`song.json`, so they are nobody's and are left where they are. A step that changes files in
+the song folders has no place yet: it would run right after the store is opened, in the app
+and the CLI, and do nothing for a library that is up to date.
 
 "Stems folder" in the transport bar (Ctrl+Shift+R) opens the folder of the separation that is
 shown in the system's file manager (`xdg-open`, `open`, Explorer, through gpui). Without
@@ -220,35 +304,13 @@ output_device = "default"
 ```sql
 tracks(id, path UNIQUE, file_size, mtime, content_hash,
        title, artist, album, duration_s, sample_rate, channels,
-       added_at, missing BOOL)
+       added_at, missing BOOL)                   -- the scanned music files
 tracks_fts(title, artist, album)                 -- FTS5, drives the search bar
-
-separations(id, track_id, model, status,         -- queued|running|done|failed
-            error, created_at, finished_at)
-stems(id, separation_id, name, path, sort_order,
-      gain_db, muted BOOL, soloed BOOL)          -- mixer state persists per track
-
-tempo_events(id, track_id, bar, bpm)             -- tempo change at start of bar N
-signature_events(id, track_id, bar, numerator, denominator)
-grid_anchor(track_id, first_downbeat_s)          -- where bar 1 sits in the audio
-
-sections(id, track_id, name, start_s, end_s, color)
-
--- migration 2, song analysis (§8)
-analysis(track_id, …)                            -- key, tuning, loudness, peak, confidence
-beats(track_id, …)   stem_activity(track_id, …)
-chords(id, track_id, start_s, end_s, label)
-
--- migration 3, notes, key changes, checks, lyrics (§8)
-notes(track_id, stem, start_s, end_s, pitch, velocity)   -- drums: General MIDI drum numbers
-key_changes(track_id, start_s, key)
-checks(track_id, stem, kind, message)            -- kind: clipping | silent | bleed
-lyrics(track_id, start_s, end_s, text, line_start)
-lyrics_info(track_id, language, model)
-stems: + view (wave | notes), show_lyrics        -- what the track shows, per stem
 ```
 
-Migrations via `PRAGMA user_version`, SQL embedded in `core::store`.
+That is all a database has (`PRAGMA user_version` 4). Whether a song has stems, and
+everything else about it, is read from its folder.
+
 
 ---
 
@@ -346,8 +408,9 @@ again, which is cheap next to the models.
 The setup wizard's unattended run does not use this queue; it has its own step list with
 its own cancel, and analyses a song in one piece (`analyze_track`, also the CLI's).
 
-In the main window the queue is always shown below the library, as tall as its tasks up to
-a limit and scrolling beyond it; Ctrl+J moves the keyboard into it and back. Tasks are
+In the main window the queue is shown below the library while a task runs, waits or has
+failed (otherwise it takes no room), as tall as its tasks up to a limit and scrolling beyond
+it; Ctrl+J moves the keyboard into it and back. Tasks are
 grouped by song: state in words, what a waiting task waits for, progress and time left, the
 error of a failed task, "Cancel" per task and "Cancel all" per song, "Clear finished". The
 screen of a song without stems shows everything the "Song data" dialog offers, in place:
@@ -571,7 +634,7 @@ then a hand-written `settings.toml` is enough for development.
 
 ## 8. Song analysis
 
-`crates/analysis` detects, per song, and stores in the database (migrations 2 and 3):
+`crates/analysis` detects, per song, and stores in the song's folder (§3):
 
 | Data | How | Where it shows |
 |---|---|---|
@@ -625,8 +688,6 @@ runs on the mix (chords are then worse, there is no stem activity).
   default.
 * The wizard's "whole library now" option analyses every song after separating it (step
   "Analyse songs"), unless automatic analysis is switched off.
-* The column `sections.auto` (it once told detected sections from the user's) is still in
-  the database but no longer read or written.
 * The beat model is exported with `cd tools/export && uv run export_beat_this.py --reference`
   and installed like a separation model: `cargo run -p stemsep-cli -- install-model models beat_this`
   (or automatically from the configured model source). Without it everything else still runs,
@@ -764,7 +825,7 @@ stated; none has been revisited except where noted.
 | 4 | **Default model `htdemucs`** (4 stems) | `htdemucs_ft` (better, 4× slower), `htdemucs_6s` (guitar + piano) | Taste/quality vs. speed. |
 | 5 | **Stems stored as FLAC by default** (16-bit, at the model's 44.1 kHz); WAV, Ogg Vorbis and MP3 can be chosen in the wizard and in Settings | Another default; float WAV; Opus; a quality setting for the lossy formats (fixed at about 190 kbit/s) | FLAC loses nothing and takes about half of WAV (90 MB against 172 MB for a 4:14 song with four stems; Ogg and MP3: 22 MB). Lossy stems are a sensible choice for large libraries, but separating adds artefacts of its own and a lossy codec adds more, so it is not the default. |
 | 6 | **Stems fully decoded into RAM for playback** | Stream from disk with read-ahead ring buffers | Simple and makes looping trivial, but ~100 MB per stem per 5 min as f32 (a 10-min 6-stem song ≈ 1.3 GB). Could store i16 in RAM to halve it. |
-| 7 | **SQLite for library + tempo/sections, TOML for settings** | Per-song JSON/TOML sidecar for tempo/sections (portable, hand-editable, survives DB loss) | Sidecars are nicer if you ever want to share/version song annotations. |
+| 7 | **SQLite for the library listing, JSON files in each song's folder for everything about the song, TOML for settings** (since December 2026; before, the song data was in SQLite too) | One SQLite file per song folder | JSON was chosen over a per-song database because it can be read and edited with any tool and no file is held open, so a folder can be deleted while the app runs; the price is that two programs writing to one song at once are not protected from each other. |
 | 8 | **Sections stored in seconds**, snapped to the grid only while editing | Store in bars/beats so they move when the tempo map is edited | Seconds keeps sections glued to the audio while you fix the grid; musical positions are nicer once the grid is right. |
 | 9 | **Tempo/signature changes only on bar boundaries**, step changes only | Changes at any beat; tempo ramps (accel./rit.) | Much simpler maths and UI; covers most music but not rubato/live recordings. |
 | 10 | **Settings file in the fixed OS config dir**, pointing to a user-chosen data dir | Fully portable mode (everything next to the executable) | The wizard question "where to store the database" needs one fixed bootstrap location. |

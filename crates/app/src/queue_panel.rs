@@ -1,6 +1,6 @@
-//! The processing queue, shown below the library in the main window: every task with its state, what
-//! it waits for and its progress, and a way to cancel it. Cancelling a task cancels what
-//! depends on it; the queue itself is `stemsep_core::jobs`.
+//! The processing queue, shown below the library in the main window while there is something
+//! in it: every task with its state, what it waits for and its progress, and a way to cancel
+//! it. Cancelling a task cancels what depends on it; the queue itself is `stemsep_core::jobs`.
 
 use std::rc::Rc;
 
@@ -101,6 +101,14 @@ impl QueuePanel {
             scroll: ScrollHandle::new(),
             selected: None,
         }
+    }
+
+    /// Whether there is anything to show: a task that runs or waits, or one that failed.
+    /// Otherwise the queue takes no room; tasks that ended well need no attention.
+    pub fn shown(&self) -> bool {
+        visible(&self.backend.jobs)
+            .iter()
+            .any(|t| t.is_active() || t.status == JobStatus::Failed)
     }
 
     pub fn is_focused(&self, window: &Window, cx: &App) -> bool {
@@ -298,17 +306,10 @@ impl Render for QueuePanel {
                     }),
             );
         }
-        if tasks.is_empty() {
-            list = list.child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .text_xs()
-                    .text_color(muted_fg)
-                    .child("Nothing running or waiting"),
-            );
-        }
 
+        if !self.shown() {
+            return div().into_any_element();
+        }
         div()
             .key_context("Queue")
             .track_focus(&self.focus)
@@ -344,7 +345,7 @@ impl Render for QueuePanel {
             )
             .child(list)
             // The keys only matter while the queue has the keyboard.
-            .when(focused && !tasks.is_empty(), |d| {
+            .when(focused, |d| {
                 d.child(
                     div()
                         .p_2()
@@ -355,5 +356,6 @@ impl Render for QueuePanel {
                         .child("Up/Down select · Delete cancels a task and what waits for it · Esc leaves"),
                 )
             })
+            .into_any_element()
     }
 }

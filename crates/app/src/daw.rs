@@ -260,7 +260,6 @@ fn section_color(index: u32) -> Hsla {
 }
 
 struct StemUi {
-    id: i64,
     name: String,
     gain_db: f64,
     muted: bool,
@@ -479,6 +478,9 @@ pub struct DawView {
 
     selection: Option<(f64, f64)>,
     selected_section: Option<i64>,
+    /// The section whose click, if it ends without a drag, deselects it: it was already
+    /// selected when the button went down.
+    deselect_on_release: Option<i64>,
     selected_event_bar: Option<u32>,
     selected_chord: Option<i64>,
     drag: Option<Drag>,
@@ -560,6 +562,7 @@ impl DawView {
             lane_bounds: Rc::new(Cell::new(Bounds::default())),
             selection: None,
             selected_section: None,
+            deselect_on_release: None,
             selected_event_bar: None,
             selected_chord: None,
             drag: None,
@@ -777,7 +780,6 @@ impl DawView {
                     },
                 ));
                 StemUi {
-                    id: stem.id,
                     name: stem.name.clone(),
                     gain_db: stem.gain_db,
                     muted: stem.muted,
@@ -875,9 +877,11 @@ impl DawView {
     }
 
     fn save_stem_view(&self, i: usize) {
-        if let Some(stem) = self.stems.get(i)
+        if let (Some(stem), Some(track)) = (self.stems.get(i), &self.track)
             && let Err(e) = self.backend.store.update_stem_view(
-                stem.id,
+                track.id,
+                &self.model,
+                &stem.name,
                 if stem.view_notes { "notes" } else { "wave" },
                 stem.show_lyrics,
             )
@@ -957,6 +961,38 @@ impl DawView {
             self.backend
                 .analyze(track.id, &track.title, Overwrite::NONE);
         }
+    }
+
+    /// Called when the song folders were found changed from outside (see
+    /// `Backend::songs_changed`). A song whose folder, or whose shown stems, were deleted is
+    /// shown as what it is now; anything else that changed is read again.
+    pub fn songs_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(track) = self.track.clone() else {
+            return;
+        };
+        let store = &self.backend.store;
+        let models = store.separated_models(track.id).unwrap_or_default();
+        let showing_stems = !matches!(self.state, LoadState::NoStems | LoadState::NoTrack);
+        let stems_gone = showing_stems && !models.contains(&self.model);
+        let stems_new = !showing_stems && !models.is_empty();
+        if stems_gone || stems_new {
+            // Jobs of the song that ended before it was reset say nothing about it now.
+            self.shown_analysis = None;
+            self.shown_lyrics_job = None;
+            self.reload_on_done = false;
+            self.selected_chord = None;
+            self.open(track.id, None, window, cx);
+            return;
+        }
+        self.separated_models = models;
+        self.load_annotations();
+        let known = |id: &i64| self.sections.iter().any(|s| s.id == *id);
+        if self.selected_section.take_if(|id| !known(id)).is_some() {
+            self.set_selection(None);
+        }
+        let known = |id: &i64| self.chords.iter().any(|c| c.id == *id);
+        self.selected_chord.take_if(|id| !known(id));
+        cx.notify();
     }
 
     /// Called when a background job finished: picks up a finished separation or analysis of the
@@ -1486,13 +1522,17 @@ impl DawView {
         for (i, g) in effective_gains(&states).into_iter().enumerate() {
             self.backend.transport.set_gain(i, g);
         }
-        if let Some(which) = persist {
+        if let (Some(which), Some(track)) = (persist, &self.track) {
             for (i, s) in self.stems.iter().enumerate() {
                 if (which == usize::MAX || which == i)
-                    && let Err(e) = self
-                        .backend
-                        .store
-                        .update_stem_mix(s.id, s.gain_db, s.muted, s.soloed)
+                    && let Err(e) = self.backend.store.update_stem_mix(
+                        track.id,
+                        &self.model,
+                        &s.name,
+                        s.gain_db,
+                        s.muted,
+                        s.soloed,
+                    )
                 {
                     eprintln!("could not save mixer state: {e:#}");
                 }
@@ -1974,7 +2014,9 @@ impl DawView {
     fn delete_selected_chord(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self.selected_chord.take() {
             self.chords.retain(|c| c.id != id);
-            if let Err(e) = self.backend.store.delete_chord(id) {
+            if let Some(track) = &self.track
+                && let Err(e) = self.backend.store.delete_chord(track.id, id)
+            {
                 eprintln!("could not delete chord: {e:#}");
             }
             cx.notify();
@@ -2159,7 +2201,9 @@ impl DawView {
     fn delete_selected_section(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self.selected_section.take() {
             self.sections.retain(|s| s.id != id);
-            if let Err(e) = self.backend.store.delete_section(id) {
+            if let Some(track) = &self.track
+                && let Err(e) = self.backend.store.delete_section(track.id, id)
+            {
                 eprintln!("could not delete section: {e:#}");
             }
             self.set_selection(None);
@@ -2200,9 +2244,14 @@ impl DawView {
         };
         let x = self.lane_x(event.position);
         let (start, end) = (section.start_s, section.end_s);
+        let was_selected = self.selected_section == Some(id);
         self.select_section(id, window, cx);
         let drag = self.block_drag(Marker::Section(id), start, end, x);
-        if matches!(drag, Drag::Move { .. }) && self.backend.transport.is_playing() {
+        let on_body = matches!(drag, Drag::Move { .. });
+        // A click on the section that is selected already takes the selection away again
+        // (on release, since it may still become a drag) and leaves the playback alone.
+        self.deselect_on_release = (was_selected && on_body).then_some(id);
+        if on_body && !was_selected && self.backend.transport.is_playing() {
             // Choosing a section while the song plays jumps to it; grabbing an edge to resize
             // it does not.
             self.backend.transport.seek(start);
@@ -2369,7 +2418,12 @@ impl DawView {
                 if moved {
                     self.save_marker(marker);
                 }
+                let deselect = self.deselect_on_release.take();
                 match marker {
+                    Marker::Section(id) if !moved && deselect == Some(id) => {
+                        self.selected_section = None;
+                        self.set_selection(None);
+                    }
                     Marker::Section(_) => self.set_selection(self.marker_span(marker)),
                     // A click on a chord also puts the playhead there, as a click anywhere
                     // else in the lane does.
@@ -3729,7 +3783,11 @@ impl DawView {
     fn render_placeholder(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let muted_fg = theme.muted_foreground;
+        // The wheel anywhere on this area belongs to what it shows (the options of a song
+        // without stems scroll), never to the timeline it sits in.
         let base = div()
+            .id("song-placeholder")
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .flex_1()
             .min_h_0()
             .v_flex()
@@ -3808,9 +3866,6 @@ impl DawView {
                                 .max_w_full()
                                 .min_h_0()
                                 .overflow_y_scroll()
-                                // The wheel scrolls these options only, not the timeline
-                                // they sit in as well.
-                                .on_scroll(|_, _, cx| cx.stop_propagation())
                                 .pb_4()
                                 .text_color(cx.theme().foreground)
                                 .child(self.stems_dialog_body(cx.entity().downgrade(), cx)),

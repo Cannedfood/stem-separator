@@ -114,7 +114,7 @@ fn store_tempo(
     if let Some(map) = tempo
         && (overwrite.tempo || !store.has_tempo_map(track_id)?)
     {
-        store.save_tempo_map(track_id, map)?;
+        store.save_detected_tempo_map(track_id, map)?;
         return Ok(true);
     }
     Ok(false)
@@ -384,6 +384,8 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
+        // The analysis stores its results only for a song whose folder is there.
+        store.create_song_folder(id).unwrap();
         let written = store_editable(
             &store,
             id,

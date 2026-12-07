@@ -4,13 +4,13 @@
 //! time-signature changes take effect at bar boundaries. BPM counts quarter notes.
 //! The grid extends before bar 0 using the first tempo and signature.
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TempoEvent {
     pub bar: u32,
     pub bpm: f64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SignatureEvent {
     pub bar: u32,
     pub numerator: u32,

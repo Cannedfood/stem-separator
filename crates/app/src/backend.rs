@@ -26,15 +26,8 @@ impl Backend {
     pub fn new() -> Result<Self> {
         let settings_path = Settings::default_path();
         let settings = Settings::load(&settings_path)?;
-        let store = Arc::new(Store::open(&settings.db_path())?);
-        // Stems from before songs had readable folder names get them now; see `stem_layout`.
-        match stemsep_core::stem_layout::migrate(&store, &settings) {
-            Ok(done) => done
-                .problems
-                .iter()
-                .for_each(|p| eprintln!("could not rename a stems folder: {p}")),
-            Err(e) => eprintln!("could not rename the stems folders: {e:#}"),
-        }
+        let store = Arc::new(Store::open(&settings.db_path(), &settings.stems_dir())?);
+        watch_song_folders(&store);
         let (engine, transport, audio_error) = match Engine::new() {
             Ok(engine) => {
                 let t = engine.transport().clone();
@@ -77,6 +70,22 @@ impl Backend {
                 }
                 Ok(())
             });
+    }
+
+    /// Called when the song folders were found changed from outside. A song whose folder was
+    /// deleted is a song that was never opened: what the queue holds for it is dropped,
+    /// running or not, so nothing writes to it or reports on it any more.
+    pub fn songs_changed(&self) {
+        let reset = self.store.take_reset_songs().unwrap_or_else(|e| {
+            eprintln!("could not tell which songs were reset: {e:#}");
+            Vec::new()
+        });
+        for id in reset {
+            let (separation, lyrics) = (Self::separation_key(id), Self::lyrics_key(id));
+            let analysis = Self::analysis_key(id);
+            self.jobs
+                .forget(|key| key == separation || key == lyrics || key.starts_with(&analysis));
+        }
     }
 
     pub fn separation_key(track_id: i64) -> String {
@@ -280,6 +289,28 @@ impl Backend {
         if let Some(engine) = &self.engine {
             engine.collect_garbage();
         }
+    }
+}
+
+/// How often the stems dir is looked at for folders that were deleted, added or edited by
+/// someone else while the app runs.
+const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Keeps looking at the song folders for as long as the store lives. What it finds shows in
+/// `Store::songs_generation`, which the workspace polls.
+fn watch_song_folders(store: &Arc<Store>) {
+    let store = Arc::downgrade(store);
+    let spawned = std::thread::Builder::new()
+        .name("stemsep-song-folders".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(WATCH_INTERVAL);
+                let Some(store) = store.upgrade() else { break };
+                store.rescan_songs();
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("song folders are not watched for changes: {e}");
     }
 }
 
