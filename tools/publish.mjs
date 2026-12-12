@@ -17,6 +17,11 @@
 //
 // Needs Node.js 18 or later and nothing else, so it runs on Linux, macOS and Windows.
 //
+// The app is built with the project's own ONNX Runtime when tools/onnxruntime/build.sh has
+// made one (target/onnxruntime/lib): it is smaller and needs no shared library next to the
+// executable. Without it the app is built with the one the `ort` crate downloads, as any
+// other build is, and the script says so.
+//
 // The screenshots (website/src/assets/*.png) are taken from the app as this checkout builds
 // it, by tools/screenshots.sh, so the website never shows an older app than it offers. That
 // script runs on Linux only and needs sway, grim, wtype and ImageMagick: elsewhere, or
@@ -192,7 +197,11 @@ function bundleSite() {
   try {
     const app = join(staging, 'stem-separator');
     mkdirSync(app);
-    const libraries = readdirSync(release).filter((name) => /\.(so(\.[\d.]+)?|dylib|dll)$/.test(name));
+    // With the project's own ONNX Runtime there are none to take: what lies in the folder
+    // then is left from other builds.
+    const libraries = ownRuntime
+      ? []
+      : readdirSync(release).filter((name) => /\.(so(\.[\d.]+)?|dylib|dll)$/.test(name));
     for (const name of [exe, ...libraries]) {
       copyFileSync(join(release, name), join(app, name));
     }
@@ -223,8 +232,22 @@ function bundleSite() {
   }
 }
 
+// The project's own ONNX Runtime, if it was built. The variable is read by the `ort-sys`
+// crate; it is set for everything this script starts, so that the screenshot script
+// builds the same app.
+const ownRuntimeDir = join(repo, 'target/onnxruntime/lib');
+const ownRuntime = bundle && ['libonnxruntime.a', 'onnxruntime.lib'].some((f) => existsSync(join(ownRuntimeDir, f)));
+if (ownRuntime) process.env.ORT_LIB_LOCATION = ownRuntimeDir;
+
 if (!skipBuild) {
-  if (bundle) run('cargo build --release -p stem-app');
+  if (bundle) {
+    console.log(
+      ownRuntime
+        ? `building the app with the ONNX Runtime in ${ownRuntimeDir}`
+        : 'building the app with the downloaded ONNX Runtime (tools/onnxruntime/build.sh makes a smaller one)',
+    );
+    run('cargo build --release -p stem-app');
+  }
   takeScreenshots();
   run('npm ci', join(repo, 'website'));
   run('npm run build', join(repo, 'website'));

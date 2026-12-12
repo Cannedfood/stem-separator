@@ -123,6 +123,35 @@ fn load_song(store: &Store, track_id: i64, rate: u32) -> Result<Arc<Song>> {
     Ok(loader::load_song(&paths, rate)?.song)
 }
 
+/// Loads every `.onnx` file of the folders without and with the graphics card. For an
+/// ONNX Runtime that was built with only the operators the models need
+/// (`tools/onnxruntime/build.sh`): a model that needs another one fails here.
+fn load_models(folders: &[&str]) -> Result<()> {
+    let mut failed = 0;
+    for folder in folders {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(folder)?
+            .filter_map(|entry| Some(entry.ok()?.path()))
+            .filter(|path| path.extension().is_some_and(|e| e == "onnx"))
+            .collect();
+        files.sort();
+        for file in files {
+            for (gpu, device) in [(false, "CPU"), (true, "GPU")] {
+                match stem_separation::demucs::load_session_on(&file, gpu) {
+                    Ok(_) => println!("ok      {device}  {}", file.display()),
+                    Err(e) => {
+                        failed += 1;
+                        println!("FAILED  {device}  {e:#}");
+                    }
+                }
+            }
+        }
+    }
+    if failed > 0 {
+        bail!("{failed} could not be loaded");
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     stem_core::profiler::start();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -139,6 +168,7 @@ fn main() -> Result<()> {
             let seconds = rest.get(1).map(|s| s.parse()).transpose()?.unwrap_or(198.0);
             bench(&PathBuf::from(models_dir), name, device, seconds)
         }
+        ["load-models", folders @ ..] => load_models(folders),
         ["install-model", src_dir, name] => {
             let (settings, _) = open()?;
             models::install_from_dir(Path::new(src_dir), &settings.models_dir(), name)?;
@@ -417,7 +447,7 @@ fn main() -> Result<()> {
         _ => {
             eprintln!(
                 "usage:\n  stem-cli parity <models_dir> <model> [auto|cpu|gpu]\n  stem-cli bench <models_dir> <model> [auto|cpu|gpu] [seconds]\n  \
-                 stem-cli install-model <export_dir> <model>\n  \
+                 stem-cli install-model <export_dir> <model>\n  stem-cli load-models <folder>...\n  \
                  stem-cli scan <folder>\n  stem-cli list [query]\n  stem-cli separate <track_id> [model]\n  \
                  stem-cli analyze <track_id> [--overwrite[=tempo,sections,chords]]\n  stem-cli midi <track_id> <file.mid>\n  \
                  stem-cli lyrics <track_id> [language]\n  stem-cli play <track_id> [loop_start_s loop_end_s]"

@@ -62,7 +62,8 @@ rm -f "$out/lib/libonnxruntime.a"
   cd "$build/Release"
   {
     echo "create $out/lib/libonnxruntime.a"
-    find . -name '*.a' ! -name libprotoc.a ! -name libprotobuf.a | sort | sed 's/^/addlib /'
+    # Not the sources of the dependencies: some hold `.a` files for their tests.
+    find . -name '*.a' ! -path '*-src/*' ! -name libprotoc.a ! -name libprotobuf.a | sort | sed 's/^/addlib /'
     echo save
     echo end
   } | ar -M
