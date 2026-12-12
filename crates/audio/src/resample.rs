@@ -62,15 +62,32 @@ impl Resampler {
         (in_frames as f64 * self.ratio).round() as usize
     }
 
-    /// How many output frames can be rendered exactly when only the first `in_frames` input
-    /// frames are known so far.
-    pub fn ready_frames(&self, in_frames: usize) -> usize {
-        (in_frames.saturating_sub(HALF_TAPS + 1) as f64 * self.ratio).floor() as usize
+    /// The input frames `(first, end)` that the output frames `[start, start + len)` are
+    /// made of.
+    pub fn input_range(&self, start: usize, len: usize) -> (usize, usize) {
+        let step = 1.0 / self.ratio;
+        let first = (start as f64 * step).floor() as usize;
+        let last = ((start + len.max(1) - 1) as f64 * step).floor() as usize;
+        (first.saturating_sub(HALF_TAPS - 1), last + HALF_TAPS + 1)
     }
 
     /// Renders output frames `[start, start + out.len() / ch)` from `input` (interleaved, `ch`
     /// channels). Input beyond the end of the slice counts as silence.
     pub fn render(&self, input: &[f32], ch: usize, start: usize, out: &mut [f32]) {
+        self.render_at(input, 0, ch, start, out);
+    }
+
+    /// `render` from a part of the input: `input` begins at input frame `offset`. Input
+    /// outside the slice counts as silence, so the slice must hold `input_range` of what
+    /// is rendered, as far as the file goes.
+    pub fn render_at(
+        &self,
+        input: &[f32],
+        offset: usize,
+        ch: usize,
+        start: usize,
+        out: &mut [f32],
+    ) {
         let taps = HALF_TAPS * 2;
         let in_frames = input.len() / ch;
         let step = 1.0 / self.ratio;
@@ -83,7 +100,7 @@ impl Resampler {
             let a = (pf - p0 as f64) as f32;
             let row0 = &self.table[p0 * taps..(p0 + 1) * taps];
             let row1 = &self.table[(p0 + 1) * taps..(p0 + 2) * taps];
-            let first = base as isize - (HALF_TAPS as isize - 1);
+            let first = base as isize - (HALF_TAPS as isize - 1) - offset as isize;
             for t in 0..taps {
                 let idx = first + t as isize;
                 if idx < 0 || idx as usize >= in_frames {
@@ -132,32 +149,37 @@ mod tests {
         assert!(max_err < 1e-3, "max err {max_err}");
     }
 
-    /// Rendering piece by piece, as the loader does, gives exactly the one-shot result.
+    /// Rendering any part from just the input it needs, as the loader does, gives exactly
+    /// the one-shot result.
     #[test]
     fn rendering_in_pieces_matches_one_shot() {
         let input: Vec<f32> = (0..20_000)
             .map(|n| ((n * 37 % 211) as f32 / 211.0) - 0.5)
             .collect();
-        let whole = resample(AudioBuffer::new(44100, 2, input.clone()), 48000);
-        let r = Resampler::new(44100, 48000);
-        let total = r.out_frames(input.len() / 2);
-        let mut pieces = vec![0f32; total * 2];
-        let (mut done, mut known) = (0usize, 0usize);
-        while done < total {
-            known = (known + 1500).min(input.len() / 2);
-            let ready = if known == input.len() / 2 {
-                total
-            } else {
-                r.ready_frames(known).min(total)
-            };
-            r.render(
-                &input[..known * 2],
-                2,
-                done,
-                &mut pieces[done * 2..ready * 2],
-            );
-            done = ready;
+        let in_frames = input.len() / 2;
+        for rate in [48000, 22050] {
+            let whole = resample(AudioBuffer::new(44100, 2, input.clone()), rate);
+            let r = Resampler::new(44100, rate);
+            let total = r.out_frames(in_frames);
+            let mut pieces = vec![0f32; total * 2];
+            // Back to front, in pieces of uneven length.
+            let mut end = total;
+            let mut len = 700;
+            while end > 0 {
+                let start = end.saturating_sub(len);
+                let (first, last) = r.input_range(start, end - start);
+                let last = last.min(in_frames);
+                r.render_at(
+                    &input[first * 2..last * 2],
+                    first,
+                    2,
+                    start,
+                    &mut pieces[start * 2..end * 2],
+                );
+                end = start;
+                len += 333;
+            }
+            assert_eq!(pieces, whole.samples);
         }
-        assert_eq!(pieces, whole.samples);
     }
 }

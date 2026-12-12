@@ -19,7 +19,7 @@ be wrong, what is not built, and which decisions could have gone another way.
 | Processing queue | `crates/core/src/jobs.rs`; what is queued for a song: `crates/app/src/backend.rs` |
 | Song analysis: what is detected and how | `crates/analysis/src/lib.rs`, `steps.rs` and the module of each step |
 | Separation and models | `crates/separator`; exporting models: `tools/export`, `tools/fetch-models.sh` |
-| Playback, metronome | `crates/audio/src/engine.rs`; speed and pitch: `stretch.rs` next to it |
+| Playback, metronome | `crates/audio/src/engine.rs`; speed and pitch: `stretch.rs` next to it; streaming the stems from disk: `cache.rs` and `loader.rs` |
 | Disk usage, removing stems, models | `crates/app/src/storage_view.rs`; moved files: `reattach_moved` in `crates/core/src/store/songs.rs` |
 | Tempo map and grid | `crates/core/src/tempo.rs` |
 | Actions and their shortcuts (keys and MIDI), how a keystroke finds its action | `crates/app/src/actions.rs`; MIDI input: `midi.rs`; the search: `search_bar.rs`; the page: `shortcuts_view.rs` |
@@ -39,6 +39,13 @@ or by operating the app in the headless session.
   in a folder. Not tried: M4A, Opus, AIFF and WAV tags from real taggers, covers in other
   formats than JPEG and PNG (they are left out), a library of thousands of songs with
   covers.
+* **Streaming the stems from disk**: never heard. Unit tests compare what is streamed
+  with the whole file in FLAC, WAV, Ogg and MP3, at the file's rate and resampled, after
+  jumps and in a loop; in the app a 6:40 song with four stems was played muted, far into
+  the song and after a jump back, with the memory staying at about 300 MB. Not tried: a
+  slow or network disk (the song then waits, silently, until the audio is there), speed
+  and pitch on a streamed song, stems removed on Windows while their song is open (the
+  files stay open as long as a song is streamed).
 * **Metronome, count-in, speed and pitch**: never heard. The engine was rendered without a
   sound device in unit tests (clicks on the beats, the song waiting during the count-in,
   length and frequency of a tone at other speeds and pitches); how it sounds on music,
@@ -192,7 +199,7 @@ Choices where there is more than one sensible answer. All are implemented as sta
 | 3 | **GPU through ONNX Runtime's WebGPU provider, built in; device `auto`** (changed from "CPU by default, GPU as optional download") | Vendor providers (CUDA, DirectML, CoreML, MIGraphX) as optional downloads; CPU only | One code path for all vendors and nothing to download, at the price of shipping Dawn (~tens of MB) and possibly less speed than a vendor provider. On the dev machine (RX 9070 XT) a 3:18 song takes about 7 s instead of 22 s on the CPU. |
 | 4 | **Default model `htdemucs`** (4 stems) | `htdemucs_ft` (better, 4× slower), `htdemucs_6s` (guitar + piano) | Taste/quality vs. speed. |
 | 5 | **Stems stored as FLAC by default** (16-bit, at the model's 44.1 kHz); WAV, Ogg Vorbis and MP3 can be chosen in the wizard and in Settings | Another default; float WAV; Opus; a quality setting for the lossy formats (fixed at about 190 kbit/s) | FLAC loses nothing and takes about half of WAV (90 MB against 172 MB for a 4:14 song with four stems; Ogg and MP3: 22 MB). Lossy stems are a sensible choice for large libraries, but separating adds artefacts of its own and a lossy codec adds more, so it is not the default. |
-| 6 | **Stems fully decoded into RAM for playback** | Stream from disk with read-ahead ring buffers | Simple and makes looping trivial, but ~100 MB per stem per 5 min as f32 (a 10-min 6-stem song ≈ 1.3 GB). Could store i16 in RAM to halve it. |
+| 6 | **Stems streamed from disk** (since December 2026; before, fully decoded into RAM): chunks of about 1.4 s around the playhead and the loop start, at most 256 MB for all stems of the open song; a song that fits is in memory as a whole | Everything in RAM; i16 in RAM; a setting for the amount | 256 MB holds close to three minutes of four stems, so longer songs seek into audio that must be read first (a few milliseconds from a local disk, during which the song waits). A larger amount would make that rarer and use more memory; whether it should be a setting is open. |
 | 7 | **SQLite for the library listing, JSON files in each song's folder for everything about the song, TOML for settings** (since December 2026; before, the song data was in SQLite too) | One SQLite file per song folder | JSON was chosen over a per-song database because it can be read and edited with any tool and no file is held open, so a folder can be deleted while the app runs; the price is that two programs writing to one song at once are not protected from each other. |
 | 8 | **Sections stored in seconds**, snapped to the grid only while editing | Store in bars/beats so they move when the tempo map is edited | Seconds keeps sections glued to the audio while you fix the grid; musical positions are nicer once the grid is right. |
 | 9 | **Tempo/signature changes only on bar boundaries**, step changes only | Changes at any beat; tempo ramps (accel./rit.) | Much simpler maths and UI; covers most music but not rubato/live recordings. |

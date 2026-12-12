@@ -17,6 +17,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
 use crossbeam_channel::{Receiver, Sender};
 
+use crate::cache::StemCache;
 use crate::stretch::Stretcher;
 
 pub const MAX_STEMS: usize = 16;
@@ -57,57 +58,56 @@ struct CountIn {
     first: bool,
 }
 
-/// Samples that a loader may still be filling in while the audio thread already reads them.
-/// Each sample is the bit pattern of an `f32` in an atomic, so both sides stay lock-free and
-/// safe; a part that has not been loaded yet reads as silence.
-pub struct SharedSamples(Box<[AtomicU32]>);
-
-impl SharedSamples {
-    pub fn silent(len: usize) -> Self {
-        Self((0..len).map(|_| AtomicU32::new(0)).collect())
-    }
-
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    #[inline]
-    pub fn get(&self, index: usize) -> f32 {
-        f32::from_bits(self.0[index].load(Ordering::Relaxed))
-    }
-
-    /// Stores `samples` starting at `offset`; whatever does not fit is dropped.
-    pub fn write(&self, offset: usize, samples: &[f32]) {
-        for (slot, s) in self.0.iter().skip(offset).zip(samples) {
-            slot.store(s.to_bits(), Ordering::Relaxed);
-        }
-    }
-
-    pub fn to_vec(&self) -> Vec<f32> {
-        (0..self.len()).map(|i| self.get(i)).collect()
-    }
-}
-
-impl From<Vec<f32>> for SharedSamples {
-    fn from(samples: Vec<f32>) -> Self {
-        Self(
-            samples
-                .into_iter()
-                .map(|s| AtomicU32::new(s.to_bits()))
-                .collect(),
-        )
-    }
-}
-
-/// Stems of one song, all stereo interleaved, same length, at the engine's sample rate.
+/// Stems of one song, all stereo, same length, at the engine's sample rate. A stem need
+/// not be in memory as a whole (`cache.rs`): the mixer says here where it plays, and the
+/// loader keeps the audio around that place ready.
 pub struct Song {
     pub sample_rate: u32,
     pub frames: usize,
-    pub stems: Vec<SharedSamples>,
+    pub stems: Vec<StemCache>,
+    /// Where the mixer is, in frames.
+    at: AtomicU64,
+    /// The loop that is on, in frames; no loop if the end is 0.
+    loop_start: AtomicU64,
+    loop_end: AtomicU64,
+}
+
+impl Song {
+    pub fn new(sample_rate: u32, frames: usize, stems: Vec<StemCache>) -> Self {
+        Self {
+            sample_rate,
+            frames,
+            stems,
+            at: AtomicU64::new(0),
+            loop_start: AtomicU64::new(0),
+            loop_end: AtomicU64::new(0),
+        }
+    }
+
+    /// Where the song is played, and the loop it goes round in, if any: what the loader
+    /// keeps in memory follows from these.
+    pub fn playing_at(&self) -> (usize, Option<(usize, usize)>) {
+        let end = self.loop_end.load(Ordering::Relaxed) as usize;
+        let start = self.loop_start.load(Ordering::Relaxed) as usize;
+        (
+            self.at.load(Ordering::Relaxed) as usize,
+            (end > start).then_some((start, end)),
+        )
+    }
+
+    pub(crate) fn set_playing_at(&self, at: u64, looped: Option<(u64, u64)>) {
+        self.at.store(at, Ordering::Relaxed);
+        let (start, end) = looped.unwrap_or((0, 0));
+        self.loop_start.store(start, Ordering::Relaxed);
+        self.loop_end.store(end, Ordering::Relaxed);
+    }
+
+    /// Whether all stems have the frames `first..=last` in memory.
+    fn has_frames(&self, first: u64, last: u64) -> bool {
+        self.stems
+            .iter()
+            .all(|stem| stem.has_frames(first as usize, last as usize))
+    }
 }
 
 struct Shared {
@@ -286,6 +286,8 @@ impl Mixer {
             self.gains = targets;
         }
         let gains = targets;
+        // How far around the position the stretcher reads.
+        let reach = self.sample_rate as u64 / 2;
         // The mixed song at a frame position, for the stretcher: the loop goes round in
         // it, with the same fades at its ends as below.
         let mut source = |p: i64| -> [f32; 2] {
@@ -305,11 +307,11 @@ impl Mixer {
                 let from_start = (p - loop_start + 1) as f32;
                 edge = (to_end / fade).min(from_start / fade).min(1.0);
             }
-            let idx = p as usize * 2;
             let (mut l, mut r) = (0f32, 0f32);
             for (stem, gain) in song.stems.iter().zip(gains).take(n_stems) {
-                l += stem.get(idx) * gain;
-                r += stem.get(idx + 1) * gain;
+                let [sl, sr] = stem.frame(p as usize).unwrap_or([0.0; 2]);
+                l += sl * gain;
+                r += sr * gain;
             }
             [l * edge, r * edge]
         };
@@ -364,6 +366,22 @@ impl Mixer {
                     self.stretch.reset(self.pos);
                 }
             }
+            // Audio that is not in memory yet (just after a jump, or a slow disk): the song
+            // waits for it and then fades in, instead of playing a hole.
+            let (first, last) = if stretching {
+                (self.pos.saturating_sub(reach), self.pos + reach)
+            } else {
+                (self.pos, self.pos)
+            };
+            if self.pos < frames
+                && !(song.has_frames(first, last)
+                    && (!(stretching && looping)
+                        || song.has_frames(loop_start, loop_start + reach)))
+            {
+                self.master = 0.0;
+                frame.fill(0.0);
+                continue;
+            }
             let (mut l, mut r) = (0f32, 0f32);
             if stretching {
                 let looped = looping.then_some((loop_start, loop_end));
@@ -387,13 +405,12 @@ impl Mixer {
                     let from_start = (self.pos - loop_start + 1) as f32;
                     edge = (to_end / fade).min(from_start / fade).min(1.0);
                 }
-                let idx = self.pos as usize * 2;
                 for i in 0..n_stems {
                     self.gains[i] += (targets[i] - self.gains[i]) * gain_coef;
                     let g = self.gains[i];
-                    let s = &song.stems[i];
-                    l += s.get(idx) * g;
-                    r += s.get(idx + 1) * g;
+                    let [sl, sr] = song.stems[i].frame(self.pos as usize).unwrap_or([0.0; 2]);
+                    l += sl * g;
+                    r += sr * g;
                 }
                 let m = self.master * edge;
                 l *= m;
@@ -420,6 +437,7 @@ impl Mixer {
             }
         }
         self.shared.position.store(self.pos, Ordering::Relaxed);
+        song.set_playing_at(self.pos, looping.then_some((loop_start, loop_end)));
     }
 }
 
@@ -717,11 +735,7 @@ mod tests {
     fn song(frames: usize) -> Arc<Song> {
         let ramp: Vec<f32> = (0..frames).flat_map(|i| [i as f32, i as f32]).collect();
         let ones = vec![1000.0f32; frames * 2];
-        Arc::new(Song {
-            sample_rate: SR,
-            frames,
-            stems: vec![ramp.into(), ones.into()],
-        })
+        Arc::new(Song::new(SR, frames, vec![ramp.into(), ones.into()]))
     }
 
     fn render(mixer: &mut Mixer, frames: usize) -> Vec<f32> {
@@ -771,13 +785,8 @@ mod tests {
 
     #[test]
     fn the_metronome_clicks_on_the_beats_and_counts_in() {
-        let silent = |frames: usize| {
-            Arc::new(Song {
-                sample_rate: SR,
-                frames,
-                stems: vec![vec![0f32; frames * 2].into()],
-            })
-        };
+        let silent =
+            |frames: usize| Arc::new(Song::new(SR, frames, vec![vec![0f32; frames * 2].into()]));
         let loud = |out: &[f32]| out.iter().any(|s| s.abs() > 0.01);
         let (t, mut m, _trash) = Transport::new(SR);
         t.load(Some(silent(1000)));
@@ -838,11 +847,7 @@ mod tests {
                 [s, s]
             })
             .collect();
-        let song = Arc::new(Song {
-            sample_rate: sr,
-            frames,
-            stems: vec![tone.into()],
-        });
+        let song = Arc::new(Song::new(sr, frames, vec![tone.into()]));
         let frequency = |out: &[f32]| {
             let ups = out.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
             ups as f64 * sr as f64 / out.len() as f64
@@ -881,6 +886,41 @@ mod tests {
         render(&mut m, sr as usize);
         assert!(!t.is_playing(), "the end of the song stops playback");
         assert_eq!(t.position_s(), 0.0);
+    }
+
+    #[test]
+    fn the_song_waits_for_audio_that_is_not_in_memory() {
+        use crate::cache::CHUNK_FRAMES;
+        let frames = CHUNK_FRAMES * 3;
+        let chunk = |n: usize| -> Vec<f32> {
+            (0..CHUNK_FRAMES)
+                .flat_map(|i| [(n * CHUNK_FRAMES + i) as f32; 2])
+                .collect()
+        };
+        let stem = StemCache::new(frames, 2);
+        stem.put(0, 0, &chunk(0));
+        let song = Arc::new(Song::new(SR, frames, vec![stem]));
+        let (t, mut m, _trash) = Transport::new(SR);
+        t.load(Some(song.clone()));
+        t.play();
+        let out = render(&mut m, CHUNK_FRAMES + 500);
+        assert_eq!(out[CHUNK_FRAMES - 1], (CHUNK_FRAMES - 1) as f32);
+        // The second chunk is not there: silence, and the song stays where it is.
+        assert!(out[CHUNK_FRAMES..].iter().all(|s| *s == 0.0));
+        assert_eq!(t.position_s(), CHUNK_FRAMES as f64 / SR as f64);
+        assert!(t.is_playing());
+        // The loader is told where the song is.
+        assert_eq!(song.playing_at(), (CHUNK_FRAMES, None));
+        // Once it is there, the song goes on from the frame it waited at.
+        song.stems[0].put(1, 1, &chunk(1));
+        let out = render(&mut m, 100);
+        assert_eq!(out[50], (CHUNK_FRAMES + 50) as f32);
+        // A jump to what is not loaded waits as well, and a loop is passed on.
+        t.set_loop(Some((140.0, 150.0)));
+        t.seek(140.0);
+        let out = render(&mut m, 100);
+        assert!(out.iter().all(|s| *s == 0.0));
+        assert_eq!(song.playing_at(), (140_000, Some((140_000, 150_000))));
     }
 
     #[test]

@@ -5,9 +5,10 @@ use anyhow::{Context, Result, anyhow};
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::errors::Error;
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::{FormatOptions, TrackType};
+use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
+use symphonia::core::units::Timestamp;
 
 use crate::AudioBuffer;
 
@@ -27,6 +28,8 @@ pub struct Decoder {
     pub channels: usize,
     /// Length in frames, when the container states it.
     pub total_frames: Option<u64>,
+    /// Which frame of the file the samples of the last `next_chunk` began at.
+    pub chunk_frame: u64,
     decoded_any: bool,
 }
 
@@ -65,11 +68,29 @@ impl Decoder {
             format,
             decoder,
             scratch: Vec::new(),
+            chunk_frame: 0,
             decoded_any: false,
         })
     }
 
+    /// Moves to a packet at or before `frame`: the next chunks start there (see
+    /// `chunk_frame`) and lead up to it. Fails for a file that cannot be sought in.
+    pub fn seek(&mut self, frame: u64) -> Result<()> {
+        self.format
+            .seek(
+                SeekMode::Accurate,
+                SeekTo::Timestamp {
+                    ts: Timestamp::new(frame as i64),
+                    track_id: self.track_id,
+                },
+            )
+            .map_err(|e| anyhow!("seek error: {e}"))?;
+        self.decoder.reset();
+        Ok(())
+    }
+
     /// Appends the next packet's interleaved samples to `out`. `Ok(false)` at the end of the file.
+    /// A packet may hold no samples (the first one after a seek in some formats).
     pub fn next_chunk(&mut self, out: &mut Vec<f32>) -> Result<bool> {
         loop {
             let packet = match self.format.next_packet() {
@@ -86,6 +107,9 @@ impl Decoder {
             }
             match self.decoder.decode(&packet) {
                 Ok(buf) => {
+                    // Frames the encoder added in front are cut off by the decoder.
+                    self.chunk_frame =
+                        (packet.pts.get() + packet.trim_start.get() as i64).max(0) as u64;
                     self.sample_rate = buf.spec().rate();
                     self.channels = buf.spec().channels().count();
                     self.scratch.resize(buf.samples_interleaved(), 0.0);
