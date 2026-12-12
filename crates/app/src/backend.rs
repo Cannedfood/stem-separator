@@ -90,6 +90,7 @@ impl Backend {
             }
         };
         transport.set_click(settings.audio.metronome);
+        transport.set_click_volume(settings.audio.click_volume() as f64 / 100.0);
         Ok(Self {
             settings_path,
             settings: RefCell::new(settings),

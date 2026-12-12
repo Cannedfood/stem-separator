@@ -88,8 +88,31 @@ pub struct AudioSettings {
     pub output_device: String,
     /// The metronome clicks on the beats of the tempo map while a song plays.
     pub metronome: bool,
-    /// Playback starts after one bar of clicks.
+    /// How loud the metronome is, in percent ([`METRONOME_VOLUME`]).
+    pub metronome_volume: u32,
+    /// Playback starts after a count-in of clicks.
     pub count_in: bool,
+    /// How many bars are counted in ([`COUNT_IN_BARS`]).
+    pub count_in_bars: u32,
+}
+
+/// The range of [`AudioSettings::metronome_volume`], and of
+/// [`AudioSettings::count_in_bars`].
+pub const METRONOME_VOLUME: std::ops::RangeInclusive<u32> = 10..=100;
+pub const COUNT_IN_BARS: std::ops::RangeInclusive<u32> = 1..=4;
+
+impl AudioSettings {
+    /// The volume of the metronome, within its range whatever the file says.
+    pub fn click_volume(&self) -> u32 {
+        self.metronome_volume
+            .clamp(*METRONOME_VOLUME.start(), *METRONOME_VOLUME.end())
+    }
+
+    /// The bars to count in, within their range whatever the file says.
+    pub fn bars_counted_in(&self) -> u32 {
+        self.count_in_bars
+            .clamp(*COUNT_IN_BARS.start(), *COUNT_IN_BARS.end())
+    }
 }
 
 impl Default for Settings {
@@ -128,7 +151,9 @@ impl Default for AudioSettings {
         Self {
             output_device: "default".into(),
             metronome: false,
+            metronome_volume: 70,
             count_in: false,
+            count_in_bars: 1,
         }
     }
 }
@@ -221,6 +246,20 @@ mod tests {
         let partial = Settings::load(&path).unwrap();
         assert_eq!(partial.data_dir, PathBuf::from("/x"));
         assert_eq!(partial.separation.default_model, "htdemucs");
+        assert_eq!(partial.audio.metronome_volume, 70);
+        assert_eq!(partial.audio.count_in_bars, 1);
+        // Numbers out of range in the file are brought into it.
+        std::fs::write(
+            &path,
+            "[audio]\nmetronome_volume = 400\ncount_in_bars = 0\n",
+        )
+        .unwrap();
+        let odd = Settings::load(&path).unwrap();
+        assert_eq!(
+            (odd.audio.click_volume(), odd.audio.bars_counted_in()),
+            (100, 1)
+        );
+        std::fs::write(&path, "data_dir = \"/x\"\n").unwrap();
         assert_eq!(
             partial.separation.models_base_url.as_deref(),
             Some(DEFAULT_MODELS_URL)

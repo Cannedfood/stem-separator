@@ -3,7 +3,8 @@
 //! ```text
 //! <stems dir>/<Artist - Title>/
 //!     song.json                 which music file this is; tempo map, sections, chords, key,
-//!                               loudness, key changes, where each stem plays, check findings
+//!                               loudness, key changes, where each stem plays, check findings,
+//!                               the speed and pitch the song is practised at
 //!     beats.json                the detected beats
 //!     notes.json                the detected notes and drum hits of each stem
 //!     lyrics.json               the transcribed words
@@ -85,6 +86,32 @@ impl TempoFile {
     }
 }
 
+/// How the song is played for practising. Absent from the file while it is played as
+/// recorded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Practice {
+    /// Playback speed in percent of the recorded one.
+    pub speed_percent: i32,
+    /// By how many semitones the song is played higher (or, negative, lower).
+    pub pitch_semitones: i32,
+}
+
+impl Default for Practice {
+    fn default() -> Self {
+        Self {
+            speed_percent: 100,
+            pitch_semitones: 0,
+        }
+    }
+}
+
+impl Practice {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// `song.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -102,6 +129,8 @@ pub struct SongFile {
     pub key_changes: Vec<KeyChange>,
     pub stem_activity: Vec<StemActivity>,
     pub checks: Vec<Check>,
+    #[serde(skip_serializing_if = "Practice::is_default")]
+    pub practice: Practice,
     /// What another program, or a later version of this one, put into the file.
     #[serde(flatten)]
     pub other: serde_json::Map<String, Value>,
@@ -119,6 +148,7 @@ impl Default for SongFile {
             key_changes: Vec::new(),
             stem_activity: Vec::new(),
             checks: Vec::new(),
+            practice: Practice::default(),
             other: serde_json::Map::new(),
         }
     }

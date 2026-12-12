@@ -48,9 +48,18 @@ or by operating the app in the headless session.
   files stay open as long as a song is streamed).
 * **Metronome, count-in, speed and pitch**: never heard. The engine was rendered without a
   sound device in unit tests (clicks on the beats, the song waiting during the count-in,
-  length and frequency of a tone at other speeds and pitches); how it sounds on music,
-  drums above all, is not judged. The buttons and K, Shift+K, comma and Shift+Up were
-  tried without playing.
+  the accent on each bar of a count-in of several, the click's overtones, level and
+  volume, length and frequency of a tone at other speeds and pitches); how it sounds on
+  music, drums above all, is not judged, nor whether the click (a square wave since
+  2026-12-12) is heard over a dense mix at its default volume. The buttons and K,
+  Shift+K, comma, Shift+Up and Alt+Up were tried without playing; a count-in of three
+  bars was run with the click at its quietest and the stems muted (the song waited, then
+  played).
+* **Chords and key at another pitch**: tried on the demo song only (D minor, triads, no
+  key change): the names at +2 and −1, renaming a chord while the pitch is changed, speed
+  and pitch after opening another song and after a restart. Not tried: a song with key
+  changes, a song without a detected key, chords with a bass note or typed by hand in
+  another spelling.
 * **Storage dialog**: a download that fails, a library of thousands of song folders.
 * **Markers**: creating a section by dragging on the lane, editing the BPM, Shift to switch
   the snap off while dragging (Shift with a click that sets the playhead was tried).
@@ -98,6 +107,12 @@ windows) softens drum attacks when slowed down, and is not made for more than th
 so a change of a volume slider is heard that much later. A music file is recognised after
 a move only if its song has a folder (was separated or edited), since only those are
 fingerprinted; files changed by a tagger in between are not recognised.
+With a pitch change, chords are named for the key that sounds (sharps or flats as that key
+has them); the notes lane and the exported MIDI file stay at the recorded pitch, and a
+chord label that only looks like a chord ("Am I wrong") is moved too. The transport bar
+does not give way when the window is narrow: with the library shown, the metronome and the
+count-in on and a speed or pitch change, its last button is cut off at a width of 1400
+pixels.
 
 ## Not built
 
@@ -114,23 +129,20 @@ Roughly by value; the first group is what the app feels incomplete without.
 5. **Settings, remaining** — moving existing data when a folder changes, re-running the
    wizard.
 6. **Original mix track** — show the unseparated song as an extra (muted) track for A/B.
-7. **Practice, remaining** — speed and pitch remembered per song, a volume for the
-   metronome, a count-in of more than one bar, transposing the shown chords and key with
-   the pitch.
-8. **Per-track pan and a master meter/limiter** — summed stems can clip when boosted.
-9. **Shortcuts and search, remaining** — MIDI controllers as values (a knob or expression
+7. **Per-track pan and a master meter/limiter** — summed stems can clip when boosted.
+8. **Shortcuts and search, remaining** — MIDI controllers as values (a knob or expression
    pedal for volume or speed) and telling devices or channels apart; shortcuts of two
    keys in a row; actions with a choice in the search ("separate with htdemucs_ft",
    "show the stems of …", "export"); the search finding sections, chords and lyrics of
    the open song.
-10. **Snap settings and keyboard navigation** — a snap that stays off, or a step chosen
-    by hand instead of by the zoom; nudge selection, loop next/previous section. Jumping
-    by bar, grid position, section and chord is built (the arrow keys do one of them, as
-    set under Keyboard in the settings); not checked: jumps while the song plays, and
-    chords (the test song has none).
-11. **Section names and colours** — presets for naming sections by hand; the detected names
+9. **Snap settings and keyboard navigation** — a snap that stays off, or a step chosen
+   by hand instead of by the zoom; nudge selection, loop next/previous section. Jumping
+   by bar, grid position, section and chord is built (the arrow keys do one of them, as
+   set under Keyboard in the settings); not checked: jumps while the song plays, and
+   chords (the test song has none).
+10. **Section names and colours** — presets for naming sections by hand; the detected names
     are guesses.
-12. **More analysis and ways to read it**:
+11. **More analysis and ways to read it**:
     * **Tabs and notation.** The notes are shown as a piano roll, which is not what a
       bassist or a singer reads. Add tablature for bass (and guitar: string and fret chosen
       for playability, tuning as a setting) and regular notation (staff with clef, key
@@ -145,26 +157,26 @@ Roughly by value; the first group is what the app feels incomplete without.
       first; triads alone hide most of what makes a progression recognisable.
     * Editing notes, lyrics and key markers by hand; a manual edit survives a new run.
     * Better drum hits, word times and the rest of "Candidates for further analysis" below.
-13. **GPU, remaining**:
+12. **GPU, remaining**:
     * picking the adapter on machines with several GPUs (Dawn chooses; it took the discrete
       card here);
     * falling back to the CPU when the GPU fails in the middle of a song (out of memory,
       device lost) — today that fails the job;
     * a benchmark hint in the wizard ("~40 s per song on this machine");
     * vendor providers (CUDA/TensorRT, MIGraphX) if WebGPU turns out too slow somewhere.
-14. **Packaging** — Linux package (AppImage or Flatpak) including the ONNX Runtime and Dawn
+13. **Packaging** — Linux package (AppImage or Flatpak) including the ONNX Runtime and Dawn
     libraries; `libwebgpu_dawn.so` must ship next to the executable
     (the build puts it in `target/`, binaries look in their own directory via rpath).
-15. **Windows and macOS** — build and run there, signing/notarisation, auto-update.
+14. **Windows and macOS** — build and run there, signing/notarisation, auto-update.
     Prepared but untested: library search path for the GPU provider on macOS
     (`.cargo/config.toml`; Windows needs none), shortcuts use Cmd on macOS, the window is
     only see-through on Linux, no console window on Windows release builds. Known gaps:
     ONNX Runtime ships a GPU-capable prebuilt only for x64 Windows, x64 Linux and Apple
     Silicon (Intel Macs and ARM Windows would run on the CPU, if the build finds a binary
     at all); Alt+1–9 for solo may type characters on macOS keyboards.
-16. **Licences/attribution screen** — the app is GPL-3.0-or-later; credit Demucs (MIT), Beat
+15. **Licences/attribution screen** — the app is GPL-3.0-or-later; credit Demucs (MIT), Beat
     This! (MIT), the model weights, ONNX Runtime and the other dependencies.
-17. **Other separation models** (e.g. MDX / Roformer families, DrumSep).
+16. **Other separation models** (e.g. MDX / Roformer families, DrumSep).
 
 ## Candidates for further analysis
 

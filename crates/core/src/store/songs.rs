@@ -18,7 +18,7 @@ use anyhow::{Result, anyhow, bail};
 use serde::Deserialize;
 
 use super::song_files::{
-    self, BEATS_FILE, BeatsFile, FORMAT, LYRICS_FILE, LyricsFile, NOTES_FILE, NotesFile,
+    self, BEATS_FILE, BeatsFile, FORMAT, LYRICS_FILE, LyricsFile, NOTES_FILE, NotesFile, Practice,
     SEPARATION_FILE, SONG_FILE, SeparationFile, SongFile, Source, StemFile, TempoFile,
 };
 use super::{
@@ -997,6 +997,28 @@ impl Store {
     #[profiling::function]
     pub fn has_tempo_map(&self, track_id: i64) -> Result<bool> {
         Ok(self.song(track_id)?.is_some_and(|s| s.tempo.is_some()))
+    }
+
+    // ---- practice -------------------------------------------------------------------------
+
+    /// The speed and pitch the song was last played at; as recorded for a song that was
+    /// never played otherwise.
+    #[profiling::function]
+    pub fn practice(&self, track_id: i64) -> Result<Practice> {
+        Ok(self.song(track_id)?.map(|s| s.practice).unwrap_or_default())
+    }
+
+    /// Remembers the speed and pitch the user plays the song at. A song without a folder
+    /// gets one only for something other than the recorded speed and pitch.
+    #[profiling::function]
+    pub fn save_practice(&self, track_id: i64, practice: Practice) -> Result<()> {
+        if practice == Practice::default() && self.song_folder(track_id)?.is_none() {
+            return Ok(());
+        }
+        self.edit_song(track_id, Mode::Create, |song| {
+            song.practice = practice;
+            Ok(())
+        })
     }
 
     // ---- sections -------------------------------------------------------------------------

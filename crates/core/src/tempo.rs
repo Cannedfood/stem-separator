@@ -72,6 +72,17 @@ impl Segment {
     }
 }
 
+/// The clicks before playback starts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CountIn {
+    /// How many clicks.
+    pub beats: u32,
+    /// The first of every this many is the first beat of a bar.
+    pub beats_per_bar: u32,
+    /// Seconds from one click to the next, at the recorded speed.
+    pub beat_s: f64,
+}
+
 /// A musical position.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Position {
@@ -348,6 +359,18 @@ impl TempoMap {
         self.time_of(pos)
     }
 
+    /// The clicks that count in playback from `start_s`: `bars` bars in the tempo and time
+    /// signature of the bar playback starts in.
+    pub fn count_in(&self, start_s: f64, bars: u32) -> CountIn {
+        let bar = self.position_at(start_s).bar;
+        let signature = self.signature_at_bar(bar);
+        CountIn {
+            beats: signature.numerator * bars,
+            beats_per_bar: signature.numerator,
+            beat_s: 60.0 / self.tempo_at_bar(bar) * 4.0 / signature.denominator as f64,
+        }
+    }
+
     /// The beats in `[t0, t1)` in order: `(seconds, whether it is the first beat of its bar)`.
     pub fn beats(&self, t0: f64, t1: f64) -> Vec<(f64, bool)> {
         let mut pos = self.position_at(t0);
@@ -499,6 +522,32 @@ mod tests {
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn a_count_in_of_several_bars_in_the_tempo_where_playback_starts() {
+        // Bar 1 starts at 1 s; 120 BPM in 3/4, from bar 3 on 60 BPM in 6/8.
+        let mut m = TempoMap::new(1.0, 120.0, 3, 4);
+        m.set_tempo(2, 60.0);
+        m.set_signature(2, 6, 8);
+        let one = m.count_in(1.2, 1);
+        assert_eq!((one.beats, one.beats_per_bar), (3, 3));
+        assert!(close(one.beat_s, 0.5));
+        let two = m.count_in(1.2, 2);
+        assert_eq!((two.beats, two.beats_per_bar), (6, 3));
+        assert!(close(two.beat_s, 0.5));
+        // Four bars last four times as long as one.
+        let four = m.count_in(3.9, 4);
+        assert!(close(
+            four.beats as f64 * four.beat_s,
+            4.0 * one.beats as f64 * one.beat_s
+        ));
+        // In the later part: eighth notes, six to the bar, half as long as a quarter.
+        let later = m.count_in(4.0, 3);
+        assert_eq!((later.beats, later.beats_per_bar), (18, 6));
+        assert!(close(later.beat_s, 0.5));
+        // Before bar 1 the grid runs on backwards.
+        assert_eq!(m.count_in(0.0, 2).beats, 6);
     }
 
     #[test]

@@ -1373,6 +1373,57 @@ mod tests {
     }
 
     #[test]
+    fn speed_and_pitch_are_remembered_per_song() {
+        use song_files::Practice;
+        let dir = std::env::temp_dir().join(format!("stem-practice-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let (db, stems) = (dir.join("library.db"), dir.join("stems"));
+        let slow = Practice {
+            speed_percent: 70,
+            pitch_semitones: -2,
+        };
+        let (a, b) = {
+            let s = Store::open(&db, &stems).unwrap();
+            let a = s.upsert_track(&track("/m/a.mp3", "Song A", "X")).unwrap();
+            let b = s.upsert_track(&track("/m/b.mp3", "Song B", "X")).unwrap();
+            // Never played otherwise: as recorded, and that alone makes no folder.
+            assert_eq!(s.practice(a).unwrap(), Practice::default());
+            s.save_practice(a, Practice::default()).unwrap();
+            assert_eq!(s.song_folder(a).unwrap(), None);
+            s.save_practice(a, slow).unwrap();
+            assert_eq!(s.practice(a).unwrap(), slow);
+            // Each song has its own.
+            assert_eq!(s.practice(b).unwrap(), Practice::default());
+            (a, b)
+        };
+        // After a restart of the app.
+        let s = Store::open(&db, &stems).unwrap();
+        assert_eq!(s.practice(a).unwrap(), slow);
+        assert_eq!(s.practice(b).unwrap(), Practice::default());
+        // It is in the song's file, next to what else is known of the song, and leaves
+        // that alone.
+        let file = s
+            .song_folder(a)
+            .unwrap()
+            .unwrap()
+            .join(song_files::SONG_FILE);
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(json["practice"]["speed_percent"], 70);
+        assert_eq!(json["practice"]["pitch_semitones"], -2);
+        s.put_chord(a, None, 0.0, 1.0, "C").unwrap();
+        assert_eq!(s.practice(a).unwrap(), slow);
+        // Back to the recorded speed and pitch: nothing is left in the file.
+        s.save_practice(a, Practice::default()).unwrap();
+        assert_eq!(s.practice(a).unwrap(), Practice::default());
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("practice"));
+        assert_eq!(s.chords(a).unwrap().len(), 1);
+        drop(s);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn saving_chords_replaces_all_of_them_whoever_made_them() {
         let (s, id) = one_song();
         s.create_song_folder(id).unwrap();

@@ -73,6 +73,10 @@ pub enum ActionId {
     ClearSelection,
     ToggleClick,
     ToggleCountIn,
+    ClickQuieter,
+    ClickLouder,
+    CountInShorter,
+    CountInLonger,
     Slower,
     Faster,
     ResetSpeed,
@@ -366,7 +370,42 @@ fn build() -> Vec<ActionInfo> {
         Main,
         &["shift-k"],
     )
-    .explain("Playback starts after one bar of clicks.");
+    .explain("Playback starts after one or more bars of clicks.");
+    list.add(
+        ClickQuieter,
+        "metronome-quieter",
+        "Metronome quieter",
+        g,
+        Main,
+        &["alt-down"],
+    )
+    .explain("By 10 percent.");
+    list.add(
+        ClickLouder,
+        "metronome-louder",
+        "Metronome louder",
+        g,
+        Main,
+        &["alt-up"],
+    )
+    .explain("By 10 percent.");
+    list.add(
+        CountInShorter,
+        "count-in-shorter",
+        "Count in a bar less",
+        g,
+        Main,
+        &[],
+    );
+    list.add(
+        CountInLonger,
+        "count-in-longer",
+        "Count in a bar more",
+        g,
+        Main,
+        &[],
+    )
+    .explain("Up to four bars.");
     list.add(Slower, "slower", "Play slower", g, Main, &[","])
         .explain("By 5 percent. The pitch stays the same.");
     list.add(Faster, "faster", "Play faster", g, Main, &["."])

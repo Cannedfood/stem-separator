@@ -23,11 +23,13 @@ use stem_audio::loader;
 use stem_audio::peaks::Peaks;
 use stem_core::jobs::{JobStatus, format_eta};
 use stem_core::stem_layout;
+use stem_core::store::song_files::Practice;
 use stem_core::store::{
     Analysis, Check, Chord, DRUM_HAT, DRUM_KICK, DRUM_SNARE, KeyChange, NO_CHORD, Section, Track,
     Word,
 };
 use stem_core::tempo::{GridKind, GridLevel, GridLine, Position, TempoMap};
+use stem_core::{harmony, settings};
 use stem_separation::models::CATALOG;
 
 use crate::actions::{ActionId, Step, tip};
@@ -40,6 +42,8 @@ const SPEED_RANGE: std::ops::RangeInclusive<i32> = 50..=150;
 const SPEED_STEP: i32 = 5;
 /// How far a song can be moved up or down, in semitones.
 const PITCH_RANGE: std::ops::RangeInclusive<i32> = -12..=12;
+/// The size of a step of the metronome's volume, in percent.
+const CLICK_VOLUME_STEP: i32 = 10;
 
 impl DawView {
     /// Does one of the song view's actions (see `actions.rs`); others are ignored.
@@ -79,6 +83,10 @@ impl DawView {
             ActionId::ToggleLyrics => self.toggle_lyrics(cx),
             ActionId::ToggleClick => self.toggle_click(cx),
             ActionId::ToggleCountIn => self.toggle_count_in(cx),
+            ActionId::ClickQuieter => self.step_click_volume(-1, cx),
+            ActionId::ClickLouder => self.step_click_volume(1, cx),
+            ActionId::CountInShorter => self.step_count_in_bars(-1, cx),
+            ActionId::CountInLonger => self.step_count_in_bars(1, cx),
             ActionId::Slower => self.set_speed(self.speed_percent - SPEED_STEP, cx),
             ActionId::Faster => self.set_speed(self.speed_percent + SPEED_STEP, cx),
             ActionId::PitchDown => self.set_pitch(self.pitch_semitones - 1, cx),
@@ -641,7 +649,7 @@ pub struct DawView {
     /// The model whose "Delete" in the analysis dialog was clicked once.
     confirm_delete: Option<String>,
     /// Playback speed in percent of the recorded one, and the pitch change in semitones.
-    /// Both go back to normal when another song is opened.
+    /// Each song has its own, kept in its folder (`Store::save_practice`).
     speed_percent: i32,
     pitch_semitones: i32,
     /// Where speed, pitch and the playhead (as time, and as bar and beat) are shown and
@@ -650,8 +658,11 @@ pub struct DawView {
     pitch_input: Entity<InputState>,
     time_input: Entity<InputState>,
     bar_input: Entity<InputState>,
+    /// The same for the volume of the metronome and the bars of the count-in.
+    click_volume_input: Entity<InputState>,
+    count_in_input: Entity<InputState>,
     /// The lyrics lane was asked for while the song has no lyrics: it offers to make them.
-    /// Which of the four fields above had the keyboard when they were last filled.
+    /// Which of the six fields above had the keyboard when they were last filled.
     typing_in: Option<usize>,
     lyrics_prompt: bool,
     /// The tempo map and song length the metronome was last given the beats of.
@@ -680,6 +691,7 @@ impl DawView {
         };
         let (speed_input, pitch_input, time_input, bar_input) =
             (free(cx), free(cx), free(cx), free(cx));
+        let (click_volume_input, count_in_input) = (free(cx), free(cx));
         // Enter and leaving the field save what was typed; Enter also gives the keyboard back
         // to the song shortcuts.
         let mut subs = Vec::new();
@@ -709,11 +721,13 @@ impl DawView {
         // which `fill_inputs` sees; not for the playhead: leaving the field must not send a
         // playing song back to where it was when the field was clicked.
         type Typed = fn(&mut DawView, &str, &mut Context<DawView>);
-        let typed: [(&Entity<InputState>, Typed); 4] = [
+        let typed: [(&Entity<InputState>, Typed); 6] = [
             (&speed_input, Self::speed_typed),
             (&pitch_input, Self::pitch_typed),
             (&time_input, Self::time_typed),
             (&bar_input, Self::bar_typed),
+            (&click_volume_input, Self::click_volume_typed),
+            (&count_in_input, Self::count_in_typed),
         ];
         for (input, commit) in typed {
             subs.push(cx.subscribe_in(
@@ -775,6 +789,8 @@ impl DawView {
             pitch_semitones: 0,
             speed_input,
             pitch_input,
+            click_volume_input,
+            count_in_input,
             time_input,
             bar_input,
             typing_in: None,
@@ -806,9 +822,15 @@ impl DawView {
     pub fn open_track(&mut self, track_id: i64, window: &mut Window, cx: &mut Context<Self>) {
         self.reload_on_done = false;
         if self.track.as_ref().map(|t| t.id) != Some(track_id) {
-            // What suited the last song (its key, how hard it was) says nothing about this one.
-            self.speed_percent = 100;
-            self.pitch_semitones = 0;
+            // What suited the last song (its key, how hard it was) says nothing about this
+            // one: each is played the way it was left.
+            let practice = self.backend.store.practice(track_id).unwrap_or_default();
+            self.speed_percent = practice
+                .speed_percent
+                .clamp(*SPEED_RANGE.start(), *SPEED_RANGE.end());
+            self.pitch_semitones = practice
+                .pitch_semitones
+                .clamp(*PITCH_RANGE.start(), *PITCH_RANGE.end());
             self.apply_speed_and_pitch();
         }
         self.open(track_id, None, window, cx);
@@ -1132,18 +1154,47 @@ impl DawView {
         }
     }
 
-    /// The key at a time: the stretch it falls into, or the key of the whole song. A weak
-    /// song key is shown as a guess.
-    fn key_at(&self, time_s: f64) -> Option<String> {
+    /// The key of the recording at a time, as it is stored: that of the stretch the time
+    /// falls into, or the key of the whole song. The second value says that it is a guess.
+    fn recorded_key_at(&self, time_s: f64) -> Option<(&str, bool)> {
         if let Some(k) = self.key_changes.iter().rev().find(|k| k.start_s <= time_s) {
-            return Some(k.key.clone());
+            return Some((&k.key, false));
         }
         let a = self.analysis.as_ref().filter(|a| !a.key.is_empty())?;
-        Some(if a.key_confidence < 0.1 {
-            format!("{}?", a.key)
-        } else {
-            a.key.clone()
-        })
+        Some((&a.key, a.key_confidence < 0.1))
+    }
+
+    /// The key at a time, as it sounds at the pitch the song is played at. A weak song key
+    /// is shown as a guess.
+    fn key_at(&self, time_s: f64) -> Option<String> {
+        let (key, guess) = self.recorded_key_at(time_s)?;
+        let key = self.sounding_key(key);
+        Some(if guess { format!("{key}?") } else { key })
+    }
+
+    /// A key of the recording as it sounds at the pitch the song is played at.
+    fn sounding_key(&self, key: &str) -> String {
+        harmony::transpose_key(key, self.pitch_semitones)
+    }
+
+    /// The name of a chord as it sounds at the pitch the song is played at, written for
+    /// the key that sounds there. At the recorded pitch it is the label as it is stored.
+    fn sounding_chord(&self, chord: &Chord) -> String {
+        let key = self
+            .parsed_key_at(chord.start_s)
+            .map(|key| key.transposed(self.pitch_semitones));
+        harmony::transpose_chord(&chord.label, self.pitch_semitones, key)
+    }
+
+    /// The other way: the chord of the recording at `time_s` for the name of the chord
+    /// that sounds there, written for the key of the recording.
+    fn recorded_chord(&self, sounding: &str, time_s: f64) -> String {
+        harmony::transpose_chord(sounding, -self.pitch_semitones, self.parsed_key_at(time_s))
+    }
+
+    fn parsed_key_at(&self, time_s: f64) -> Option<harmony::Key> {
+        let (key, _) = self.recorded_key_at(time_s)?;
+        harmony::Key::parse(key)
     }
 
     fn save_stem_view(&self, i: usize) {
@@ -2596,18 +2647,18 @@ impl DawView {
         if t.is_playing() {
             t.pause()
         } else if self.backend.settings.borrow().audio.count_in {
-            // One bar of clicks, in the tempo and time signature where playback starts.
+            // Bars of clicks, in the tempo and time signature where playback starts.
             let start = match self.selection {
                 Some((a, b)) if t.position_s() < a || t.position_s() >= b => a,
                 _ => t.position_s(),
             };
-            let bar = self.tempo.position_at(start).bar;
-            let signature = self.tempo.signature_at_bar(bar);
-            let beat_s = 60.0 / self.tempo.tempo_at_bar(bar) * 4.0 / signature.denominator as f64;
+            let bars = self.backend.settings.borrow().audio.bars_counted_in();
+            let count = self.tempo.count_in(start, bars);
             // Counted in at the speed the song will play at.
             t.play_with_count_in(
-                signature.numerator,
-                beat_s * 100.0 / self.speed_percent as f64,
+                count.beats,
+                count.beats_per_bar,
+                count.beat_s * 100.0 / self.speed_percent as f64,
             );
         } else {
             t.play()
@@ -2624,16 +2675,46 @@ impl DawView {
 
     /// Playback speed in percent; the pitch stays.
     fn set_speed(&mut self, percent: i32, cx: &mut Context<Self>) {
-        self.speed_percent = percent.clamp(*SPEED_RANGE.start(), *SPEED_RANGE.end());
-        self.apply_speed_and_pitch();
-        cx.notify();
+        self.set_speed_and_pitch(percent, self.pitch_semitones, cx);
     }
 
     /// Moves the song up or down by semitones; the speed stays.
     fn set_pitch(&mut self, semitones: i32, cx: &mut Context<Self>) {
+        self.set_speed_and_pitch(self.speed_percent, semitones, cx);
+    }
+
+    /// Plays the open song at this speed and pitch from now on, and when it is opened
+    /// again.
+    #[profiling::function]
+    fn set_speed_and_pitch(&mut self, percent: i32, semitones: i32, cx: &mut Context<Self>) {
+        let before = (self.speed_percent, self.pitch_semitones);
+        self.speed_percent = percent.clamp(*SPEED_RANGE.start(), *SPEED_RANGE.end());
         self.pitch_semitones = semitones.clamp(*PITCH_RANGE.start(), *PITCH_RANGE.end());
         self.apply_speed_and_pitch();
+        if before != (self.speed_percent, self.pitch_semitones)
+            && let Some(track) = &self.track
+        {
+            let practice = Practice {
+                speed_percent: self.speed_percent,
+                pitch_semitones: self.pitch_semitones,
+            };
+            if let Err(why) = self.backend.store.save_practice(track.id, practice) {
+                eprintln!("could not remember speed and pitch: {why:#}");
+            }
+        }
         cx.notify();
+    }
+
+    fn click_volume_typed(&mut self, text: &str, cx: &mut Context<Self>) {
+        if let Some(percent) = parse_whole(text, &["%", "percent"]) {
+            self.set_click_volume(percent, cx);
+        }
+    }
+
+    fn count_in_typed(&mut self, text: &str, cx: &mut Context<Self>) {
+        if let Some(bars) = parse_whole(text, &["bars", "bar"]) {
+            self.set_count_in_bars(bars, cx);
+        }
     }
 
     fn speed_typed(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -2676,8 +2757,8 @@ impl DawView {
         cx.notify();
     }
 
-    /// Puts the current values into the fields for speed, pitch and the playhead, except
-    /// into one that is being typed in.
+    /// Puts the current values into the fields for speed, pitch, the playhead and the
+    /// metronome, except into one that is being typed in.
     #[profiling::function]
     fn sync_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.fill_inputs(false, window, cx);
@@ -2715,6 +2796,8 @@ impl DawView {
             &self.pitch_input,
             &self.time_input,
             &self.bar_input,
+            &self.click_volume_input,
+            &self.count_in_input,
             &self.bpm_input,
             &self.signature_input,
             &self.section_input,
@@ -2744,6 +2827,8 @@ impl DawView {
             self.pitch_input.clone(),
             self.time_input.clone(),
             self.bar_input.clone(),
+            self.click_volume_input.clone(),
+            self.count_in_input.clone(),
         ];
         let focused = fields
             .iter()
@@ -2755,11 +2840,14 @@ impl DawView {
             match i {
                 0 => self.speed_typed(&text, cx),
                 1 => self.pitch_typed(&text, cx),
+                4 => self.click_volume_typed(&text, cx),
+                5 => self.count_in_typed(&text, cx),
                 _ => {}
             }
         }
         self.typing_in = focused.filter(|_| !all);
         let pos = self.backend.transport.position_s();
+        let audio = self.backend.settings.borrow().audio.clone();
         // The playhead sits on whole samples, so a hair before the beat that was typed:
         // half a millisecond later is that beat, and what was typed reads back as typed.
         let musical = self.tempo.position_at(pos + 0.0005);
@@ -2768,6 +2856,8 @@ impl DawView {
             pitch_text(self.pitch_semitones),
             format_time(pos),
             format!("{}.{}", musical.bar + 1, musical.beat.floor() as i64 + 1),
+            audio.click_volume().to_string(),
+            audio.bars_counted_in().to_string(),
         ];
         for (i, (input, text)) in fields.iter().zip(texts).enumerate() {
             if self.typing_in == Some(i) || input.read(cx).value() == text {
@@ -2797,6 +2887,55 @@ impl DawView {
         }
         self.backend.save_settings();
         cx.notify();
+    }
+
+    /// The volume of the metronome in percent. Kept for all songs, like whether it is on.
+    #[profiling::function]
+    fn set_click_volume(&mut self, percent: i32, cx: &mut Context<Self>) {
+        let range = settings::METRONOME_VOLUME;
+        let percent = percent.clamp(*range.start() as i32, *range.end() as i32) as u32;
+        let changed = {
+            let mut settings = self.backend.settings.borrow_mut();
+            std::mem::replace(&mut settings.audio.metronome_volume, percent) != percent
+        };
+        if changed {
+            self.backend.save_settings();
+            self.backend
+                .transport
+                .set_click_volume(percent as f64 / 100.0);
+        }
+        cx.notify();
+    }
+
+    /// One step louder or quieter, to the next multiple of the step.
+    fn step_click_volume(&mut self, steps: i32, cx: &mut Context<Self>) {
+        let now = self.backend.settings.borrow().audio.click_volume() as i32;
+        let next = if steps > 0 {
+            now.div_euclid(CLICK_VOLUME_STEP) + 1
+        } else {
+            (now + CLICK_VOLUME_STEP - 1).div_euclid(CLICK_VOLUME_STEP) - 1
+        };
+        self.set_click_volume(next * CLICK_VOLUME_STEP, cx);
+    }
+
+    /// How many bars are counted in. Kept for all songs, like whether they are.
+    #[profiling::function]
+    fn set_count_in_bars(&mut self, bars: i32, cx: &mut Context<Self>) {
+        let range = settings::COUNT_IN_BARS;
+        let bars = bars.clamp(*range.start() as i32, *range.end() as i32) as u32;
+        let changed = {
+            let mut settings = self.backend.settings.borrow_mut();
+            std::mem::replace(&mut settings.audio.count_in_bars, bars) != bars
+        };
+        if changed {
+            self.backend.save_settings();
+        }
+        cx.notify();
+    }
+
+    fn step_count_in_bars(&mut self, steps: i32, cx: &mut Context<Self>) {
+        let now = self.backend.settings.borrow().audio.bars_counted_in() as i32;
+        self.set_count_in_bars(now + steps, cx);
     }
 
     /// Tells the metronome where the beats are, whenever the tempo map or the song changed.
@@ -3153,7 +3292,8 @@ impl DawView {
         let text = if chord.label == UNNAMED_CHORD {
             String::new()
         } else {
-            chord.label.clone()
+            // As it is shown: the chord that sounds.
+            self.sounding_chord(chord)
         };
         self.deselect_markers();
         self.selected_chord = Some(id);
@@ -3170,7 +3310,11 @@ impl DawView {
         if let Some(chord) = self.chords.iter().find(|c| c.id == id).cloned()
             && !label.is_empty()
             && chord.label != label
+            // The field shows the chord that sounds: left as it was, nothing was renamed.
+            && self.sounding_chord(&chord) != label
         {
+            // What was typed is what sounds; stored is the chord of the recording.
+            let label = self.recorded_chord(&label, chord.start_s);
             self.put_chord(Some(id), chord.start_s, chord.end_s, &label);
             cx.notify();
         }
@@ -3900,7 +4044,7 @@ impl DawView {
                         .border_color(border)
                         .text_xs()
                         .text_color(fg)
-                        .child(k.key.clone()),
+                        .child(self.sounding_key(&k.key)),
                 )
             })
             .collect();
@@ -3924,7 +4068,7 @@ impl DawView {
                     parts.push(format!("{}/{}", e.numerator, e.denominator));
                 }
                 if let Some((_, k)) = keys.iter().find(|(b, _)| *b == bar) {
-                    parts.push(k.key.clone());
+                    parts.push(self.sounding_key(&k.key));
                 }
                 let selected = self.selected_event_bar == Some(bar);
                 Some(
@@ -4123,8 +4267,10 @@ impl DawView {
                 if x1 < 0.0 || x0 > width || x1 - x0 < 1.0 {
                     return None;
                 }
+                // Named as it sounds at the pitch the song is played at.
+                let label = self.sounding_chord(c);
                 // "No chord" and chords without a known root have no colour of their own.
-                let color = chord_color(&c.label).unwrap_or(muted_fg);
+                let color = chord_color(&label).unwrap_or(muted_fg);
                 // Zoomed out, chords are too narrow to name: a quiet strip of colour instead of
                 // a row of tiny boxes.
                 if x1 - x0 < MIN_CHORD_LABEL_PX {
@@ -4170,7 +4316,7 @@ impl DawView {
                     );
                 Some(
                     block
-                        .child(c.label.clone())
+                        .child(label)
                         .children(block_handles(
                             &format!("chord-{id}"),
                             paint.x(c.start_s),
@@ -4205,7 +4351,8 @@ impl DawView {
                     .tooltip(|window, cx| {
                         gpui_kit::component::tooltip::Tooltip::new(
                             "The detected key at the playhead; a question mark means it is a \
-                             guess. More of what was detected is in Analysis",
+                             guess. With a pitch change, the key and the chords are named as \
+                             they sound. More of what was detected is in Analysis",
                         )
                         .build(window, cx)
                     }),
@@ -4260,6 +4407,9 @@ impl DawView {
                     a.key.clone()
                 },
             ));
+            if self.pitch_semitones != 0 {
+                out.push(("Sounds in", self.sounding_key(&a.key)));
+            }
         }
         if a.tuning_cents.abs() >= 10.0 {
             out.push(("Tuning", format!("{:+.0} cents", a.tuning_cents)));
@@ -5113,23 +5263,142 @@ impl DawView {
                     .ghost()
                     .label("Reset")
                     .tooltip("Back to the recorded speed and pitch")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_speed(100, cx);
-                        this.set_pitch(0, cx);
-                    }))
+                    .on_click(cx.listener(|this, _, _, cx| this.set_speed_and_pitch(100, 0, cx)))
             }))
+    }
+
+    /// The metronome's part of the transport bar: the click with its volume, the count-in
+    /// with its number of bars. Each number shows while what it belongs to is on, so that
+    /// the bar is no wider than it has to be.
+    #[profiling::function]
+    fn render_metronome(&self, cx: &mut Context<Self>) -> Div {
+        let audio = self.backend.settings.borrow().audio.clone();
+        let (volume, bars) = (audio.click_volume(), audio.bars_counted_in());
+        let (volumes, lengths) = (settings::METRONOME_VOLUME, settings::COUNT_IN_BARS);
+        let hint = |id: &'static str, text: String, stepper: Div| {
+            div()
+                .id(id)
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(text.clone()).build(window, cx)
+                })
+                .child(stepper)
+        };
+        // On is filled, off is outlined: a difference that needs no eye for shades.
+        let toggle = |button: Button, on: bool, cx: &App| {
+            let button = button.small().selected(on);
+            if on {
+                filled(button.primary(), true, cx)
+            } else {
+                button
+            }
+        };
+        let click = toggle(
+            Button::new("click")
+                .label("Click")
+                .tooltip(tip(
+                    "Metronome: a click on every beat of the tempo map",
+                    ActionId::ToggleClick,
+                    cx,
+                ))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_click(cx))),
+            audio.metronome,
+            cx,
+        );
+        let count_in = toggle(
+            Button::new("count-in")
+                .label("Count-in")
+                .tooltip(tip(
+                    "Clicks before playback starts, for as many bars as set next to this \
+                     while it is on",
+                    ActionId::ToggleCountIn,
+                    cx,
+                ))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_count_in(cx))),
+            audio.count_in,
+            cx,
+        );
+        let volume_stepper = Self::stepper(
+            &self.click_volume_input,
+            "%",
+            46.0,
+            Button::new("click-quieter")
+                .tooltip(tip("Metronome quieter", ActionId::ClickQuieter, cx))
+                .disabled(volume <= *volumes.start())
+                .on_click(cx.listener(|this, _, _, cx| this.step_click_volume(-1, cx))),
+            Button::new("click-louder")
+                .tooltip(tip("Metronome louder", ActionId::ClickLouder, cx))
+                .disabled(volume >= *volumes.end())
+                .on_click(cx.listener(|this, _, _, cx| this.step_click_volume(1, cx))),
+            cx,
+        );
+        let bars_stepper = Self::stepper(
+            &self.count_in_input,
+            if bars == 1 { "bar" } else { "bars" },
+            52.0,
+            Button::new("count-in-shorter")
+                .tooltip(tip("Count in a bar less", ActionId::CountInShorter, cx))
+                .disabled(bars <= *lengths.start())
+                .on_click(cx.listener(|this, _, _, cx| this.step_count_in_bars(-1, cx))),
+            Button::new("count-in-longer")
+                .tooltip(tip("Count in a bar more", ActionId::CountInLonger, cx))
+                .disabled(bars >= *lengths.end())
+                .on_click(cx.listener(|this, _, _, cx| this.step_count_in_bars(1, cx))),
+            cx,
+        );
+        div()
+            .h_flex()
+            .flex_shrink_0()
+            .gap_2()
+            .child(
+                div()
+                    .h_flex()
+                    .gap_1()
+                    .child(click)
+                    .children(audio.metronome.then(|| {
+                        hint(
+                            "click-volume-field",
+                            format!(
+                                "Volume of the metronome in percent, {} to {}. Type a number and \
+                             press Enter; Escape leaves the field",
+                                volumes.start(),
+                                volumes.end()
+                            ),
+                            volume_stepper,
+                        )
+                        .capture_key_down(cx.listener(Self::escape_leaves_field))
+                    })),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .gap_1()
+                    .child(count_in)
+                    .children(audio.count_in.then(|| {
+                        hint(
+                            "count-in-field",
+                            format!(
+                                "How many bars are counted in, {} to {}. Type a number and press \
+                             Enter; Escape leaves the field",
+                                lengths.start(),
+                                lengths.end()
+                            ),
+                            bars_stepper,
+                        )
+                        .capture_key_down(cx.listener(Self::escape_leaves_field))
+                    })),
+            )
     }
 
     #[profiling::function]
     fn render_transport(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let speed_and_pitch = self.render_speed_and_pitch(cx);
+        let metronome = self.render_metronome(cx);
         let theme = cx.theme();
         let (border, muted_fg) = (theme.border, theme.muted_foreground);
         let t = &self.backend.transport;
         let ready = matches!(self.state, LoadState::Ready);
 
         let playing = t.is_playing();
-        let audio = self.backend.settings.borrow().audio.clone();
         // What sets the groups of the bar apart, and names one.
         let separator = || div().flex_shrink_0().w(px(1.0)).h(px(20.0)).bg(border);
         let group_label = |text: &'static str| {
@@ -5244,43 +5513,7 @@ impl DawView {
                     ),
             )
             .child(separator())
-            // On is filled, off is outlined: a difference that needs no eye for shades.
-            .child(
-                ButtonGroup::new("metronome")
-                    .small()
-                    .child({
-                        let b = Button::new("click")
-                            .label("Click")
-                            .tooltip(tip(
-                                "Metronome: a click on every beat of the tempo map",
-                                ActionId::ToggleClick,
-                                cx,
-                            ))
-                            .selected(audio.metronome)
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_click(cx)));
-                        if audio.metronome {
-                            filled(b.primary(), true, cx)
-                        } else {
-                            b
-                        }
-                    })
-                    .child({
-                        let b = Button::new("count-in")
-                            .label("Count-in")
-                            .tooltip(tip(
-                                "One bar of clicks before playback starts",
-                                ActionId::ToggleCountIn,
-                                cx,
-                            ))
-                            .selected(audio.count_in)
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_count_in(cx)));
-                        if audio.count_in {
-                            filled(b.primary(), false, cx)
-                        } else {
-                            b
-                        }
-                    }),
-            )
+            .child(metronome)
             .child(separator())
             .child(speed_and_pitch);
 

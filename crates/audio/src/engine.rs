@@ -3,8 +3,10 @@
 //! The UI thread and the audio thread share only atomics plus a small command channel, so the
 //! callback never blocks on a lock.
 //!
-//! The metronome is mixed in here too: a short tone at each beat the caller names (it knows
+//! The metronome is mixed in here too: a short click at each beat the caller names (it knows
 //! the tempo map), and, if asked for when playback starts, a count-in before the song moves.
+//! The click is a square wave, whose overtones stand out of a dense mix where a pure tone
+//! of the same level is covered: see `click_wave`.
 //!
 //! At normal speed and pitch the stems are mixed straight to the output. At any other
 //! setting the mix goes through `stretch::Stretcher`; the clicks do not, so they stay sharp.
@@ -29,6 +31,58 @@ const GAIN_SMOOTH_S: f64 = 0.010;
 /// How long a click of the metronome sounds, and how fast it dies away.
 const CLICK_S: f64 = 0.06;
 const CLICK_DECAY_S: f64 = 0.012;
+/// How long a click takes to reach its level, and to go from where it has died away to
+/// nothing: without these it would start and end with a jump, which is heard as a pop.
+const CLICK_ATTACK_S: f64 = 0.001;
+const CLICK_RELEASE_S: f64 = 0.005;
+/// The tone of the click on the first beat of a bar and on the others, in Hz.
+const CLICK_ACCENT_HZ: f64 = 1760.0;
+const CLICK_BEAT_HZ: f64 = 1320.0;
+/// The peak of the click on the first beat of a bar at full volume, and how much quieter
+/// the other beats are. Below 1, so that the click alone never clips.
+pub const CLICK_PEAK: f32 = 0.8;
+const CLICK_BEAT_RATIO: f32 = 0.7;
+/// Overtones of the click stop below this part of the sample rate.
+const CLICK_BAND: f64 = 0.45;
+
+/// One click of the metronome at `freq` Hz, with a peak of at most 1: a square wave under
+/// an envelope that rises within a millisecond, dies away and ends at nothing.
+///
+/// The square wave is put together from its overtones (the odd multiples of `freq`, each
+/// as strong as one over its number) up to `CLICK_BAND` of the sample rate. A square wave
+/// made by switching between two values has overtones without end; those above half the
+/// sample rate come back as tones that do not belong to it (aliasing). The highest
+/// overtones are turned down a little (Lanczos factors), which takes away the overshoot
+/// at the edges that cutting the series off leaves.
+fn click_wave(sample_rate: u32, freq: f64) -> Box<[f32]> {
+    let sr = sample_rate as f64;
+    let frames = ((CLICK_S * sr).round() as usize).max(1);
+    let top = ((CLICK_BAND * sr / freq) as usize).max(1);
+    let overtones: Vec<usize> = (1..=top).step_by(2).collect();
+    let past = (overtones[overtones.len() - 1] + 2) as f64;
+    let mut wave: Vec<f64> = (0..frames)
+        .map(|i| {
+            let phase = std::f64::consts::TAU * freq * i as f64 / sr;
+            overtones
+                .iter()
+                .map(|&k| {
+                    let x = std::f64::consts::PI * k as f64 / past;
+                    x.sin() / x * (phase * k as f64).sin() / k as f64
+                })
+                .sum()
+        })
+        .collect();
+    let peak = wave.iter().fold(0f64, |a, b| a.max(b.abs())).max(1e-9);
+    let attack = (CLICK_ATTACK_S * sr).round().max(1.0);
+    let release = (CLICK_RELEASE_S * sr).round().max(1.0);
+    for (i, sample) in wave.iter_mut().enumerate() {
+        let rise = ((i + 1) as f64 / attack).min(1.0);
+        let fall = ((frames - 1 - i) as f64 / release).min(1.0);
+        let decay = (-(i as f64 / sr) / CLICK_DECAY_S).exp();
+        *sample *= rise * fall * decay / peak;
+    }
+    wave.into_iter().map(|s| s as f32).collect()
+}
 
 /// A beat the metronome clicks on.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -43,8 +97,10 @@ pub struct Click {
 #[derive(Clone, Copy)]
 struct Voice {
     /// Frames since it started.
-    n: u32,
+    n: usize,
     accent: bool,
+    /// The volume of the metronome when it started.
+    level: f32,
 }
 
 /// The clicks before the song starts to move.
@@ -55,7 +111,10 @@ struct CountIn {
     /// Frames until the next click.
     until_click: u64,
     interval: u64,
-    first: bool,
+    /// Which click comes next, counted from 0, and how many make a bar: the first of each
+    /// bar is accented.
+    beat: u32,
+    per_bar: u32,
 }
 
 /// Stems of one song, all stereo, same length, at the engine's sample rate. A stem need
@@ -120,8 +179,12 @@ struct Shared {
     gains: [AtomicU32; MAX_STEMS],
     frames: AtomicU64,
     click_on: AtomicBool,
-    /// Set by `play_with_count_in`, taken by the mixer: beats to count, and their length.
+    /// The level of the metronome, as `f32` bits; 1 = full.
+    click_level: AtomicU32,
+    /// Set by `play_with_count_in`, taken by the mixer: beats to count, how many of them
+    /// make a bar, and their length.
     count_in_beats: AtomicU32,
+    count_in_bar: AtomicU32,
     count_in_interval: AtomicU64,
     /// How fast the song moves and its frequency ratio, as `f32` bits; 1 = as recorded.
     speed: AtomicU32,
@@ -166,6 +229,8 @@ pub struct Mixer {
     /// The position the clicks were last looked at for.
     click_last: u64,
     voice: Option<Voice>,
+    /// One click on the first beat of a bar, and one on another beat.
+    click_waves: [Box<[f32]>; 2],
     count_in: Option<CountIn>,
     stretch: Stretcher,
     /// Whether the last frame went through `stretch`.
@@ -178,20 +243,27 @@ impl Mixer {
         let Some(voice) = &mut self.voice else {
             return 0.0;
         };
-        let sr = self.sample_rate as f32;
-        let t = voice.n as f32 / sr;
-        let (freq, level) = if voice.accent {
-            (1760.0, 0.5)
+        let (wave, peak) = if voice.accent {
+            (&self.click_waves[0], CLICK_PEAK)
         } else {
-            (1320.0, 0.35)
+            (&self.click_waves[1], CLICK_PEAK * CLICK_BEAT_RATIO)
         };
-        let sample =
-            level * (-t / CLICK_DECAY_S as f32).exp() * (std::f32::consts::TAU * freq * t).sin();
+        let sample = wave.get(voice.n).copied().unwrap_or(0.0) * peak * voice.level;
         voice.n += 1;
-        if t >= CLICK_S as f32 {
+        if voice.n >= wave.len() {
             self.voice = None;
         }
         sample
+    }
+
+    /// Starts a click, at the volume the metronome has now.
+    fn start_click(&mut self, accent: bool) {
+        let level = f32::from_bits(self.shared.click_level.load(Ordering::Relaxed));
+        self.voice = Some(Voice {
+            n: 0,
+            accent,
+            level,
+        });
     }
 
     /// Starts a click if the song has reached the next beat at `pos`.
@@ -204,10 +276,8 @@ impl Mixer {
         while let Some(click) = self.clicks.get(self.next_click)
             && click.frame <= pos
         {
-            self.voice = Some(Voice {
-                n: 0,
-                accent: click.accent,
-            });
+            let accent = click.accent;
+            self.start_click(accent);
             self.next_click += 1;
         }
         self.click_last = pos;
@@ -252,11 +322,15 @@ impl Mixer {
         let beats = self.shared.count_in_beats.swap(0, Ordering::AcqRel);
         if beats > 0 {
             let interval = self.shared.count_in_interval.load(Ordering::Relaxed).max(1);
+            // Only clicks sound, and they rise by themselves: under the fade that playback
+            // starts with, the first one would be quieter than the rest.
+            self.master = 1.0;
             self.count_in = Some(CountIn {
                 left: beats as u64 * interval,
                 until_click: 0,
                 interval,
-                first: true,
+                beat: 0,
+                per_bar: self.shared.count_in_bar.load(Ordering::Relaxed).max(1),
             });
         }
         let click_on = self.shared.click_on.load(Ordering::Relaxed);
@@ -335,21 +409,16 @@ impl Mixer {
                 frame.fill(0.0);
                 continue;
             }
-            if let Some(count) = &mut self.count_in {
+            if let Some(mut count) = self.count_in {
                 // The song waits; only the clicks sound.
                 if count.until_click == 0 {
-                    self.voice = Some(Voice {
-                        n: 0,
-                        accent: count.first,
-                    });
-                    count.first = false;
+                    self.start_click(count.beat % count.per_bar == 0);
+                    count.beat += 1;
                     count.until_click = count.interval;
                 }
                 count.until_click -= 1;
                 count.left -= 1;
-                if count.left == 0 {
-                    self.count_in = None;
-                }
+                self.count_in = (count.left > 0).then_some(count);
                 let click = self.click_sample() * self.master;
                 match frame.len() {
                     0 => {}
@@ -464,7 +533,9 @@ impl Transport {
             gains: std::array::from_fn(|_| AtomicU32::new(1f32.to_bits())),
             frames: AtomicU64::new(0),
             click_on: AtomicBool::new(false),
+            click_level: AtomicU32::new(1f32.to_bits()),
             count_in_beats: AtomicU32::new(0),
+            count_in_bar: AtomicU32::new(0),
             count_in_interval: AtomicU64::new(0),
             speed: AtomicU32::new(1f32.to_bits()),
             pitch: AtomicU32::new(1f32.to_bits()),
@@ -486,6 +557,10 @@ impl Transport {
             next_click: 0,
             click_last: u64::MAX,
             voice: None,
+            click_waves: [
+                click_wave(sample_rate, CLICK_ACCENT_HZ),
+                click_wave(sample_rate, CLICK_BEAT_HZ),
+            ],
             count_in: None,
             stretch: Stretcher::new(sample_rate),
             stretching: false,
@@ -537,12 +612,16 @@ impl Transport {
     }
 
     /// Starts playback after `beats` clicks of the metronome, `interval_s` apart, during
-    /// which the song does not move. Pausing ends the count-in.
-    pub fn play_with_count_in(&self, beats: u32, interval_s: f64) {
+    /// which the song does not move. The first of every `beats_per_bar` clicks is the
+    /// accented one, so several bars can be counted. Pausing ends the count-in.
+    pub fn play_with_count_in(&self, beats: u32, beats_per_bar: u32, interval_s: f64) {
         let interval = (interval_s * self.sample_rate as f64).round().max(1.0) as u64;
         self.shared
             .count_in_interval
             .store(interval, Ordering::Relaxed);
+        self.shared
+            .count_in_bar
+            .store(beats_per_bar, Ordering::Relaxed);
         self.shared.count_in_beats.store(beats, Ordering::Release);
         self.play();
     }
@@ -567,6 +646,16 @@ impl Transport {
     /// Switches the metronome on or off.
     pub fn set_click(&self, on: bool) {
         self.shared.click_on.store(on, Ordering::Relaxed);
+    }
+
+    /// How loud the metronome is, from 0 (silent) to 1 (full). The level follows the square
+    /// of it, so that the steps of a volume control sound about alike. Counts from the next
+    /// click on.
+    pub fn set_click_volume(&self, volume: f64) {
+        let volume = volume.clamp(0.0, 1.0) as f32;
+        self.shared
+            .click_level
+            .store((volume * volume).to_bits(), Ordering::Relaxed);
     }
 
     /// Tells the metronome where the beats of the loaded song are: `(seconds, first beat of
@@ -819,7 +908,7 @@ mod tests {
         render(&mut m, 100);
         t.seek(0.5);
         t.set_click(false);
-        t.play_with_count_in(2, 0.05);
+        t.play_with_count_in(2, 2, 0.05);
         let out = render(&mut m, 100);
         assert!(loud(&out[..40]) && loud(&out[50..90]));
         assert!((t.position_s() - 0.5).abs() < 1e-9, "the song waited");
@@ -829,7 +918,7 @@ mod tests {
         t.pause();
         render(&mut m, 100);
         let before = t.position_s();
-        t.play_with_count_in(4, 0.05);
+        t.play_with_count_in(4, 4, 0.05);
         render(&mut m, 20);
         t.pause();
         render(&mut m, 100);
@@ -840,6 +929,138 @@ mod tests {
             (t.position_s() - before - 0.1).abs() < 1e-9,
             "no count-in is left"
         );
+    }
+
+    /// How strong the tone of `freq` Hz is in `samples`.
+    fn strength(samples: &[f32], freq: f64, sr: u32) -> f64 {
+        let (mut re, mut im) = (0f64, 0f64);
+        for (i, s) in samples.iter().enumerate() {
+            let phase = std::f64::consts::TAU * freq * i as f64 / sr as f64;
+            re += *s as f64 * phase.cos();
+            im += *s as f64 * phase.sin();
+        }
+        re.hypot(im)
+    }
+
+    fn peak(samples: &[f32]) -> f32 {
+        samples.iter().fold(0f32, |a, b| a.max(b.abs()))
+    }
+
+    #[test]
+    fn the_click_is_a_square_wave_without_aliasing() {
+        for sr in [44100u32, 48000, 96000] {
+            for freq in [CLICK_ACCENT_HZ, CLICK_BEAT_HZ] {
+                let wave = click_wave(sr, freq);
+                let of = |f: f64| strength(&wave, f, sr);
+                let base = of(freq);
+                // The odd overtones of a square wave, each as strong as one over its number
+                // (a little less, as the highest are turned down); no even ones.
+                let third = of(freq * 3.0) / base;
+                let fifth = of(freq * 5.0) / base;
+                assert!((0.25..0.36).contains(&third), "{sr} {freq}: {third}");
+                assert!((0.1..0.21).contains(&fifth), "{sr} {freq}: {fifth}");
+                assert!(of(freq * 2.0) / base < 0.03, "{sr} {freq}");
+                assert!(of(freq * 4.0) / base < 0.03, "{sr} {freq}");
+                // Where the overtones above half the sample rate would come back, were
+                // they there, there is next to nothing. A square wave made by switching
+                // between two values has a tenth and more of the base tone there.
+                let nyquist = sr as f64 / 2.0;
+                let mut k = 1.0;
+                while freq * k < nyquist {
+                    k += 2.0;
+                }
+                for k in [k, k + 2.0, k + 4.0] {
+                    let folded = (sr as f64 - freq * k).abs();
+                    // Not next to an overtone that belongs there.
+                    let nearest = ((folded / freq - 1.0) / 2.0).round() * 2.0 + 1.0;
+                    if (folded - nearest * freq).abs() < 300.0 || folded > nyquist {
+                        continue;
+                    }
+                    assert!(of(folded) / base < 0.01, "{sr} {freq} {folded}");
+                }
+                // It starts and ends at nothing, and rises within a millisecond.
+                assert!(wave[0].abs() < 0.1 && wave[wave.len() - 1] == 0.0);
+                let rise = (sr as f64 * 0.002) as usize;
+                assert!(peak(&wave[..rise]) > 0.7, "{sr} {freq}");
+                assert!(peak(&wave) <= 1.0);
+            }
+        }
+        // What the test above would say of a square wave made by switching.
+        let sr = 44100;
+        let naive: Vec<f32> = (0..2646)
+            .map(|i| {
+                let t = i as f64 / sr as f64;
+                let sign = if (t * CLICK_ACCENT_HZ).fract() < 0.5 {
+                    1.0
+                } else {
+                    -1.0
+                };
+                (sign * (-t / CLICK_DECAY_S).exp()) as f32
+            })
+            .collect();
+        // Its 17th overtone, 29920 Hz, comes back at 14180 Hz.
+        let aliased = strength(&naive, 14180.0, sr) / strength(&naive, CLICK_ACCENT_HZ, sr);
+        assert!(aliased > 0.04, "{aliased}");
+    }
+
+    #[test]
+    fn the_click_has_a_volume_and_never_clips() {
+        let sr = 48000u32;
+        let frames = sr as usize;
+        let silent = Arc::new(Song::new(sr, frames, vec![vec![0f32; frames * 2].into()]));
+        let (t, mut m, _trash) = Transport::new(sr);
+        t.load(Some(silent));
+        t.set_click_track(&[(0.1, true), (0.3, false)]);
+        t.set_click(true);
+        let mut clicks = |volume: f64| {
+            t.pause();
+            render(&mut m, 4800);
+            t.seek(0.0);
+            t.set_click_volume(volume);
+            t.play();
+            let out = render(&mut m, sr as usize / 2);
+            let at = |s: f64| (s * sr as f64) as usize;
+            (
+                peak(&out[at(0.1)..at(0.2)]),
+                peak(&out[at(0.3)..at(0.4)]),
+                peak(&out[at(0.2)..at(0.3)]),
+            )
+        };
+        // At full volume: the peak named, on the first beat; the others are quieter.
+        let (accent, beat, between) = clicks(1.0);
+        assert!(
+            accent <= CLICK_PEAK && accent > CLICK_PEAK * 0.9,
+            "{accent}"
+        );
+        assert!((beat / accent - CLICK_BEAT_RATIO).abs() < 0.05, "{beat}");
+        assert_eq!(between, 0.0);
+        // Half the volume is a quarter of the level, for both.
+        let (half_accent, half_beat, _) = clicks(0.5);
+        assert!((half_accent / accent - 0.25).abs() < 0.01);
+        assert!((half_beat / beat - 0.25).abs() < 0.01);
+        // More than full is full; nothing is nothing.
+        assert_eq!(clicks(3.0).0, accent);
+        assert_eq!(clicks(0.0), (0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn a_count_in_of_several_bars_accents_the_first_beat_of_each() {
+        let silent = Arc::new(Song::new(SR, 1000, vec![vec![0f32; 2000].into()]));
+        let (t, mut m, _trash) = Transport::new(SR);
+        t.load(Some(silent));
+        // Two bars of three beats, 100 frames apart.
+        t.play_with_count_in(6, 3, 0.1);
+        let out = render(&mut m, 650);
+        let peaks: Vec<f32> = (0..6).map(|i| peak(&out[i * 100..i * 100 + 60])).collect();
+        for bar in peaks.chunks(3) {
+            assert!(
+                bar[0] > bar[1] * 1.2 && (bar[1] - bar[2]).abs() < 1e-6,
+                "{peaks:?}"
+            );
+        }
+        assert!((peaks[0] - peaks[3]).abs() < 1e-6, "{peaks:?}");
+        // The song waited for all six, then played.
+        assert!((t.position_s() - 0.05).abs() < 1e-9, "{}", t.position_s());
     }
 
     #[test]

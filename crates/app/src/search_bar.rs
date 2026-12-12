@@ -408,7 +408,14 @@ mod tests {
     #[test]
     fn actions_are_found_by_words_of_their_name_and_group() {
         assert_eq!(matching_actions("zoom in"), [ActionId::ZoomIn]);
-        assert_eq!(matching_actions("METRO"), [ActionId::ToggleClick]);
+        assert_eq!(
+            matching_actions("METRO"),
+            [
+                ActionId::ToggleClick,
+                ActionId::ClickQuieter,
+                ActionId::ClickLouder
+            ]
+        );
         // The group counts: everything of the mixer.
         assert_eq!(matching_actions("mixer").len(), 18);
         // Without a word: every action of the main screen, but not the search itself or
