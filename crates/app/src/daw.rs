@@ -1586,7 +1586,7 @@ impl DawView {
             .child(div().text_sm().child("Lyrics"))
             .child(div().text_xs().text_color(muted_fg).child(
                 "Words with their times, read from the vocal stem with Whisper. This needs the \
-                 lyrics model (\"whisper\", about 575 MB) and takes a minute or more. Expect \
+                 lyrics model (\"whisper\", about 760 MB) and takes a minute or more. Expect \
                  wrong words, and times that are off by a few tenths of a second.",
             ))
             .child(

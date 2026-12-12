@@ -1,11 +1,13 @@
-//! Lyrics with a time for every word: Whisper (OpenAI, MIT) on the vocal stem, run by
-//! whisper.cpp (MIT) through the `whisper-rs` crate.
+//! Lyrics with a time for every word: Whisper (OpenAI, MIT) on the vocal stem, run through
+//! ONNX Runtime by [`crate::whisper_onnx`].
 //!
 //! The model is a separate, large download (`whisper` in the model list) and this step only
 //! runs when asked for. Only the stretches in which the vocal stem plays are transcribed:
 //! that is faster, and Whisper makes up text for long passages without a voice. Word times
-//! come from whisper.cpp's token timestamps, which are an estimate and can be off by a few
-//! tenths of a second on sung words.
+//! are an estimate from the model's timestamp probabilities and can be off by a few tenths
+//! of a second on sung words.
+
+use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
 use stem_audio::{AudioBuffer, decode, resample};
@@ -15,10 +17,10 @@ use stem_core::{Settings, Store};
 use stem_separation::ModelManifest;
 use stem_separation::demucs::Device;
 use stem_separation::pipeline::ensure_model;
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
 use crate::activity::active_regions;
 use crate::spectral::{mono, power_envelope};
+use crate::whisper_onnx::Whisper;
 
 pub const MODEL_NAME: &str = "whisper";
 /// Sample rate Whisper expects (mono).
@@ -30,8 +32,6 @@ const PAD_S: f64 = 0.3;
 const JOIN_GAP_S: f64 = 2.0;
 /// Pieces are filled up to about this length; Whisper works on 30 s at a time.
 const PIECE_S: f64 = 25.0;
-/// Whisper needs at least a second of audio.
-const MIN_PIECE_S: f64 = 1.5;
 /// A pause this long starts a new line.
 const LINE_GAP_S: f64 = 0.8;
 const MAX_LINE_WORDS: usize = 12;
@@ -49,6 +49,46 @@ pub struct LyricsReport {
     pub language: String,
     pub words: usize,
     pub lines: usize,
+}
+
+/// The files of the lyrics model end like this; what stands before is the model's name.
+const ENCODER_FILE: &str = ".encoder.onnx";
+const DECODER_FILE: &str = ".decoder.onnx";
+const TOKENS_FILE: &str = ".tokens";
+/// The language is told from this many of the longest sung passages.
+const LANGUAGE_PASSAGES: usize = 3;
+
+/// The name of the installed lyrics model, like `whisper-large-v3-turbo-q4`; `None` if
+/// what is installed is not a model this version can run (until December 2026 the model
+/// was a file for whisper.cpp).
+fn model_name(manifest: &ModelManifest) -> Option<String> {
+    manifest
+        .files
+        .iter()
+        .find_map(|f| f.file.strip_suffix(ENCODER_FILE))
+        .map(str::to_string)
+}
+
+/// Loads the installed lyrics model. The device setting of the separation applies here
+/// too; with "auto" the CPU takes over when the graphics card cannot be used.
+pub fn load_model(models_dir: &Path, device: Device) -> Result<Whisper> {
+    let manifest = ModelManifest::load(models_dir, MODEL_NAME)?;
+    let name = model_name(&manifest)
+        .ok_or_else(|| anyhow!("the installed lyrics model is for an older version of the app"))?;
+    let file = |end: &str| models_dir.join(format!("{name}{end}"));
+    let load = |gpu: bool| {
+        Whisper::load(
+            &file(ENCODER_FILE),
+            &file(DECODER_FILE),
+            &file(TOKENS_FILE),
+            gpu,
+        )
+    };
+    match device {
+        Device::Cpu => load(false),
+        Device::Gpu => load(true).context("the GPU cannot be used for the lyrics"),
+        Device::Auto => load(true).or_else(|_| load(false)),
+    }
 }
 
 pub fn is_installed(settings: &Settings) -> bool {
@@ -151,13 +191,15 @@ pub fn transcribe_track(
     job.set_fraction(0.0);
     ensure_model(settings, MODEL_NAME, job)?;
     let models_dir = settings.models_dir();
-    let manifest = ModelManifest::load(&models_dir, MODEL_NAME)?;
-    let model_path = manifest
-        .file_paths(&models_dir)
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow!("the lyrics model has no file"))?;
-    let model_file = manifest.files[0].file.clone();
+    // A model from before December 2026 is a file only whisper.cpp could read. It is not
+    // replaced behind the user's back: that would be a large download they did not ask for.
+    let model_file =
+        model_name(&ModelManifest::load(&models_dir, MODEL_NAME)?).ok_or_else(|| {
+            anyhow!(
+                "the installed lyrics model is for an older version of the app; remove it in the \
+             settings and start the lyrics again to fetch the new one"
+            )
+        })?;
 
     job.set_message("Reading the vocals");
     let audio = decode::decode_file(&vocals.path)
@@ -185,107 +227,60 @@ pub fn transcribe_track(
     }
 
     job.set_message("Loading the lyrics model");
-    // whisper.cpp writes its log to the terminal unless it is routed away.
-    whisper_rs::install_logging_hooks();
-    // The device setting of the separation applies here too. whisper.cpp itself goes on
-    // with the CPU when it finds no graphics card; with "auto", so do we when loading on
-    // the card fails.
     let device = Device::from_setting(&settings.separation.device);
-    let load = |gpu: bool| {
-        let mut params = WhisperContextParameters::default();
-        params.use_gpu(gpu);
-        WhisperContext::new_with_params(&model_path, params)
-    };
-    let ctx = match device {
-        Device::Cpu => load(false),
-        Device::Gpu => load(true),
-        Device::Auto => load(true).or_else(|_| load(false)),
-    }
-    .map_err(|e| anyhow!("loading {}: {e}", model_path.display()))?;
-    let mut state = ctx
-        .create_state()
-        .map_err(|e| anyhow!("lyrics model: {e}"))?;
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(8) as i32;
+    let mut whisper = load_model(&models_dir, device)?;
+    job.check_cancelled()?;
 
     let mut language: Option<String> = language
         .map(|l| l.trim().to_lowercase())
         .filter(|l| !l.is_empty() && l != "auto");
+    if language.is_none() && !pieces.is_empty() {
+        // From the longest passages: a short one may hold no singing at all, and then the
+        // model guesses.
+        job.set_message("Finding the language");
+        let mut longest = pieces.clone();
+        longest.sort_by(|a, b| (b.1 - b.0).total_cmp(&(a.1 - a.0)));
+        let passages: Vec<&[f32]> = longest
+            .iter()
+            .take(LANGUAGE_PASSAGES)
+            .map(|p| &samples[range(*p)])
+            .collect();
+        language = Some(whisper.detect_language(&passages)?);
+        job.check_cancelled()?;
+    }
     let mut words: Vec<Word> = Vec::new();
     let total: f64 = pieces.iter().map(|(a, b)| b - a).sum::<f64>().max(1e-6);
     let mut done = 0.0;
     job.set_message("Transcribing the lyrics");
     for (start_s, end_s) in &pieces {
-        let mut piece = samples[range((*start_s, *end_s))].to_vec();
-        piece.resize(
-            piece.len().max((MIN_PIECE_S * SAMPLE_RATE as f64) as usize),
-            0.0,
-        );
-
-        let mut params = FullParams::new(SamplingStrategy::BeamSearch {
-            beam_size: 5,
-            patience: -1.0,
-        });
-        params.set_n_threads(threads);
-        params.set_language(Some(language.as_deref().unwrap_or("auto")));
-        params.set_translate(false);
-        // Every piece stands alone: text carried over from the piece before makes Whisper
-        // repeat itself.
-        params.set_no_context(true);
-        params.set_suppress_nst(true);
-        // One word per segment, with its own times.
-        params.set_token_timestamps(true);
-        params.set_split_on_word(true);
-        params.set_max_len(1);
-        params.set_print_special(false);
-        params.set_print_progress(false);
-        params.set_print_realtime(false);
-        params.set_print_timestamps(false);
         let (from, share) = (done / total, (end_s - start_s) / total);
-        let progress = job.clone();
-        params.set_progress_callback_safe(move |percent: i32| {
-            progress.set_fraction((from + share * percent as f64 / 100.0) as f32);
-        });
-        // Lets a cancelled transcription stop inside a piece instead of at its end.
-        // Boxed on purpose: whisper-rs 0.16 calls the closure through a pointer to a
-        // `Box<dyn FnMut() -> bool>` whatever its type, which is only right for that type.
-        let cancelled = job.clone();
-        let abort: Box<dyn FnMut() -> bool> = Box::new(move || cancelled.is_cancelled());
-        params.set_abort_callback_safe(abort);
-        let result = state.full(params, &piece);
+        let mut go_on = |part: f64| {
+            job.set_fraction((from + share * part) as f32);
+            !job.is_cancelled()
+        };
+        let result = whisper.transcribe(
+            &samples[range((*start_s, *end_s))],
+            language.as_deref(),
+            &mut go_on,
+        );
+        // A cancelled transcription is reported as cancelled, not as its error.
         job.check_cancelled()?;
-        result.map_err(|e| anyhow!("transcription failed: {e}"))?;
-        if language.is_none() {
-            language =
-                whisper_rs::get_lang_str(state.full_lang_id_from_state()).map(|l| l.to_string());
-        }
-        for segment in state.as_iter() {
-            let text = segment
-                .to_str_lossy()
-                .map(|t| t.into_owned())
-                .unwrap_or_default();
-            // Whisper counts in hundredths of a second from the start of the piece.
-            let seg_start = start_s + segment.start_timestamp() as f64 / 100.0;
-            let seg_end = (start_s + segment.end_timestamp() as f64 / 100.0).min(*end_s);
-            let parts: Vec<String> = text.split_whitespace().filter_map(clean_word).collect();
-            let each = (seg_end - seg_start).max(0.0) / parts.len().max(1) as f64;
-            for (k, part) in parts.into_iter().enumerate() {
-                let start = seg_start + each * k as f64;
-                words.push(Word {
-                    start_s: start,
-                    end_s: (start + each).max(start + 0.05),
-                    text: part,
-                    line_start: false,
-                });
-            }
+        let (code, found) = result?;
+        language.get_or_insert(code);
+        for w in found {
+            let Some(text) = clean_word(&w.text) else {
+                continue;
+            };
+            let start = start_s + w.start_s;
+            words.push(Word {
+                start_s: start,
+                end_s: (start_s + w.end_s).min(*end_s).max(start + 0.05),
+                text,
+                line_start: false,
+            });
         }
         done += end_s - start_s;
         job.set_fraction((done / total) as f32);
-        if job.is_cancelled() {
-            bail!("cancelled");
-        }
     }
     words.sort_by(|a, b| a.start_s.total_cmp(&b.start_s));
     mark_lines(&mut words);

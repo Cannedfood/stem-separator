@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Makes sure every model of the app is in ./models: the ones that are missing are exported
-# (Demucs, Beat This!, needs `uv` and a few GB for PyTorch) or downloaded (Whisper, ~575 MB).
+# (Demucs, Beat This!, needs `uv` and a few GB for PyTorch) or downloaded (Whisper, ~760 MB).
 # Models that are already there (name.json present) are left alone.
 set -euo pipefail
 

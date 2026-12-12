@@ -4,8 +4,8 @@
 //!
 //! Three steps use a model through ONNX Runtime: beat tracking (Beat This!, installed like a
 //! separation model) and the notes (SwiftF0 for bass and vocals, Basic Pitch for the other
-//! pitched stems; both are small enough to be built into the app). The lyrics use Whisper
-//! through whisper.cpp. Everything else is signal processing on the mix and, where a
+//! pitched stems; both are small enough to be built into the app). The lyrics use Whisper,
+//! through ONNX Runtime as well. Everything else is signal processing on the mix and, where a
 //! separation exists, on the stems.
 
 pub mod activity;

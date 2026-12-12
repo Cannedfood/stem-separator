@@ -18,11 +18,12 @@ pkgdesc="Split songs into drums, bass, vocals and more, to sample, learn a part 
 arch=('x86_64')
 url="https://github.com/Cannedfood/stem-separator"
 license=('GPL-3.0-or-later')
-# What the executable links, and what it loads when it runs (Wayland, fonts).
+# What the executable links, and what it loads when it runs (Wayland, fonts, and Vulkan
+# for the window and the graphics card; the executable itself does not link it).
 depends=('gcc-libs' 'glibc' 'alsa-lib' 'vulkan-icd-loader' 'libxcb' 'libxkbcommon'
          'libxkbcommon-x11' 'wayland' 'fontconfig')
-# cmake and clang build whisper.cpp; vulkan-headers and shaderc (glslc) its GPU support.
-makedepends=('git' 'cargo' 'cmake' 'clang' 'pkgconf' 'vulkan-headers' 'shaderc')
+# cmake builds aws-lc, the TLS code of the model download.
+makedepends=('git' 'cargo' 'cmake' 'pkgconf')
 optdepends=('vulkan-driver: separation and lyrics on the graphics card')
 provides=('stem-separator')
 conflicts=('stem-separator')

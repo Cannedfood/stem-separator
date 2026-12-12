@@ -193,7 +193,7 @@ pub const ANALYSIS_MODELS: &[CatalogEntry] = &[
     CatalogEntry {
         name: "whisper",
         description: "Lyrics with word timing, read from the vocal stem. Large; only needed for lyrics.",
-        approx_size: 575_000_000,
+        approx_size: 760_000_000,
         tracks: 0,
         focus: "",
     },

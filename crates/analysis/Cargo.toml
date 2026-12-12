@@ -13,13 +13,3 @@ serde_json = "1.0.154"
 stem-audio = { version = "0.1.0", path = "../audio" }
 stem-core = { version = "0.1.0", path = "../core" }
 stem-separation = { version = "0.1.0", path = "../separator" }
-whisper-rs = "0.16"
-
-# whisper.cpp on the graphics card: Metal on macOS, Vulkan everywhere else (any vendor).
-# Building with Vulkan needs its headers and `glslc`; on Windows the Vulkan SDK with
-# VULKAN_SDK set. The program then links the system's Vulkan loader.
-[target.'cfg(target_os = "macos")'.dependencies]
-whisper-rs = { version = "0.16", features = ["metal"] }
-
-[target.'cfg(not(target_os = "macos"))'.dependencies]
-whisper-rs = { version = "0.16", features = ["vulkan"] }

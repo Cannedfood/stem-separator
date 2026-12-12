@@ -30,8 +30,7 @@ be wrong, what is not built, and which decisions could have gone another way.
 Built, but never tried. The rest was checked by unit tests, through the CLI on real songs,
 or by operating the app in the headless session.
 
-* **Windows and macOS**: never built or run. The Metal build of whisper.cpp has never been
-  compiled.
+* **Windows and macOS**: never built or run.
 * **Library**: "Add folder…" and "Rescan"; a music file moved while the app runs (finding
   the song again by its content is covered by unit tests only); watching folders on a
   network drive.
@@ -91,7 +90,7 @@ the reference implementation does not do. Notes: a voice that slides and wobbles
 more notes than were sung; Basic Pitch on the "other" stem reports many notes that are
 overtones; toms land with the kick or the snare, and a hi-hat on a snare hit is not
 reported. Key markers, notes and lyrics cannot be edited by hand yet, which the principle
-"honest about uncertainty" asks for. Lyrics: word times are whisper.cpp's estimate and can
+"honest about uncertainty" asks for. Lyrics: word times are an estimate from Whisper's timestamp probabilities and can
 be off by a few tenths of a second on sung words. Speed and pitch: the method (overlapping
 windows) softens drum attacks when slowed down, and is not made for more than the 50 to
 150 % and one octave offered; the stretched signal is some tens of milliseconds behind,
@@ -153,8 +152,7 @@ Roughly by value; the first group is what the app feels incomplete without.
     * a benchmark hint in the wizard ("~40 s per song on this machine");
     * vendor providers (CUDA/TensorRT, MIGraphX) if WebGPU turns out too slow somewhere.
 14. **Packaging** — Linux package (AppImage or Flatpak) including the ONNX Runtime and Dawn
-    libraries; the Vulkan loader must be a dependency of the
-    package (ship `vulkan-1.dll` on Windows), or the app does not start without it (whisper.cpp links it); `libwebgpu_dawn.so` must ship next to the executable
+    libraries; `libwebgpu_dawn.so` must ship next to the executable
     (the build puts it in `target/`, binaries look in their own directory via rpath).
 15. **Windows and macOS** — build and run there, signing/notarisation, auto-update.
     Prepared but untested: library search path for the GPU provider on macOS
@@ -175,7 +173,7 @@ Looked at on 2026-12-06 and not built:
 |---|---|---|---|
 | Better drum transcription | **ADTOF** | CC BY-NC-SA 4.0 | No cleanly licensed model (see the licence rule below). Alternatives: YourMT3 (GPL-3.0, multi-instrument, large), Magenta OaF Drums (TensorFlow, weight licence unconfirmed), or onsets on DrumSep's kick/snare/cymbal stems instead of on the one drum stem. |
 | Finer drum separation | **DrumSep** (`inagoy/drumsep`, 4 stems) | MIT | Separation rather than analysis; an ONNX conversion exists. The better 5–6 stem MDX23C DrumSep weights are community-trained with unclear terms. Needs a design for sub-stems of the drum track. |
-| Better word times | an alignment model (WhisperX style), or word times from Whisper's attention | | whisper.cpp can compute attention-based times for some models; not tried. |
+| Better word times | an alignment model (WhisperX style), or word times from Whisper's attention | | Needs an export of the decoder that also returns its attention; the published ONNX files do not. |
 | Piano notes | Transkun (MIT), MT3 (Apache-2.0) | | No ONNX export confirmed; Basic Pitch covers the piano stem for now. |
 | Section names from a model | none worth it | | `all-in-one` (MIT) needs madmom (non-commercial models); SongFormer pulls in two large foundation models with unclear weight licences. Repeated lyrics would be a cheap, strong hint for the chorus. |
 | Chord progressions and musical concepts | no model | | See "Not built". |
@@ -219,8 +217,9 @@ Choices where there is more than one sensible answer. All are implemented as sta
 | 20 | **One separation (or transcription) at a time; analysis steps next to it**, up to four at once | Everything strictly one after the other; a lane per device | Inference already uses all cores / the GPU; parallel separations mostly add memory pressure. The analysis steps running next to a separation on the CPU slow it down (seen: about 30 s instead of 22 s for a 3:18 song), in exchange for the tempo map showing before the stems are there. |
 | 21 | **Tempo map, sections, chords and analysis results belong to the song, not to one separation**; only the audio and the mix of its stems are per model | Everything per separation | They describe the song and are what the user edits, so they are the same whichever model's stems are shown. The analysis is detected once per song, from the stems of its latest separation, and kept by stem name. |
 | 22 | **No migration for what was on disk before December 2026** (database versions 1 to 3, stem folders named by track id): such a database is set aside and a new one started | Convert old libraries | The app had no users besides its developer then. Migrations will be needed once others use it. |
-| 23 | **Lyrics run on the graphics card through Vulkan** (Metal on macOS), following `separation.device` | CPU only | About 4 s instead of a minute for a 4:14 song on the dev machine. The price: the program links the system's Vulkan loader (`libvulkan.so.1`, `vulkan-1.dll`) and does not start where that is missing, and building needs the Vulkan headers and `glslc` (on Windows the Vulkan SDK). |
+| 23 | **Lyrics run on the graphics card through Vulkan** (Metal on macOS), following `separation.device`; replaced by 27 | CPU only | About 4 s instead of a minute for a 4:14 song on the dev machine. The price: the program links the system's Vulkan loader (`libvulkan.so.1`, `vulkan-1.dll`) and does not start where that is missing, and building needs the Vulkan headers and `glslc` (on Windows the Vulkan SDK). |
 | 24 | **Vocal passages more than 15 dB quieter than the loudest one are not transcribed** | Transcribe everything | Whisper makes up text for what leaked in there ("Musik", subtitle credits); a whispered passage is lost with them. |
 | 25 | **Own time-stretcher for speed and pitch** (WSOLA, then resampling; `crates/audio/src/stretch.rs`), run in the audio callback | Rubber Band (GPL, C++), SoundTouch (LGPL, C++), signalsmith-stretch (MIT, C++), a phase vocoder in Rust | No further C++ library to build on three systems, about 1 % of a core, 300 lines. A library made for it sounds better on drums and at extreme settings; worth hearing the difference before deciding it is good enough. |
 | 26 | **The app's shortcuts are looked up by the app, not by gpui's key bindings**: the window root sees every keystroke gpui resolved without an action (`observe_keystrokes`) and asks `Shortcuts` | gpui key bindings, rebuilt on every change | gpui's bindings cannot be removed one by one (only all at once, which would take the text fields' and dialogs' bindings with them), and MIDI events needed a lookup of their own anyway. One table for both, changeable while the app runs. The price: gpui features built on its bindings (key sequences, showing a binding in a menu) are not available to the app's actions, and precedence rests on text fields, lists and dialogs binding the keys they use. |
+| 27 | **Whisper runs through ONNX Runtime, with the decoding written in the app** (`whisper_onnx.rs`), instead of through whisper.cpp; this replaces 23 | whisper.cpp (`whisper-rs`) | One model runtime instead of two: the executable is 40 MB smaller (164 → 124 MB), no longer links the Vulkan loader, and building needs neither the Vulkan headers nor `glslc`. Without a graphics card the lyrics are faster (35 s instead of 46 s for a 3:15 song on the dev machine). The price: on the graphics card they are slower (15 to 40 s instead of 3 s), the model is larger (760 instead of 575 MB, 4-bit instead of 5-bit weights), and the beam search, the retries and the word times are the app's own code to maintain. Checked on two German songs only; passages with a choir come out worse than with whisper.cpp. |
 
