@@ -7,6 +7,8 @@ license.workspace = true
 [dependencies]
 anyhow = "1.0.105"
 hex = "0.4.3"
+# When updating ort: `build.rs` works around a bug of ort-sys 2.0.0-rc.15 and warns once
+# the version differs; see its header.
 ort = { version = "2.0.0-rc.15", features = ["webgpu"] }
 parking_lot = "0.13.0"
 realfft = "3.5.1"
