@@ -5,7 +5,7 @@ use ort::ep::WebGPU;
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::value::TensorRef;
-use stemsep_audio::AudioBuffer;
+use stem_audio::AudioBuffer;
 
 use crate::models::ModelManifest;
 use crate::stft::Stft;
@@ -77,6 +77,11 @@ fn build_session(path: &Path, gpu: bool) -> ort::Result<Session> {
 /// Opens an inference session for one `.onnx` file on the CPU, using all cores.
 pub fn load_session(path: &Path) -> Result<Session> {
     build_session(path, false).map_err(|e| anyhow!("loading {}: {e}", path.display()))
+}
+
+/// Opens an inference session for one `.onnx` file on the graphics card (`gpu`) or the CPU.
+pub fn load_session_on(path: &Path, gpu: bool) -> Result<Session> {
+    build_session(path, gpu).map_err(|e| anyhow!("loading {}: {e}", path.display()))
 }
 
 /// Opens an inference session on the CPU for a model held in memory: the small analysis

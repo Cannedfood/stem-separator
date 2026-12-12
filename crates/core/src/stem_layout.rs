@@ -171,7 +171,7 @@ mod tests {
 
     #[test]
     fn the_folder_to_open_is_the_one_the_stems_are_in() {
-        let dir = std::env::temp_dir().join(format!("stemsep-layout-open-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("stem-layout-open-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         let stems = dir.join("stems/Song/htdemucs");
         std::fs::create_dir_all(&stems).unwrap();

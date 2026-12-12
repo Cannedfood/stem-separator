@@ -18,7 +18,7 @@ be wrong, what is not built, and which decisions could have gone another way.
 | Settings and their defaults | `crates/core/src/settings.rs` |
 | Processing queue | `crates/core/src/jobs.rs`; what is queued for a song: `crates/app/src/backend.rs` |
 | Song analysis: what is detected and how | `crates/analysis/src/lib.rs`, `steps.rs` and the module of each step |
-| Separation and models | `crates/separator`; exporting models: `tools/export`, `tools/fetch-models.sh` |
+| Separation and models | `crates/separator`; exporting models: `tools/export` |
 | Playback, metronome | `crates/audio/src/engine.rs`; speed and pitch: `stretch.rs` next to it; streaming the stems from disk: `cache.rs` and `loader.rs` |
 | Disk usage, removing stems, models | `crates/app/src/storage_view.rs`; moved files: `reattach_moved` in `crates/core/src/store/songs.rs` |
 | Tempo map and grid | `crates/core/src/tempo.rs` |

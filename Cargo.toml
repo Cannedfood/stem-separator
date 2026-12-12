@@ -14,11 +14,11 @@ opt-level = 1
 opt-level = 3
 
 # DSP-heavy crates are unusably slow without optimisation, even in dev builds.
-[profile.dev.package.stemsep-audio]
+[profile.dev.package.stem-audio]
 opt-level = 3
 
-[profile.dev.package.stemsep-separator]
+[profile.dev.package.stem-separation]
 opt-level = 3
 
-[profile.dev.package.stemsep-analysis]
+[profile.dev.package.stem-analysis]
 opt-level = 3

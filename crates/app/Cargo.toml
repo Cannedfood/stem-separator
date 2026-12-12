@@ -1,16 +1,21 @@
 [package]
-name = "stem-separator"
+name = "stem-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+# The app is started as `stem`.
+[[bin]]
+name = "stem"
+path = "src/main.rs"
 
 [dependencies]
 gpui-kit = "0.13.0"
 anyhow = "1"
 notify = "9.0.0"
-stemsep-core = { path = "../core" }
-stemsep-analysis = { path = "../analysis" }
-stemsep-audio = { path = "../audio" }
-stemsep-separator = { path = "../separator" }
+stem-core = { path = "../core" }
+stem-analysis = { path = "../analysis" }
+stem-audio = { path = "../audio" }
+stem-separation = { path = "../separator" }
 midir = "0.11.2"
 futures = "0.3.34"

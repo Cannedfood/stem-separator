@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
 
 use gpui_kit::{App, Global, KeyContext, Keystroke};
-use stemsep_core::store::TrackOrder;
+use stem_core::store::TrackOrder;
 
 /// What a jump along the song goes by.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

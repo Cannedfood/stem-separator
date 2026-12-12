@@ -569,7 +569,7 @@ mod tests {
     /// leave a peaks cache behind that the next load picks up.
     #[test]
     fn incremental_load_matches_one_shot() {
-        let dir = std::env::temp_dir().join(format!("stemsep-loader-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("stem-loader-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("stem.flac");
         let samples: Vec<f32> = (0..2 * 200_000u64)
@@ -606,7 +606,7 @@ mod tests {
     /// and no more than the room allows is ever there.
     #[test]
     fn streams_any_place_of_a_stem_in_every_format() {
-        let dir = std::env::temp_dir().join(format!("stemsep-stream-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("stem-stream-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         // Longer than the room: 14 chunks at the file's rate.
         let frames = CHUNK_FRAMES * 14 - 1234;

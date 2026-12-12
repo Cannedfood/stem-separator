@@ -33,7 +33,7 @@ use crate::shortcuts_view::{ShortcutsClosed, ShortcutsView};
 use crate::storage_view::{StorageChanged, StorageView};
 use crate::wizard::{SetupFinished, Wizard};
 use gpui_kit::component::button::Button;
-use stemsep_core::Settings;
+use stem_core::Settings;
 
 /// An action was chosen in the search: the window root does it, as for a key.
 struct RunAction(ActionId);

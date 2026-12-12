@@ -4,7 +4,7 @@
 # Models that are already there (name.json present) are left alone.
 set -euo pipefail
 
-root=$(cd "$(dirname "$0")/.." && pwd)
+root=$(cd "$(dirname "$0")/../.." && pwd)
 out=$root/models
 cd "$root/tools/export"
 mkdir -p "$out"

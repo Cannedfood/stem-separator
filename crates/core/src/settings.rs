@@ -207,7 +207,7 @@ mod tests {
 
     #[test]
     fn roundtrip_and_partial_files() {
-        let dir = std::env::temp_dir().join(format!("stemsep-settings-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("stem-settings-{}", std::process::id()));
         let path = dir.join("settings.toml");
         let mut s = Settings::default();
         s.library_folders.push("/music".into());

@@ -1,7 +1,7 @@
 //! Shared signal helpers: mono mixdown, level envelopes, magnitude spectrograms and chroma.
 
 use realfft::RealFftPlanner;
-use stemsep_audio::AudioBuffer;
+use stem_audio::AudioBuffer;
 
 /// Averages all channels into one.
 pub fn mono(audio: &AudioBuffer) -> Vec<f32> {

@@ -3,7 +3,7 @@
 # See SKILL.md next to this file.
 #
 #   headless.sh start [WxH]        start the compositor (default 1400x900)
-#   headless.sh run [ENV=VAL…]     start target/debug/stem-separator inside it
+#   headless.sh run [ENV=VAL…]     start target/debug/stem inside it
 #   headless.sh shot <file.png>    screenshot of the whole virtual screen
 #   headless.sh key <args…>        send keys (arguments are passed to wtype)
 #   headless.sh click <x> <y>      left click at screen coordinates (use `double` for two)
@@ -52,8 +52,12 @@ start)
     fi
     rm -rf "$STATE"; mkdir -p "$STATE"
     size="${2:-1400x900}"
+    # With a scale, the screen keeps its size for the app and for clicks, and screenshots
+    # have that many times the pixels (2 for pictures that should be sharp on any display).
+    scale="${3:-1}"
+    pixels="$((${size%x*} * scale))x$((${size#*x} * scale))"
     cat >"$STATE/config" <<EOF
-output HEADLESS-1 resolution $size position 0 0 scale 1
+output HEADLESS-1 resolution $pixels position 0 0 scale $scale
 default_border none
 default_floating_border none
 focus_follows_mouse no
@@ -90,7 +94,7 @@ run)
         kill "$(cat "$STATE/app.pid")"; sleep 0.3
     fi
     # No DISPLAY: the app must not fall back to X11 on the user's screen.
-    env -u DISPLAY "$@" "$REPO/target/debug/stem-separator" >"$STATE/app.log" 2>&1 &
+    env -u DISPLAY "$@" "$REPO/target/debug/stem" >"$STATE/app.log" 2>&1 &
     echo $! >"$STATE/app.pid"
     echo "started (pid $!); output in $STATE/app.log"
     ;;

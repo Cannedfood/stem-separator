@@ -601,7 +601,7 @@ impl Jobs {
             inner.generation.fetch_add(1, Ordering::Relaxed);
             let weak = Arc::downgrade(inner);
             let spawned = std::thread::Builder::new()
-                .name("stemsep-task".into())
+                .name("stem-task".into())
                 .spawn(move || Self::run(weak, handle, body));
             if let Err(e) = spawned {
                 *job.error.lock() = Some(format!("could not start a thread: {e}"));

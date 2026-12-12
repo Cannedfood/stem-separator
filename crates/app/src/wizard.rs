@@ -13,12 +13,12 @@ use gpui_kit::component::progress::Progress;
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use stemsep_audio::encode::StemFormat;
-use stemsep_core::jobs::format_eta;
-use stemsep_core::settings::free_space;
-use stemsep_core::{Settings, scanner};
-use stemsep_separator::models::{ANALYSIS_MODELS, ModelManifest, all_models, is_url};
-use stemsep_separator::setup::{self, Analyzer, RunState, SetupPlan, SetupRun, StepStatus};
+use stem_audio::encode::StemFormat;
+use stem_core::jobs::format_eta;
+use stem_core::settings::free_space;
+use stem_core::{Settings, scanner};
+use stem_separation::models::{ANALYSIS_MODELS, ModelManifest, all_models, is_url};
+use stem_separation::setup::{self, Analyzer, RunState, SetupPlan, SetupRun, StepStatus};
 
 pub struct SetupFinished;
 
@@ -374,11 +374,11 @@ impl Wizard {
             // Songs separated during setup are analysed there too, unless analysis is off.
             analyze: (self.separate_library && self.base.analysis.auto).then(|| {
                 Analyzer(Arc::new(|store, settings, track_id, job| {
-                    stemsep_analysis::analyze_track(
+                    stem_analysis::analyze_track(
                         store,
                         settings,
                         track_id,
-                        stemsep_analysis::Overwrite::NONE,
+                        stem_analysis::Overwrite::NONE,
                         job,
                     )
                     .map(|report| report.warnings)

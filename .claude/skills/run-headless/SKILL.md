@@ -5,7 +5,7 @@ description: Run, screenshot and operate the Stem Separator app inside a headles
 
 # Running the app headless
 
-The user works on this machine while you do. Starting `target/debug/stem-separator`
+The user works on this machine while you do. Starting `target/debug/stem`
 directly opens a window on their screen that takes the keyboard focus: their typing lands in
 your test window (it has started playback and toggled mutes before), and windows keep
 popping up in front of them. **Never start the app on the user's display.** Run it in a
@@ -41,9 +41,10 @@ say what you could not check instead of checking it in their face.
 
 ```bash
 H=.claude/skills/run-headless/headless.sh
-cargo build -p stem-separator      # build first; `run` starts target/debug/stem-separator
+cargo build -p stem-app            # build first; `run` starts target/debug/stem
 
-$H start                           # once; 1400x900 by default, `start 1920x1080` for another size
+$H start                           # once; 1400x900 by default, `start 1920x1080` for another size,
+                                   # `start 1280x800 2` for screenshots with twice the pixels
 $H run STEMSEP_CONFIG_DIR=/path/to/sandbox/config STEMSEP_OPEN_TRACK=1
 sleep 3                            # window, first frame, stems loading
 $H shot /path/to/scratchpad/shot.png

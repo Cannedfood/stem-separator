@@ -8,10 +8,10 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use stemsep_audio::encode::StemFormat;
-use stemsep_core::Settings;
-use stemsep_core::settings::free_space;
-use stemsep_separator::models::{ANALYSIS_MODELS, CATALOG, ModelManifest, is_url};
+use stem_audio::encode::StemFormat;
+use stem_core::Settings;
+use stem_core::settings::free_space;
+use stem_separation::models::{ANALYSIS_MODELS, CATALOG, ModelManifest, is_url};
 
 use crate::actions::{ActionId, Step, tip};
 use crate::wizard::{DEVICES, can_create_in, device_choice, format_size, stem_format_choice};

@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
-use stemsep_core::jobs::JobHandle;
+use stem_core::jobs::JobHandle;
 
 use crate::models::{ModelManifest, sha256_file};
 

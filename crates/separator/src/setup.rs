@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use stemsep_core::jobs::JobHandle;
-use stemsep_core::{Settings, Store, scanner};
+use stem_core::jobs::JobHandle;
+use stem_core::{Settings, Store, scanner};
 
 use crate::models::ModelManifest;
 use crate::pipeline;
@@ -151,7 +151,7 @@ pub fn start(plan: SetupPlan) -> Arc<SetupRun> {
     });
     let r = run.clone();
     std::thread::Builder::new()
-        .name("stemsep-setup".into())
+        .name("stem-setup".into())
         .spawn(move || {
             execute(&plan, &r);
             *r.state.lock() = if r.cancelled() {
@@ -364,7 +364,7 @@ mod tests {
 
     #[test]
     fn runs_to_the_end_and_collects_warnings() {
-        let dir = std::env::temp_dir().join(format!("stemsep-setup-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("stem-setup-{}", std::process::id()));
         let music = dir.join("music");
         std::fs::create_dir_all(&music).unwrap();
         std::fs::write(music.join("broken.mp3"), b"not audio").unwrap();
@@ -372,7 +372,7 @@ mod tests {
             data_dir: dir.join("data"),
             library_folders: vec![music],
             // No model source, so nothing is downloaded: the default is a real server.
-            separation: stemsep_core::settings::SeparationSettings {
+            separation: stem_core::settings::SeparationSettings {
                 models_base_url: None,
                 ..Default::default()
             },

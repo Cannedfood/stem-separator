@@ -340,7 +340,7 @@ mod tests {
 
     #[test]
     fn a_file_is_replaced_whole_and_a_missing_one_is_none() {
-        let dir = std::env::temp_dir().join(format!("stemsep-songfile-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("stem-songfile-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(BEATS_FILE);
         assert!(read::<BeatsFile>(&path).unwrap().is_none());

@@ -23,16 +23,15 @@ pub mod sections;
 pub mod spectral;
 pub mod steps;
 pub mod tempo_fit;
+pub mod whisper_onnx;
 
 use anyhow::{Context, Result, anyhow, bail};
-use stemsep_audio::{AudioBuffer, decode, resample};
-use stemsep_core::jobs::JobHandle;
-use stemsep_core::store::{
-    Analysis, AutoSection, Beat, Check, Chord, KeyChange, Note, StemActivity,
-};
-use stemsep_core::tempo::TempoMap;
-use stemsep_core::{Settings, Store};
-use stemsep_separator::pipeline::ensure_model;
+use stem_audio::{AudioBuffer, decode, resample};
+use stem_core::jobs::JobHandle;
+use stem_core::store::{Analysis, AutoSection, Beat, Check, Chord, KeyChange, Note, StemActivity};
+use stem_core::tempo::TempoMap;
+use stem_core::{Settings, Store};
+use stem_separation::pipeline::ensure_model;
 
 use crate::beats::BeatTracker;
 use crate::spectral::{Chroma, l2_normalize, mono, power_envelope, power_to_db};
@@ -378,7 +377,7 @@ mod tests {
     fn song_with_everything() -> (Store, i64) {
         let store = Store::open_in_memory().unwrap();
         let id = store
-            .upsert_track(&stemsep_core::store::NewTrack {
+            .upsert_track(&stem_core::store::NewTrack {
                 path: "/music/a.mp3".into(),
                 title: "A".into(),
                 ..Default::default()

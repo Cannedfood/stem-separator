@@ -5,7 +5,7 @@
 //! within [`TOLERANCE_S`], then a new tempo event starts. A steady studio recording becomes
 //! one event; a band that drifts gets an event every few bars.
 
-use stemsep_core::tempo::TempoMap;
+use stem_core::tempo::TempoMap;
 
 /// How far a grid line may be from the detected bar line. Detection itself has a 20 ms raster.
 const TOLERANCE_S: f64 = 0.04;

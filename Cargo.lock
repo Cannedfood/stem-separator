@@ -7353,7 +7353,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
-name = "stem-separator"
+name = "stem-analysis"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "midly",
+ "ort",
+ "realfft",
+ "stem-audio",
+ "stem-core",
+ "stem-separation",
+ "whisper-rs",
+]
+
+[[package]]
+name = "stem-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -7361,28 +7375,14 @@ dependencies = [
  "gpui-kit",
  "midir",
  "notify",
- "stemsep-analysis",
- "stemsep-audio",
- "stemsep-core",
- "stemsep-separator",
+ "stem-analysis",
+ "stem-audio",
+ "stem-core",
+ "stem-separation",
 ]
 
 [[package]]
-name = "stemsep-analysis"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "midly",
- "ort",
- "realfft",
- "stemsep-audio",
- "stemsep-core",
- "stemsep-separator",
- "whisper-rs",
-]
-
-[[package]]
-name = "stemsep-audio"
+name = "stem-audio"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -7395,18 +7395,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "stemsep-cli"
+name = "stem-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "stemsep-analysis",
- "stemsep-audio",
- "stemsep-core",
- "stemsep-separator",
+ "image",
+ "lofty",
+ "stem-analysis",
+ "stem-audio",
+ "stem-core",
+ "stem-separation",
 ]
 
 [[package]]
-name = "stemsep-core"
+name = "stem-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -7425,7 +7427,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "stemsep-separator"
+name = "stem-separation"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -7437,8 +7439,8 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "stemsep-audio",
- "stemsep-core",
+ "stem-audio",
+ "stem-core",
 ]
 
 [[package]]

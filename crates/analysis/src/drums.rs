@@ -6,7 +6,7 @@
 //! rough sorting: toms land with the kick or the snare, and a hi-hat that falls on a snare is
 //! not reported.
 
-use stemsep_core::store::{DRUM_HAT, DRUM_KICK, DRUM_SNARE, Note};
+use stem_core::store::{DRUM_HAT, DRUM_KICK, DRUM_SNARE, Note};
 
 use crate::spectral::{Spectrogram, spectrogram};
 

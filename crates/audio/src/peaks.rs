@@ -223,7 +223,7 @@ mod tests {
         assert_eq!(pieces.levels, whole.levels);
         assert_eq!(pieces.frames, 25_000);
 
-        let dir = std::env::temp_dir().join(format!("stemsep-peaks-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("stem-peaks-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let audio = dir.join("stem.flac");
         std::fs::write(&audio, b"not really audio").unwrap();

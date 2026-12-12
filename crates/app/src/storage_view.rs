@@ -9,9 +9,9 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use stemsep_core::jobs::JobStatus;
-use stemsep_core::store::SongUsage;
-use stemsep_separator::models::{ANALYSIS_MODELS, CATALOG, installed_size, remove_model};
+use stem_core::jobs::JobStatus;
+use stem_core::store::SongUsage;
+use stem_separation::models::{ANALYSIS_MODELS, CATALOG, installed_size, remove_model};
 
 use crate::backend::Backend;
 

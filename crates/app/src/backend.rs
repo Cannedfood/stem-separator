@@ -4,12 +4,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use stemsep_analysis::{Overwrite, steps};
-use stemsep_audio::engine::{Engine, Transport};
-use stemsep_core::jobs::{JobHandle, JobStatus, Jobs, Lane, Summary, Task};
-use stemsep_core::{Settings, Store, scanner};
-use stemsep_separator::models::ModelManifest;
-use stemsep_separator::pipeline;
+use stem_analysis::{Overwrite, steps};
+use stem_audio::engine::{Engine, Transport};
+use stem_core::jobs::{JobHandle, JobStatus, Jobs, Lane, Summary, Task};
+use stem_core::{Settings, Store, scanner};
+use stem_separation::models::ModelManifest;
+use stem_separation::pipeline;
 
 /// Everything the views share that is not UI state.
 pub struct Backend {
@@ -250,7 +250,7 @@ impl Backend {
             },
         );
         if analyse {
-            let beat_model = self.model_task(stemsep_analysis::beats::MODEL_NAME, batch);
+            let beat_model = self.model_task(stem_analysis::beats::MODEL_NAME, batch);
             let key_task = plan.all_but_notes(Overwrite::NONE, Some(separation), beat_model);
             match stems {
                 Some(stems) => plan.notes(&stems, Some(separation), key_task),
@@ -314,7 +314,7 @@ impl Backend {
             .find(&Self::separation_key(track_id))
             .filter(|j| j.is_active())
             .map(|j| j.id);
-        let beat_model = self.model_task(stemsep_analysis::beats::MODEL_NAME, batch);
+        let beat_model = self.model_task(stem_analysis::beats::MODEL_NAME, batch);
         let key_task = plan.all_but_notes(overwrite, separation, beat_model);
         let stems: Vec<String> = self
             .store
@@ -339,7 +339,7 @@ impl Backend {
             return;
         }
         let batch = self.jobs.new_batch();
-        let download = self.model_task(stemsep_analysis::lyrics::MODEL_NAME, batch);
+        let download = self.model_task(stem_analysis::lyrics::MODEL_NAME, batch);
         let separation = self
             .jobs
             .find(&Self::separation_key(track_id))
@@ -356,10 +356,8 @@ impl Backend {
                 .after(download.into_iter().chain(separation)),
             move |job| {
                 let language = (!language.is_empty()).then_some(language.as_str());
-                stemsep_analysis::lyrics::transcribe_track(
-                    &store, &settings, track_id, language, job,
-                )
-                .map(|_| ())
+                stem_analysis::lyrics::transcribe_track(&store, &settings, track_id, language, job)
+                    .map(|_| ())
             },
         );
     }
@@ -386,7 +384,7 @@ const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 fn watch_song_folders(store: &Arc<Store>) {
     let store = Arc::downgrade(store);
     let spawned = std::thread::Builder::new()
-        .name("stemsep-song-folders".into())
+        .name("stem-song-folders".into())
         .spawn(move || {
             loop {
                 std::thread::sleep(WATCH_INTERVAL);

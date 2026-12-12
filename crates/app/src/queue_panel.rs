@@ -1,7 +1,7 @@
 //! The processing queue, shown below the library in the main window while there is something
 //! in it: the tasks that failed, those that run, those that wait and those that have ended,
 //! each with its state, what it waits for and its progress, and a way to cancel it.
-//! Cancelling a task cancels what depends on it; the queue itself is `stemsep_core::jobs`.
+//! Cancelling a task cancels what depends on it; the queue itself is `stem_core::jobs`.
 
 use std::rc::Rc;
 
@@ -10,7 +10,7 @@ use gpui_kit::component::progress::Progress;
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use stemsep_core::jobs::{JobSnapshot, JobStatus, Jobs, format_eta};
+use stem_core::jobs::{JobSnapshot, JobStatus, Jobs, format_eta};
 
 use crate::actions::{ActionId, hint};
 use crate::backend::Backend;
@@ -458,7 +458,7 @@ impl Render for QueuePanel {
 mod tests {
     // Not `super::*`: the UI toolkit's prelude has a `test` attribute of its own.
     use super::Section;
-    use stemsep_core::jobs::JobStatus;
+    use stem_core::jobs::JobStatus;
 
     #[test]
     fn tasks_are_sorted_into_sections_by_how_they_stand() {

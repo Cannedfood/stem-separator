@@ -13,7 +13,7 @@ export const site = {
 /** The folder the site is served from, with a slash at both ends (`base` in astro.config.mjs). */
 export const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
 
-// The files `tools/bundle.sh` puts into `download/` next to the page. A file without `href`
+// The files `tools/publish.mjs --bundle` puts into `download/` next to the page. A file without `href`
 // has not been built yet: it is shown as such.
 const release = `${base}download`;
 

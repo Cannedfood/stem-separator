@@ -8,13 +8,13 @@
 //! tenths of a second on sung words.
 
 use anyhow::{Context, Result, anyhow, bail};
-use stemsep_audio::{AudioBuffer, decode, resample};
-use stemsep_core::jobs::JobHandle;
-use stemsep_core::store::Word;
-use stemsep_core::{Settings, Store};
-use stemsep_separator::ModelManifest;
-use stemsep_separator::demucs::Device;
-use stemsep_separator::pipeline::ensure_model;
+use stem_audio::{AudioBuffer, decode, resample};
+use stem_core::jobs::JobHandle;
+use stem_core::store::Word;
+use stem_core::{Settings, Store};
+use stem_separation::ModelManifest;
+use stem_separation::demucs::Device;
+use stem_separation::pipeline::ensure_model;
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
 use crate::activity::active_regions;

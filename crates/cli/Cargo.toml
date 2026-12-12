@@ -1,12 +1,17 @@
 [package]
-name = "stemsep-cli"
+name = "stem-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 anyhow = "1.0.105"
-stemsep-analysis = { version = "0.1.0", path = "../analysis" }
-stemsep-audio = { version = "0.1.0", path = "../audio" }
-stemsep-core = { version = "0.1.0", path = "../core" }
-stemsep-separator = { version = "0.1.0", path = "../separator" }
+stem-analysis = { version = "0.1.0", path = "../analysis" }
+stem-audio = { version = "0.1.0", path = "../audio" }
+stem-core = { version = "0.1.0", path = "../core" }
+stem-separation = { version = "0.1.0", path = "../separator" }
+
+# For `examples/demo_library.rs`, which makes the library of the website's screenshots.
+[dev-dependencies]
+lofty = "0.26.0"
+image = { version = "0.25", default-features = false, features = ["png"] }

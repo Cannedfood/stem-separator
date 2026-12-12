@@ -1,6 +1,6 @@
 //! Integrated loudness after ITU-R BS.1770 / EBU R 128 (K-weighting, gated), and sample peak.
 
-use stemsep_audio::AudioBuffer;
+use stem_audio::AudioBuffer;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Loudness {

@@ -393,7 +393,7 @@ impl Store {
     pub fn open_in_memory() -> Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let covers = std::env::temp_dir().join(format!(
-            "stemsep-covers-{}-{}",
+            "stem-covers-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
@@ -1442,7 +1442,7 @@ mod tests {
 
     #[test]
     fn a_database_of_version_4_gets_the_new_columns_and_is_read_again() {
-        let dir = std::env::temp_dir().join(format!("stemsep-v4-db-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("stem-v4-db-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("library.db");
@@ -1540,7 +1540,7 @@ mod tests {
 
     #[test]
     fn a_database_from_before_the_migrations_is_set_aside() {
-        let dir = std::env::temp_dir().join(format!("stemsep-old-db-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("stem-old-db-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("library.db");
@@ -1570,7 +1570,7 @@ mod tests {
 
     #[test]
     fn a_database_of_a_newer_version_is_refused() {
-        let dir = std::env::temp_dir().join(format!("stemsep-new-db-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("stem-new-db-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("library.db");

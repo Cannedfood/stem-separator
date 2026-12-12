@@ -3,9 +3,14 @@
 // "stems"), uploading only what changed.
 //
 //   node tools/publish.mjs              build the website, then publish website/dist
-//   node tools/publish.mjs --bundle     publish dist/site as tools/bundle.sh left it: the
-//                                       website, the app download and the models
-//   --skip-build                        publish website/dist as it is
+//   node tools/publish.mjs --bundle     also build the app and publish it with the website:
+//                                       dist/site is put together from the website, the
+//                                       app download (the executable and the shared
+//                                       libraries it needs, as an archive for this
+//                                       machine's system) and the models in ./models
+//                                       (tools/export/fetch-models.sh makes them)
+//   --skip-build                        do not build: publish website/dist, or dist/site,
+//                                       as it is
 //   --dry-run                           only print what would be uploaded and deleted
 //   --purge                             purge the CDN cache even if nothing changed
 //
@@ -36,8 +41,20 @@
 // purpose, not options.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { createReadStream, existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
+import {
+  copyFileSync,
+  cpSync,
+  createReadStream,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+} from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
@@ -130,15 +147,70 @@ async function inParallel(items, work) {
   );
 }
 
-if (!bundle && !skipBuild) {
-  for (const command of ['npm ci', 'npm run build']) {
-    // Through the shell, because npm is a .cmd file on Windows.
-    const run = spawnSync(command, { cwd: join(repo, 'website'), stdio: 'inherit', shell: true });
-    if (run.status !== 0) process.exit(run.status ?? 1);
+// Runs a command and ends the script if it fails. Through the shell, because npm is a .cmd
+// file on Windows.
+function run(command, cwd = repo) {
+  const result = spawnSync(command, { cwd, stdio: 'inherit', shell: true });
+  if (result.status !== 0) process.exit(result.status ?? 1);
+}
+
+// Puts dist/site together: the website, download/<archive> with the app, and models/.
+function bundleSite() {
+  const os = { linux: 'linux', darwin: 'macos', win32: 'windows' }[process.platform];
+  if (!os) throw new Error(`no app download for ${process.platform}`);
+  const arch = { x64: 'x86_64', arm64: 'arm64' }[process.arch] ?? process.arch;
+  const release = join(repo, 'target/release');
+  const exe = os === 'windows' ? 'stem.exe' : 'stem';
+
+  rmSync(local, { recursive: true, force: true });
+  mkdirSync(join(local, 'download'), { recursive: true });
+  cpSync(join(repo, 'website/dist'), local, { recursive: true });
+
+  // Only the app: the executable and the shared libraries next to it (the GPU runtime).
+  // Links are followed, as the libraries are links into a cache.
+  const staging = mkdtempSync(join(tmpdir(), 'stem-separator-'));
+  try {
+    const app = join(staging, 'stem-separator');
+    mkdirSync(app);
+    const libraries = readdirSync(release).filter((name) => /\.(so(\.[\d.]+)?|dylib|dll)$/.test(name));
+    for (const name of [exe, ...libraries]) {
+      copyFileSync(join(release, name), join(app, name));
+    }
+    const archive = `stem-separator-${os}-${arch}.${os === 'windows' ? 'zip' : 'tar.gz'}`;
+    // tar is there on all three systems; on Windows it writes a zip with -a.
+    const flags = os === 'windows' ? '-a -cf' : '-czf';
+    run(`tar ${flags} "${join(local, 'download', archive)}" -C "${staging}" stem-separator`);
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
+  }
+
+  // The models, but not models/reference (data for tests). Hard links where that works:
+  // they are over a gigabyte.
+  const models = join(repo, 'models');
+  if (existsSync(models)) {
+    mkdirSync(join(local, 'models'));
+    for (const name of readdirSync(models)) {
+      if (name === 'reference') continue;
+      const [from, to] = [join(models, name), join(local, 'models', name)];
+      try {
+        linkSync(from, to);
+      } catch {
+        cpSync(from, to, { recursive: true });
+      }
+    }
+  } else {
+    console.log('no ./models: publishing without them (the ones already published stay)');
   }
 }
+
+if (!skipBuild) {
+  if (bundle) run('cargo build --release -p stem-app');
+  run('npm ci', join(repo, 'website'));
+  run('npm run build', join(repo, 'website'));
+  if (bundle) bundleSite();
+}
 if (!existsSync(join(local, 'index.html'))) {
-  console.error(`${local} has no index.html; ${bundle ? 'run tools/bundle.sh first' : 'the build is missing'}`);
+  console.error(`${local} has no index.html: run without --skip-build`);
   process.exit(1);
 }
 try {

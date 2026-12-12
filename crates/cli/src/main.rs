@@ -5,11 +5,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
-use stemsep_audio::engine::{Engine, Song};
-use stemsep_audio::loader;
-use stemsep_core::jobs::JobHandle;
-use stemsep_core::{Settings, Store, scanner};
-use stemsep_separator::{Demucs, Device, models, pipeline};
+use stem_audio::engine::{Engine, Song};
+use stem_audio::loader;
+use stem_core::jobs::JobHandle;
+use stem_core::{Settings, Store, scanner};
+use stem_separation::{Demucs, Device, models, pipeline};
 
 fn read_f32(path: &Path) -> Result<Vec<f32>> {
     let bytes = std::fs::read(path)?;
@@ -79,7 +79,7 @@ fn bench(models_dir: &Path, name: &str, device: Device, seconds: f64) -> Result<
             (state >> 8) as f32 / (1u32 << 24) as f32 - 0.5
         })
         .collect();
-    let audio = stemsep_audio::AudioBuffer::new(rate, 2, samples);
+    let audio = stem_audio::AudioBuffer::new(rate, 2, samples);
     let t = Instant::now();
     demucs.separate(&audio, |_| true)?;
     let elapsed = t.elapsed().as_secs_f64();
@@ -201,12 +201,12 @@ fn main() -> Result<()> {
             let (settings, store) = open()?;
             let id: i64 = id.parse()?;
             // `--overwrite` alone replaces every kind; `--overwrite=tempo,chords` only those.
-            let mut overwrite = stemsep_analysis::Overwrite::NONE;
+            let mut overwrite = stem_analysis::Overwrite::NONE;
             for arg in rest {
                 overwrite = match arg.strip_prefix("--overwrite") {
-                    Some("") => stemsep_analysis::Overwrite::ALL,
+                    Some("") => stem_analysis::Overwrite::ALL,
                     Some(list) if list.starts_with('=') => {
-                        stemsep_analysis::Overwrite::parse(&list[1..])?
+                        stem_analysis::Overwrite::parse(&list[1..])?
                     }
                     _ => bail!("unknown option '{arg}' for analyze"),
                 };
@@ -214,7 +214,7 @@ fn main() -> Result<()> {
             let t = Instant::now();
             let s = store.clone();
             let report = with_progress(move |job| {
-                stemsep_analysis::analyze_track(&s, &settings, id, overwrite, job)
+                stem_analysis::analyze_track(&s, &settings, id, overwrite, job)
             })?;
             let a = &report.analysis;
             println!("analysed in {:.1}s", t.elapsed().as_secs_f64());
@@ -310,9 +310,9 @@ fn main() -> Result<()> {
                     .take(16)
                     .map(|n| {
                         if stem == "drums" {
-                            stemsep_analysis::midi::drum_name(n.pitch).to_string()
+                            stem_analysis::midi::drum_name(n.pitch).to_string()
                         } else {
-                            stemsep_analysis::midi::note_name(n.pitch)
+                            stem_analysis::midi::note_name(n.pitch)
                         }
                     })
                     .collect();
@@ -322,8 +322,8 @@ fn main() -> Result<()> {
                 println!(
                     "  notes     {stem:<7} {:>5}, {} to {}: {} …",
                     of_stem.len(),
-                    stemsep_analysis::midi::note_name(lo),
-                    stemsep_analysis::midi::note_name(hi),
+                    stem_analysis::midi::note_name(lo),
+                    stem_analysis::midi::note_name(hi),
                     first.join(" ")
                 );
             }
@@ -351,7 +351,7 @@ fn main() -> Result<()> {
                 bail!("track {id} has no detected notes; run `analyze` first");
             }
             let map = store.load_tempo_map(id)?;
-            stemsep_analysis::midi::write_midi(Path::new(path), &map, track.duration_s, &notes)?;
+            stem_analysis::midi::write_midi(Path::new(path), &map, track.duration_s, &notes)?;
             println!("wrote {} notes to {path}", notes.len());
             Ok(())
         }
@@ -363,7 +363,7 @@ fn main() -> Result<()> {
             let report = {
                 let store = store.clone();
                 with_progress(move |job| {
-                    stemsep_analysis::lyrics::transcribe_track(
+                    stem_analysis::lyrics::transcribe_track(
                         &store,
                         &settings,
                         id,
@@ -415,11 +415,11 @@ fn main() -> Result<()> {
         }
         _ => {
             eprintln!(
-                "usage:\n  stemsep-cli parity <models_dir> <model> [auto|cpu|gpu]\n  stemsep-cli bench <models_dir> <model> [auto|cpu|gpu] [seconds]\n  \
-                 stemsep-cli install-model <export_dir> <model>\n  \
-                 stemsep-cli scan <folder>\n  stemsep-cli list [query]\n  stemsep-cli separate <track_id> [model]\n  \
-                 stemsep-cli analyze <track_id> [--overwrite[=tempo,sections,chords]]\n  stemsep-cli midi <track_id> <file.mid>\n  \
-                 stemsep-cli lyrics <track_id> [language]\n  stemsep-cli play <track_id> [loop_start_s loop_end_s]"
+                "usage:\n  stem-cli parity <models_dir> <model> [auto|cpu|gpu]\n  stem-cli bench <models_dir> <model> [auto|cpu|gpu] [seconds]\n  \
+                 stem-cli install-model <export_dir> <model>\n  \
+                 stem-cli scan <folder>\n  stem-cli list [query]\n  stem-cli separate <track_id> [model]\n  \
+                 stem-cli analyze <track_id> [--overwrite[=tempo,sections,chords]]\n  stem-cli midi <track_id> <file.mid>\n  \
+                 stem-cli lyrics <track_id> [language]\n  stem-cli play <track_id> [loop_start_s loop_end_s]"
             );
             Ok(())
         }

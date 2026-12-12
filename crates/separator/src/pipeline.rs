@@ -1,10 +1,10 @@
 //! The whole separation job for one track: model → decode → separate → write stems → store.
 
 use anyhow::{Context, Result, anyhow, bail};
-use stemsep_audio::{decode, encode, resample};
-use stemsep_core::jobs::JobHandle;
-use stemsep_core::store::Separation;
-use stemsep_core::{Settings, Store};
+use stem_audio::{decode, encode, resample};
+use stem_core::jobs::JobHandle;
+use stem_core::store::Separation;
+use stem_core::{Settings, Store};
 
 use crate::demucs::{Demucs, Device};
 use crate::download::download_model;
@@ -90,7 +90,7 @@ pub fn separate_track(
             let path = tmp_dir.join(&file);
             encode::write_stem(&path, stem, format)?;
             // Lets the waveform appear at once when the song is opened; optional.
-            stemsep_audio::loader::cache_peaks(&path, stem).ok();
+            stem_audio::loader::cache_peaks(&path, stem).ok();
             rows.push((name.clone(), final_dir.join(file)));
         }
         job.check_cancelled()?;

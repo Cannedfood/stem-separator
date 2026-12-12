@@ -5,7 +5,7 @@ converted files are published by the whisper.cpp project. Nothing is converted h
 file is downloaded as it is and gets a manifest like the exported models.
 
     uv run fetch_whisper.py --out ../../models
-    cargo run -p stemsep-cli -- install-model models whisper
+    cargo run -p stem-cli -- install-model models whisper
 
 The default is large-v3-turbo with 5-bit quantisation (about 575 MB): the small models make
 too many mistakes on sung text. Another file of that repository can be named with --file.

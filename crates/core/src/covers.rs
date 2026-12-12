@@ -86,8 +86,7 @@ mod tests {
     }
 
     fn dir(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("stemsep-covers-{}-{name}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("stem-covers-{}-{name}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
         dir

@@ -10,8 +10,8 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, MoveDown, MoveUp
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use stemsep_core::jobs::{JobStatus, format_eta};
-use stemsep_core::store::{Track, TrackOrder};
+use stem_core::jobs::{JobStatus, format_eta};
+use stem_core::store::{Track, TrackOrder};
 
 use crate::backend::{Backend, format_duration};
 

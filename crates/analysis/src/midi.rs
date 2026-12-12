@@ -6,8 +6,8 @@ use std::path::Path;
 use anyhow::{Result, anyhow};
 use midly::num::{u4, u7, u15, u24, u28};
 use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
-use stemsep_core::store::{DRUM_HAT, DRUM_KICK, DRUM_SNARE, Note};
-use stemsep_core::tempo::TempoMap;
+use stem_core::store::{DRUM_HAT, DRUM_KICK, DRUM_SNARE, Note};
+use stem_core::tempo::TempoMap;
 
 use crate::key::NOTE_NAMES;
 

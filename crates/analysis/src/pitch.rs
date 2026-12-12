@@ -8,8 +8,8 @@
 use anyhow::{Result, anyhow, bail};
 use ort::session::Session;
 use ort::value::TensorRef;
-use stemsep_core::store::Note;
-use stemsep_separator::demucs::load_session_from_memory;
+use stem_core::store::Note;
+use stem_separation::demucs::load_session_from_memory;
 
 static MODEL: &[u8] = include_bytes!("../models/swift_f0.onnx");
 

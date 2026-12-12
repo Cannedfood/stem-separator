@@ -8,7 +8,7 @@ use gpui_kit::component::input::{Escape, Input, InputEvent, InputState, MoveDown
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use stemsep_core::store::Track;
+use stem_core::store::Track;
 
 use crate::actions::{self, ActionId, Scope};
 use crate::backend::{Backend, format_duration};

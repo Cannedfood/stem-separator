@@ -13,19 +13,19 @@ use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use stemsep_analysis::Overwrite;
-use stemsep_analysis::midi::{drum_name, note_name};
-use stemsep_audio::encode::StemFormat;
-use stemsep_audio::engine::effective_gains;
-use stemsep_audio::loader;
-use stemsep_audio::peaks::Peaks;
-use stemsep_core::jobs::{JobStatus, format_eta};
-use stemsep_core::store::{
+use stem_analysis::Overwrite;
+use stem_analysis::midi::{drum_name, note_name};
+use stem_audio::encode::StemFormat;
+use stem_audio::engine::effective_gains;
+use stem_audio::loader;
+use stem_audio::peaks::Peaks;
+use stem_core::jobs::{JobStatus, format_eta};
+use stem_core::store::{
     Analysis, Check, Chord, DRUM_HAT, DRUM_KICK, DRUM_SNARE, KeyChange, NO_CHORD, Section, Track,
     Word,
 };
-use stemsep_core::tempo::{GridKind, GridLevel, GridLine, Position, TempoMap};
-use stemsep_separator::models::CATALOG;
+use stem_core::tempo::{GridKind, GridLevel, GridLine, Position, TempoMap};
+use stem_separation::models::CATALOG;
 
 use crate::actions::{ActionId, Step, tip};
 use crate::backend::{Backend, format_time};
@@ -821,7 +821,7 @@ impl DawView {
     /// Shows a song whose audio is still arriving: mixer, waveforms as far as known, playable.
     fn show_loading_song(
         &mut self,
-        separation: &stemsep_core::store::Separation,
+        separation: &stem_core::store::Separation,
         load: &Arc<loader::SongLoad>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1036,7 +1036,7 @@ impl DawView {
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(path))) = rx.await else { return };
             let result = store.notes(track.id).and_then(|notes| {
-                stemsep_analysis::midi::write_midi(&path, &map, duration_s, &notes)
+                stem_analysis::midi::write_midi(&path, &map, duration_s, &notes)
                     .map(|_| notes.len())
             });
             this.update(cx, |this, cx| {
@@ -3963,7 +3963,7 @@ impl DawView {
             .flatten()
             .ok_or("This song has no stems yet: separate it first")?;
         let paths: Vec<_> = separation.stems.into_iter().map(|s| s.path).collect();
-        stemsep_core::stem_layout::folder_to_open(&paths)
+        stem_core::stem_layout::folder_to_open(&paths)
             .ok_or("The folder with this song's stems is missing")
     }
 
@@ -4232,7 +4232,7 @@ impl DawView {
         if let Some(track) = &self.track {
             let separation = self.backend.jobs.find(&Backend::separation_key(track.id));
             let analysis = self.backend.analysis_summary(track.id);
-            let percent = |j: &stemsep_core::jobs::JobSnapshot| {
+            let percent = |j: &stem_core::jobs::JobSnapshot| {
                 j.fraction()
                     .map(|f| format!(" {:.0}%", f * 100.0))
                     .unwrap_or_default()

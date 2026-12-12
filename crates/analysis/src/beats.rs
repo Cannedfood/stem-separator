@@ -10,8 +10,8 @@ use anyhow::{Result, anyhow, bail};
 use ort::session::Session;
 use ort::value::TensorRef;
 use realfft::RealFftPlanner;
-use stemsep_separator::ModelManifest;
-use stemsep_separator::demucs::load_session;
+use stem_separation::ModelManifest;
+use stem_separation::demucs::load_session;
 
 pub const MODEL_NAME: &str = "beat_this";
 /// Sample rate the model expects (mono).

@@ -259,7 +259,7 @@ mod tests {
             })
             .collect();
         let audio = AudioBuffer::new(44100, 2, samples);
-        let path = std::env::temp_dir().join(format!("stemsep-flac-{}.flac", std::process::id()));
+        let path = std::env::temp_dir().join(format!("stem-flac-{}.flac", std::process::id()));
         write_flac(&path, &audio).unwrap();
         let back = crate::decode::decode_file(&path).unwrap();
         std::fs::remove_file(&path).ok();
@@ -299,11 +299,8 @@ mod tests {
 
     fn roundtrip(format: StemFormat) -> (AudioBuffer, AudioBuffer, [usize; 2]) {
         let (audio, at) = clicks();
-        let path = std::env::temp_dir().join(format!(
-            "stemsep-enc-{}.{}",
-            std::process::id(),
-            format.id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("stem-enc-{}.{}", std::process::id(), format.id()));
         write_stem(&path, &audio, format).unwrap();
         let back = crate::decode::decode_file(&path).unwrap();
         std::fs::remove_file(&path).ok();

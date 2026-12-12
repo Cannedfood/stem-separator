@@ -10,14 +10,15 @@ sample, learn a part or play along. Everything runs on your own computer.
 You need [Rust](https://rustup.rs) for the app, and Node.js for the website.
 
 ```bash
-cargo run --release -p stem-separator
+cargo run --release -p stem-app
 ```
 
-- `tools/fetch-models.sh` exports or downloads the models into `models/`.
-- `tools/build.sh` builds the release app and the website.
-- `tools/bundle.sh` assembles `dist/site/`: the website, the app download and the models.
 - `node tools/publish.mjs` builds and publishes the website, uploading only what changed
-  (`--bundle` publishes `dist/site` instead, `--dry-run` only shows what would happen).
+  (`--bundle` also builds the app and publishes it and the models, `--dry-run` only shows
+  what would happen).
+- `tools/screenshots.sh` takes the website's screenshots anew (Linux only).
+- `tools/export/fetch-models.sh` exports or downloads the models into `models/`; the
+  scripts it uses are next to it.
 
 ## Principles
 

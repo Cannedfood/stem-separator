@@ -1,8 +1,8 @@
 //! Quality checks on a song and its stems: clipping, stems with nothing in them, and one
 //! stem leaking into another.
 
-use stemsep_audio::AudioBuffer;
-use stemsep_core::store::Check;
+use stem_audio::AudioBuffer;
+use stem_core::store::Check;
 
 use crate::spectral::power_to_db;
 
