@@ -20,6 +20,8 @@ pub struct Settings {
     pub stems_dir: Option<PathBuf>,
     pub library_folders: Vec<PathBuf>,
     pub setup_completed: bool,
+    /// The library and queue on the left are hidden, leaving the whole window to the song.
+    pub sidebar_collapsed: bool,
     pub separation: SeparationSettings,
     pub analysis: AnalysisSettings,
     pub audio: AudioSettings,
@@ -66,6 +68,7 @@ impl Default for Settings {
             stems_dir: None,
             library_folders: Vec::new(),
             setup_completed: false,
+            sidebar_collapsed: false,
             separation: SeparationSettings::default(),
             analysis: AnalysisSettings::default(),
             audio: AudioSettings::default(),

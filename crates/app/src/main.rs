@@ -27,6 +27,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::component::*;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::backend::Backend;
@@ -51,7 +52,7 @@ pub(crate) fn shortcut(key: &str) -> String {
     )
 }
 
-gpui_kit::actions!(app, [OpenSettings, FocusSearch, Quit]);
+gpui_kit::actions!(app, [OpenSettings, FocusSearch, ToggleSidebar, Quit]);
 
 struct Workspace {
     backend: Rc<Backend>,
@@ -127,6 +128,33 @@ impl Workspace {
         }
     }
 
+    fn sidebar_collapsed(&self) -> bool {
+        self.backend.settings.borrow().sidebar_collapsed
+    }
+
+    /// Hides or shows the library and the queue. The choice is kept across launches.
+    fn set_sidebar_collapsed(
+        &mut self,
+        collapsed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sidebar_collapsed() == collapsed {
+            return;
+        }
+        self.backend.settings.borrow_mut().sidebar_collapsed = collapsed;
+        self.backend.save_settings();
+        if collapsed {
+            // The keyboard must not stay in a search field or queue that is no longer there.
+            self.daw.update(cx, |daw, cx| daw.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_sidebar_collapsed(!self.sidebar_collapsed(), window, cx);
+    }
+
     /// Moves the keyboard into the queue, or back to the song view when it is there already.
     fn toggle_queue_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let queue = self.queue.read(cx);
@@ -134,6 +162,7 @@ impl Workspace {
         if queue.is_focused(window, cx) || !queue.shown() {
             self.daw.update(cx, |daw, cx| daw.focus(window, cx));
         } else {
+            self.set_sidebar_collapsed(false, window, cx);
             self.queue.update(cx, |queue, cx| queue.focus(window, cx));
         }
         cx.notify();
@@ -175,11 +204,13 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let library = self.library.clone();
         daw::bind_shortcuts(div().key_context("Workspace"), &self.daw)
-            .on_action(move |_: &FocusSearch, window, cx| {
-                library.update(cx, |library, cx| library.focus_search(window, cx))
-            })
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                // Searching needs the search field: bring the sidebar back first.
+                this.set_sidebar_collapsed(false, window, cx);
+                this.library
+                    .update(cx, |library, cx| library.focus_search(window, cx))
+            }))
             .on_action(
                 cx.listener(|this, _: &ToggleQueue, window, cx| {
                     this.toggle_queue_focus(window, cx)
@@ -190,15 +221,17 @@ impl Render for Workspace {
             .min_h_0()
             // The library with the queue below it: what runs in the background is always in
             // the same place, next to the songs it is about.
-            .child(
-                div()
-                    .v_flex()
-                    .w(px(300.))
-                    .h_full()
-                    .flex_shrink_0()
-                    .child(div().flex_1().min_h_0().child(self.library.clone()))
-                    .child(self.queue.clone()),
-            )
+            .when(!self.sidebar_collapsed(), |d| {
+                d.child(
+                    div()
+                        .v_flex()
+                        .w(px(300.))
+                        .h_full()
+                        .flex_shrink_0()
+                        .child(div().flex_1().min_h_0().child(self.library.clone()))
+                        .child(self.queue.clone()),
+                )
+            })
             .child(self.daw.clone())
     }
 }
@@ -279,6 +312,14 @@ impl Shell {
         cx.notify();
     }
 
+    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Screen::Workspace(workspace) = &self.screen {
+            workspace.update(cx, |workspace, cx| workspace.toggle_sidebar(window, cx));
+            // The button in the title bar names what it will do next.
+            cx.notify();
+        }
+    }
+
     fn workspace(window: &mut Window, cx: &mut Context<Self>) -> Screen {
         match Backend::new() {
             Ok(backend) => {
@@ -301,9 +342,33 @@ impl Render for Shell {
             .on_action(
                 cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
             )
+            .on_action(
+                cx.listener(|this, _: &ToggleSidebar, window, cx| this.toggle_sidebar(window, cx)),
+            )
             .child(
                 TitleBar::new()
-                    .child(div().text_sm().child("Stem Separator"))
+                    .child(
+                        div()
+                            .h_flex()
+                            .gap_3()
+                            .child(div().text_sm().child("Stem Separator"))
+                            .children(match &self.screen {
+                                Screen::Workspace(workspace) => Some(
+                                    Button::new("toggle-sidebar")
+                                        .xsmall()
+                                        .label(if workspace.read(cx).sidebar_collapsed() {
+                                            "Show library"
+                                        } else {
+                                            "Hide library"
+                                        })
+                                        .tooltip(shortcut("B"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_sidebar(window, cx)
+                                        })),
+                                ),
+                                _ => None,
+                            }),
+                    )
                     .children(matches!(self.screen, Screen::Workspace(_)).then(|| {
                         div().pr_2().child(
                             Button::new("settings")
@@ -345,6 +410,7 @@ fn main() {
             cx.bind_keys([
                 KeyBinding::new(primary!(","), OpenSettings, Some("Workspace")),
                 KeyBinding::new(primary!("f"), FocusSearch, Some("Workspace")),
+                KeyBinding::new(primary!("b"), ToggleSidebar, Some("Workspace")),
                 KeyBinding::new(primary!("q"), Quit, None),
             ]);
             cx.on_action(|_: &Quit, cx| cx.quit());
