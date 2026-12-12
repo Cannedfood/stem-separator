@@ -7,5 +7,6 @@ pub mod engine;
 pub mod loader;
 pub mod peaks;
 pub mod resample;
+pub mod stretch;
 
 pub use buffer::AudioBuffer;

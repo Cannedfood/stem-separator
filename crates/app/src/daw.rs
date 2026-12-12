@@ -46,6 +46,10 @@ actions!(
         ToggleLyrics,
         ToggleClick,
         ToggleCountIn,
+        Slower,
+        Faster,
+        PitchDown,
+        PitchUp,
         EditChord,
         AddChord,
         EditSection,
@@ -100,6 +104,10 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("l", ToggleLyrics, ctx),
         KeyBinding::new("k", ToggleClick, ctx),
         KeyBinding::new("shift-k", ToggleCountIn, ctx),
+        KeyBinding::new(",", Slower, ctx),
+        KeyBinding::new(".", Faster, ctx),
+        KeyBinding::new("shift-down", PitchDown, ctx),
+        KeyBinding::new("shift-up", PitchUp, ctx),
         KeyBinding::new("c", EditChord, ctx),
         KeyBinding::new("shift-c", AddChord, ctx),
         KeyBinding::new("s", EditSection, ctx),
@@ -124,6 +132,12 @@ pub fn init(cx: &mut App) {
     stem_keys!("1" Mute1 Solo1, "2" Mute2 Solo2, "3" Mute3 Solo3, "4" Mute4 Solo4, "5" Mute5 Solo5,
                "6" Mute6 Solo6, "7" Mute7 Solo7, "8" Mute8 Solo8, "9" Mute9 Solo9);
 }
+
+/// Playback speed in percent: the range offered and the size of a step.
+const SPEED_RANGE: std::ops::RangeInclusive<i32> = 50..=150;
+const SPEED_STEP: i32 = 5;
+/// How far a song can be moved up or down, in semitones.
+const PITCH_RANGE: std::ops::RangeInclusive<i32> = -12..=12;
 
 /// True while the keyboard belongs to a text field, where plain keys must type.
 fn typing(window: &Window) -> bool {
@@ -179,6 +193,14 @@ pub fn bind_shortcuts(mut el: Div, daw: &Entity<DawView>) -> Div {
     el = on::<ToggleLyrics>(el, daw, |d, _, cx| d.toggle_lyrics(cx));
     el = on::<ToggleClick>(el, daw, |d, _, cx| d.toggle_click(cx));
     el = on::<ToggleCountIn>(el, daw, |d, _, cx| d.toggle_count_in(cx));
+    el = on::<Slower>(el, daw, |d, _, cx| {
+        d.set_speed(d.speed_percent - SPEED_STEP, cx)
+    });
+    el = on::<Faster>(el, daw, |d, _, cx| {
+        d.set_speed(d.speed_percent + SPEED_STEP, cx)
+    });
+    el = on::<PitchDown>(el, daw, |d, _, cx| d.set_pitch(d.pitch_semitones - 1, cx));
+    el = on::<PitchUp>(el, daw, |d, _, cx| d.set_pitch(d.pitch_semitones + 1, cx));
     el = on::<EditChord>(el, daw, |d, w, cx| d.chord_at_playhead(false, w, cx));
     el = on::<AddChord>(el, daw, |d, w, cx| d.chord_at_playhead(true, w, cx));
     el = on::<EditSection>(el, daw, |d, w, cx| d.section_at_playhead(false, w, cx));
@@ -504,6 +526,10 @@ pub struct DawView {
     reload_on_done: bool,
     /// The model whose "Delete" in the analysis dialog was clicked once.
     confirm_delete: Option<String>,
+    /// Playback speed in percent of the recorded one, and the pitch change in semitones.
+    /// Both go back to normal when another song is opened.
+    speed_percent: i32,
+    pitch_semitones: i32,
     /// The tempo map and song length the metronome was last given the beats of.
     click_synced: Option<(TempoMap, f64)>,
     /// Choice in the analysis dialog: what analysing again may replace. Back to nothing
@@ -585,6 +611,8 @@ impl DawView {
             separated_models: Vec::new(),
             reload_on_done: false,
             confirm_delete: None,
+            speed_percent: 100,
+            pitch_semitones: 0,
             click_synced: None,
             overwrite: Overwrite::NONE,
             loading: None,
@@ -599,6 +627,12 @@ impl DawView {
     /// Opens a song with its most recently made stems.
     pub fn open_track(&mut self, track_id: i64, window: &mut Window, cx: &mut Context<Self>) {
         self.reload_on_done = false;
+        if self.track.as_ref().map(|t| t.id) != Some(track_id) {
+            // What suited the last song (its key, how hard it was) says nothing about this one.
+            self.speed_percent = 100;
+            self.pitch_semitones = 0;
+            self.apply_speed_and_pitch();
+        }
         self.open(track_id, None, window, cx);
     }
 
@@ -1766,10 +1800,35 @@ impl DawView {
             let bar = self.tempo.position_at(start).bar;
             let signature = self.tempo.signature_at_bar(bar);
             let beat_s = 60.0 / self.tempo.tempo_at_bar(bar) * 4.0 / signature.denominator as f64;
-            t.play_with_count_in(signature.numerator, beat_s);
+            // Counted in at the speed the song will play at.
+            t.play_with_count_in(
+                signature.numerator,
+                beat_s * 100.0 / self.speed_percent as f64,
+            );
         } else {
             t.play()
         }
+        cx.notify();
+    }
+
+    fn apply_speed_and_pitch(&self) {
+        self.backend.transport.set_speed_and_pitch(
+            self.speed_percent as f64 / 100.0,
+            self.pitch_semitones as f64,
+        );
+    }
+
+    /// Playback speed in percent; the pitch stays.
+    fn set_speed(&mut self, percent: i32, cx: &mut Context<Self>) {
+        self.speed_percent = percent.clamp(*SPEED_RANGE.start(), *SPEED_RANGE.end());
+        self.apply_speed_and_pitch();
+        cx.notify();
+    }
+
+    /// Moves the song up or down by semitones; the speed stays.
+    fn set_pitch(&mut self, semitones: i32, cx: &mut Context<Self>) {
+        self.pitch_semitones = semitones.clamp(*PITCH_RANGE.start(), *PITCH_RANGE.end());
+        self.apply_speed_and_pitch();
         cx.notify();
     }
 
@@ -3743,6 +3802,7 @@ impl DawView {
         };
 
         let audio = self.backend.settings.borrow().audio.clone();
+        let (speed, pitch) = (self.speed_percent, self.pitch_semitones);
         let mut bar = div()
             .h_flex()
             .h(px(46.0))
@@ -3830,6 +3890,77 @@ impl DawView {
                     .tooltip("One bar of clicks before playback starts (Shift+K)")
                     .selected(audio.count_in)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_count_in(cx))),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .gap_1()
+                    .child(div().text_xs().text_color(muted_fg).child("Speed"))
+                    .child(
+                        Button::new("slower")
+                            .xsmall()
+                            .label("−")
+                            .tooltip("Slower, at the same pitch (,)")
+                            .disabled(speed <= *SPEED_RANGE.start())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_speed(this.speed_percent - SPEED_STEP, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("speed")
+                            .xsmall()
+                            .label(format!("{speed}%"))
+                            .tooltip("Back to the recorded speed")
+                            .selected(speed != 100)
+                            .on_click(cx.listener(|this, _, _, cx| this.set_speed(100, cx))),
+                    )
+                    .child(
+                        Button::new("faster")
+                            .xsmall()
+                            .label("+")
+                            .tooltip("Faster, at the same pitch (.)")
+                            .disabled(speed >= *SPEED_RANGE.end())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_speed(this.speed_percent + SPEED_STEP, cx)
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .gap_1()
+                    .child(div().text_xs().text_color(muted_fg).child("Pitch"))
+                    .child(
+                        Button::new("pitch-down")
+                            .xsmall()
+                            .label("−")
+                            .tooltip("A semitone down, at the same speed (Shift+Down)")
+                            .disabled(pitch <= *PITCH_RANGE.start())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_pitch(this.pitch_semitones - 1, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("pitch")
+                            .xsmall()
+                            .label(match pitch {
+                                0 => "0".to_string(),
+                                p => format!("{p:+}"),
+                            })
+                            .tooltip("Semitones up or down. Click: back to the recorded pitch")
+                            .selected(pitch != 0)
+                            .on_click(cx.listener(|this, _, _, cx| this.set_pitch(0, cx))),
+                    )
+                    .child(
+                        Button::new("pitch-up")
+                            .xsmall()
+                            .label("+")
+                            .tooltip("A semitone up, at the same speed (Shift+Up)")
+                            .disabled(pitch >= *PITCH_RANGE.end())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_pitch(this.pitch_semitones + 1, cx)
+                            })),
+                    ),
             );
 
         if let Some((a, b)) = self.selection {

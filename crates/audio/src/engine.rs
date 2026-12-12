@@ -5,6 +5,9 @@
 //!
 //! The metronome is mixed in here too: a short tone at each beat the caller names (it knows
 //! the tempo map), and, if asked for when playback starts, a count-in before the song moves.
+//!
+//! At normal speed and pitch the stems are mixed straight to the output. At any other
+//! setting the mix goes through `stretch::Stretcher`; the clicks do not, so they stay sharp.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -13,6 +16,8 @@ use anyhow::{Result, anyhow};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
 use crossbeam_channel::{Receiver, Sender};
+
+use crate::stretch::Stretcher;
 
 pub const MAX_STEMS: usize = 16;
 const NO_SEEK: u64 = u64::MAX;
@@ -118,6 +123,9 @@ struct Shared {
     /// Set by `play_with_count_in`, taken by the mixer: beats to count, and their length.
     count_in_beats: AtomicU32,
     count_in_interval: AtomicU64,
+    /// How fast the song moves and its frequency ratio, as `f32` bits; 1 = as recorded.
+    speed: AtomicU32,
+    pitch: AtomicU32,
 }
 
 enum Command {
@@ -154,10 +162,13 @@ pub struct Mixer {
     clicks: Arc<[Click]>,
     /// The first click at or after the position the mixer expects to play next.
     next_click: usize,
-    /// That position: anything else means a seek or a loop wrap happened.
-    click_expect: u64,
+    /// The position the clicks were last looked at for.
+    click_last: u64,
     voice: Option<Voice>,
     count_in: Option<CountIn>,
+    stretch: Stretcher,
+    /// Whether the last frame went through `stretch`.
+    stretching: bool,
 }
 
 impl Mixer {
@@ -182,6 +193,25 @@ impl Mixer {
         sample
     }
 
+    /// Starts a click if the song has reached the next beat at `pos`.
+    fn click_at(&mut self, pos: u64) {
+        // Playback moves on by a frame or a few (when sped up); anything else is a seek or
+        // a loop going round, and the next beat is looked up again.
+        if pos < self.click_last || pos > self.click_last.saturating_add(8) {
+            self.next_click = self.clicks.partition_point(|c| c.frame < pos);
+        }
+        while let Some(click) = self.clicks.get(self.next_click)
+            && click.frame <= pos
+        {
+            self.voice = Some(Voice {
+                n: 0,
+                accent: click.accent,
+            });
+            self.next_click += 1;
+        }
+        self.click_last = pos;
+    }
+
     /// Fills `out` (interleaved, `channels` per frame).
     pub fn process(&mut self, out: &mut [f32], channels: usize) {
         while let Ok(cmd) = self.rx.try_recv() {
@@ -190,7 +220,7 @@ impl Mixer {
                     let old = std::mem::replace(&mut self.clicks, clicks);
                     let _ = self.click_trash.try_send(old);
                     // Look the next click up again.
-                    self.click_expect = u64::MAX;
+                    self.click_last = u64::MAX;
                 }
                 Command::Load(song) => {
                     if let Some(old) = std::mem::replace(&mut self.song, song) {
@@ -199,6 +229,7 @@ impl Mixer {
                     self.pos = 0;
                     self.master = 0.0;
                     self.count_in = None;
+                    self.stretch.reset(0);
                     for (i, g) in self.gains.iter_mut().enumerate() {
                         *g = f32::from_bits(self.shared.gains[i].load(Ordering::Relaxed));
                     }
@@ -209,6 +240,7 @@ impl Mixer {
         if seek != NO_SEEK {
             self.pos = seek;
             self.master = 0.0; // fade in at the new position
+            self.stretch.reset(seek);
         }
 
         let Some(song) = self.song.clone() else {
@@ -239,6 +271,48 @@ impl Mixer {
         let loop_start = self.shared.loop_start.load(Ordering::Relaxed).min(frames);
         let loop_end = self.shared.loop_end.load(Ordering::Relaxed).min(frames);
         let looping = loop_on && loop_end > loop_start + 2 * fade as u64;
+        let speed = f32::from_bits(self.shared.speed.load(Ordering::Relaxed)) as f64;
+        let pitch = f32::from_bits(self.shared.pitch.load(Ordering::Relaxed)) as f64;
+        let stretching = (speed - 1.0).abs() > 1e-4 || (pitch - 1.0).abs() > 1e-4;
+        if stretching != self.stretching {
+            // The stretched signal runs a little behind: start it where the song is, and
+            // fade in, as after a seek.
+            self.stretching = stretching;
+            self.stretch.reset(self.pos);
+            self.master = 0.0;
+        }
+        if stretching {
+            // The windows of the stretcher overlap, which smooths the gains already.
+            self.gains = targets;
+        }
+        let gains = targets;
+        // The mixed song at a frame position, for the stretcher: the loop goes round in
+        // it, with the same fades at its ends as below.
+        let mut source = |p: i64| -> [f32; 2] {
+            if p < 0 {
+                return [0.0; 2];
+            }
+            let mut p = p as u64;
+            if looping && p >= loop_end {
+                p = loop_start + (p - loop_end) % (loop_end - loop_start);
+            }
+            if p >= frames {
+                return [0.0; 2];
+            }
+            let mut edge = 1.0f32;
+            if looping && p >= loop_start {
+                let to_end = (loop_end - p) as f32;
+                let from_start = (p - loop_start + 1) as f32;
+                edge = (to_end / fade).min(from_start / fade).min(1.0);
+            }
+            let idx = p as usize * 2;
+            let (mut l, mut r) = (0f32, 0f32);
+            for (stem, gain) in song.stems.iter().zip(gains).take(n_stems) {
+                l += stem.get(idx) * gain;
+                r += stem.get(idx + 1) * gain;
+            }
+            [l * edge, r * edge]
+        };
 
         for frame in out.chunks_mut(channels) {
             let playing = self.shared.playing.load(Ordering::Relaxed);
@@ -286,49 +360,47 @@ impl Mixer {
             }
             if looping && self.pos >= loop_end {
                 self.pos = loop_start;
+                if stretching {
+                    self.stretch.reset(self.pos);
+                }
+            }
+            let (mut l, mut r) = (0f32, 0f32);
+            if stretching {
+                let looped = looping.then_some((loop_start, loop_end));
+                let ([sl, sr], pos) = self.stretch.next(speed, pitch, looped, &mut source);
+                self.pos = pos;
+                (l, r) = (sl * self.master, sr * self.master);
             }
             if self.pos >= frames {
                 // End of song: stop and rewind.
                 self.shared.playing.store(false, Ordering::Relaxed);
                 self.pos = if looping { loop_start } else { 0 };
                 self.master = 0.0;
+                self.stretch.reset(self.pos);
                 frame.fill(0.0);
                 continue;
             }
-            let mut edge = 1.0f32;
-            if looping && self.pos >= loop_start {
-                let to_end = (loop_end - self.pos) as f32;
-                let from_start = (self.pos - loop_start + 1) as f32;
-                edge = (to_end / fade).min(from_start / fade).min(1.0);
+            if !stretching {
+                let mut edge = 1.0f32;
+                if looping && self.pos >= loop_start {
+                    let to_end = (loop_end - self.pos) as f32;
+                    let from_start = (self.pos - loop_start + 1) as f32;
+                    edge = (to_end / fade).min(from_start / fade).min(1.0);
+                }
+                let idx = self.pos as usize * 2;
+                for i in 0..n_stems {
+                    self.gains[i] += (targets[i] - self.gains[i]) * gain_coef;
+                    let g = self.gains[i];
+                    let s = &song.stems[i];
+                    l += s.get(idx) * g;
+                    r += s.get(idx + 1) * g;
+                }
+                let m = self.master * edge;
+                l *= m;
+                r *= m;
             }
-            let (mut l, mut r) = (0f32, 0f32);
-            let idx = self.pos as usize * 2;
-            for i in 0..n_stems {
-                self.gains[i] += (targets[i] - self.gains[i]) * gain_coef;
-                let g = self.gains[i];
-                let s = &song.stems[i];
-                l += s.get(idx) * g;
-                r += s.get(idx + 1) * g;
-            }
-            let m = self.master * edge;
-            l *= m;
-            r *= m;
             if click_on {
-                if self.pos != self.click_expect {
-                    self.next_click = self.clicks.partition_point(|c| c.frame < self.pos);
-                }
-                if self
-                    .clicks
-                    .get(self.next_click)
-                    .is_some_and(|c| c.frame == self.pos)
-                {
-                    self.voice = Some(Voice {
-                        n: 0,
-                        accent: self.clicks[self.next_click].accent,
-                    });
-                    self.next_click += 1;
-                }
-                self.click_expect = self.pos + 1;
+                self.click_at(self.pos);
             }
             // Not faded at the loop boundaries: the beat on a loop's start is heard in full.
             let click = self.click_sample() * self.master;
@@ -343,7 +415,9 @@ impl Mixer {
                     frame[2..].fill(0.0);
                 }
             }
-            self.pos += 1;
+            if !stretching {
+                self.pos += 1;
+            }
         }
         self.shared.position.store(self.pos, Ordering::Relaxed);
     }
@@ -372,6 +446,8 @@ impl Transport {
             click_on: AtomicBool::new(false),
             count_in_beats: AtomicU32::new(0),
             count_in_interval: AtomicU64::new(0),
+            speed: AtomicU32::new(1f32.to_bits()),
+            pitch: AtomicU32::new(1f32.to_bits()),
         });
         let (tx, rx) = crossbeam_channel::bounded(8);
         let (trash_tx, trash_rx) = crossbeam_channel::bounded(8);
@@ -388,9 +464,11 @@ impl Transport {
             master: 0.0,
             clicks: Arc::from(Vec::new()),
             next_click: 0,
-            click_expect: u64::MAX,
+            click_last: u64::MAX,
             voice: None,
             count_in: None,
+            stretch: Stretcher::new(sample_rate),
+            stretching: false,
         };
         (
             Self {
@@ -451,6 +529,18 @@ impl Transport {
     pub fn pause(&self) {
         self.shared.playing.store(false, Ordering::Relaxed);
         self.shared.count_in_beats.store(0, Ordering::Release);
+    }
+
+    /// How fast the song plays (1 = as recorded) and by how many semitones it is moved up
+    /// or down. Each leaves the other alone.
+    pub fn set_speed_and_pitch(&self, speed: f64, semitones: f64) {
+        let ratio = 2f64.powf(semitones / 12.0);
+        self.shared
+            .speed
+            .store((speed.clamp(0.25, 2.0) as f32).to_bits(), Ordering::Relaxed);
+        self.shared
+            .pitch
+            .store((ratio.clamp(0.5, 2.0) as f32).to_bits(), Ordering::Relaxed);
     }
 
     /// Switches the metronome on or off.
@@ -736,6 +826,61 @@ mod tests {
             (t.position_s() - before - 0.1).abs() < 1e-9,
             "no count-in is left"
         );
+    }
+
+    #[test]
+    fn speed_and_pitch_change_one_without_the_other() {
+        let sr = 44100u32;
+        let frames = sr as usize * 2;
+        let tone: Vec<f32> = (0..frames)
+            .flat_map(|i| {
+                let s = (std::f32::consts::TAU * 440.0 * i as f32 / sr as f32).sin() * 0.5;
+                [s, s]
+            })
+            .collect();
+        let song = Arc::new(Song {
+            sample_rate: sr,
+            frames,
+            stems: vec![tone.into()],
+        });
+        let frequency = |out: &[f32]| {
+            let ups = out.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
+            ups as f64 * sr as f64 / out.len() as f64
+        };
+        let (t, mut m, _trash) = Transport::new(sr);
+        t.load(Some(song));
+        t.set_click_track(&[(0.25, true), (0.5, false)]);
+        t.set_click(true);
+        t.set_speed_and_pitch(0.5, 0.0);
+        t.play();
+        // One second of output is half a second of song, at the pitch it has.
+        let out = render(&mut m, sr as usize);
+        assert!((t.position_s() - 0.5).abs() < 0.01, "{}", t.position_s());
+        // The first beat, at 0.25 s of song, is heard after half a second.
+        let click = &out[sr as usize / 2..sr as usize / 2 + 2000];
+        let before = &out[sr as usize / 2 - 4000..sr as usize / 2 - 2000];
+        let peak = |s: &[f32]| s.iter().fold(0f32, |a, b| a.max(b.abs()));
+        assert!(peak(click) > peak(before) + 0.2, "the click is on the beat");
+        t.set_click(false);
+        let out = render(&mut m, sr as usize);
+        assert!((frequency(&out) - 440.0).abs() < 4.0, "{}", frequency(&out));
+        // A fourth up at full speed.
+        t.seek(0.0);
+        t.set_speed_and_pitch(1.0, 5.0);
+        let out = render(&mut m, sr as usize);
+        assert!((t.position_s() - 1.0).abs() < 0.01, "{}", t.position_s());
+        let want = 440.0 * 2f64.powf(5.0 / 12.0);
+        assert!((frequency(&out) - want).abs() < 6.0, "{}", frequency(&out));
+        // Back to normal: frame for frame again, and the song ends where it ends.
+        t.set_speed_and_pitch(1.0, 0.0);
+        render(&mut m, 10);
+        let at = t.position_s();
+        render(&mut m, 1000);
+        assert!((t.position_s() - at - 1000.0 / sr as f64).abs() < 1e-9);
+        t.set_speed_and_pitch(1.5, 0.0);
+        render(&mut m, sr as usize);
+        assert!(!t.is_playing(), "the end of the song stops playback");
+        assert_eq!(t.position_s(), 0.0);
     }
 
     #[test]
