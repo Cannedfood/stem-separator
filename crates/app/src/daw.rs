@@ -447,6 +447,8 @@ struct ExportChoice {
     separate: bool,
     /// The file format; the one stems are stored in until another is picked.
     format: Option<StemFormat>,
+    /// The bit rate of a lossy format; the one stems are stored at until another is picked.
+    kbps: Option<u32>,
     /// The detected notes as a MIDI file instead of audio.
     midi: bool,
     /// The whole song although a part of it is selected.
@@ -1520,50 +1522,103 @@ impl DawView {
     }
 
     /// Asks where to save and writes the detected notes of the tracks chosen in the export
-    /// dialog as one MIDI file: a track per stem and the tempo map, the whole song.
+    /// dialog as MIDI: one file with a track per stem, or a file for each stem that has
+    /// notes. Every file has the tempo map and is of the whole song.
     #[profiling::function]
     fn export_midi(&mut self, cx: &mut Context<Self>) {
         let Some(track) = self.track.clone() else {
             return;
         };
+        // Only tracks with notes: an empty file helps nobody.
         let chosen: Vec<String> = self
             .stems
             .iter()
             .enumerate()
-            .filter(|(i, _)| self.export.tracks.get(*i).copied().unwrap_or(false))
+            .filter(|(i, s)| {
+                self.export.tracks.get(*i).copied().unwrap_or(false) && !s.notes.is_empty()
+            })
             .map(|(_, s)| s.name.clone())
             .collect();
+        let separate = self.export.separate;
+        let song = stem_layout::folder_name(&track);
+        // What goes into each file, and what it is called.
+        let files: Vec<(Vec<String>, String)> = if separate {
+            chosen
+                .iter()
+                .map(|name| {
+                    let file = stem_layout::export_file_name(&song, name, "mid");
+                    (vec![name.clone()], file)
+                })
+                .collect()
+        } else {
+            vec![(chosen, format!("{song}.mid"))]
+        };
         let folder = track
             .path
             .parent()
             .map(|p| p.to_path_buf())
             .unwrap_or_default();
-        let name = format!("{}.mid", stem_layout::folder_name(&track));
         // For checking without a desktop: the headless session has no file dialogs.
-        let preset = std::env::var_os("STEMSEP_EXPORT_TO")
-            .map(|dir| stem_layout::free_path(std::path::PathBuf::from(dir).join(&name)));
-        let rx = preset
-            .is_none()
-            .then(|| cx.prompt_for_new_path(&folder, Some(&name)));
+        let preset = std::env::var_os("STEMSEP_EXPORT_TO").map(std::path::PathBuf::from);
+        let asked = match (&preset, separate) {
+            (Some(_), _) => None,
+            (None, true) => Some(Err(cx.prompt_for_paths(PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some("Export here".into()),
+            }))),
+            (None, false) => Some(Ok(cx.prompt_for_new_path(&folder, Some(&files[0].1)))),
+        };
         let store = self.backend.store.clone();
         let (map, duration_s) = (self.tempo.clone(), self.duration_s);
         cx.spawn(async move |this, cx| {
-            let path = match (preset, rx) {
-                (Some(path), _) => path,
-                (None, Some(rx)) => match rx.await {
-                    Ok(Ok(Some(path))) => with_extension(path, "mid"),
+            // A folder (for separate files, and from the preset), or the one file.
+            let (dir, file) = match asked {
+                None => (preset, None),
+                Some(Err(rx)) => match rx.await {
+                    Ok(Ok(Some(paths))) => (paths.into_iter().next(), None),
                     _ => return,
                 },
-                (None, None) => return,
+                Some(Ok(rx)) => match rx.await {
+                    Ok(Ok(Some(path))) => (None, Some(with_extension(path, "mid"))),
+                    _ => return,
+                },
             };
-            let result = store.notes(track.id).and_then(|mut notes| {
-                notes.retain(|n| chosen.contains(&n.stem));
-                stem_analysis::midi::write_midi(&path, &map, duration_s, &notes)
-                    .map(|_| notes.len())
+            let result = store.notes(track.id).and_then(|notes| {
+                let mut written = 0;
+                for (stems, name) in &files {
+                    let path = match (&dir, &file) {
+                        // Never in place of a file that is there.
+                        (Some(dir), _) => stem_layout::free_path(dir.join(name)),
+                        // The save dialog has asked before replacing a file.
+                        (None, Some(file)) => file.clone(),
+                        (None, None) => continue,
+                    };
+                    let notes: Vec<_> = notes
+                        .iter()
+                        .filter(|n| stems.contains(&n.stem))
+                        .cloned()
+                        .collect();
+                    stem_analysis::midi::write_midi(&path, &map, duration_s, &notes)?;
+                    written += notes.len();
+                }
+                Ok(written)
             });
+            let place = dir.or(file).unwrap_or_default();
             this.update(cx, |this, cx| {
                 this.midi_status = Some(match result {
-                    Ok(n) => (format!("{n} notes saved to {}", path.display()), false),
+                    Ok(n) if files.len() == 1 => {
+                        (format!("{n} notes saved to {}", place.display()), false)
+                    }
+                    Ok(n) => (
+                        format!(
+                            "{n} notes saved in {} files in {}",
+                            files.len(),
+                            place.display()
+                        ),
+                        false,
+                    ),
                     Err(e) => (format!("Could not save the MIDI file: {e:#}"), true),
                 });
                 cx.notify();
@@ -1594,6 +1649,15 @@ impl DawView {
                 .map(|v| v.read(cx).export_dialog_body(view.clone(), cx));
             dialog.title(title.clone()).w(px(560.0)).children(body)
         });
+    }
+
+    /// The bit rate an export to a lossy format is written at.
+    fn export_kbps(&self) -> u32 {
+        let kbps = self
+            .export
+            .kbps
+            .unwrap_or_else(|| self.backend.settings.borrow().separation.stem_kbps);
+        self.export_format().bit_rate(kbps)
     }
 
     fn export_format(&self) -> StemFormat {
@@ -1664,7 +1728,7 @@ impl DawView {
                 1.0
             },
             format: self.export_format(),
-            kbps: self.backend.settings.borrow().separation.stem_kbps,
+            kbps: self.export_kbps(),
             // Filled in once the user has said where to.
             target: Target::Separate(Vec::new()),
         };
@@ -1855,6 +1919,11 @@ impl DawView {
                  exists is kept: the new one gets a number.",
             ),
         ];
+        let midi_modes = [
+            "One file with a track for each chosen track that has notes.",
+            "Every chosen track that has notes in a file of its own, each with the tempo \
+             map. A file that exists is kept: the new one gets a number.",
+        ];
         let mode = div()
             .v_flex()
             .gap_1()
@@ -1867,7 +1936,7 @@ impl DawView {
                         let view = view.clone();
                         let b = Button::new(("export-mode", i))
                             .small()
-                            .label(label)
+                            .label(if midi && !value { "One file" } else { label })
                             .disabled(busy);
                         (if value == separate {
                             filled(b.primary(), true, cx)
@@ -1883,12 +1952,11 @@ impl DawView {
                         })
                     })),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(muted_fg)
-                    .child(modes[separate as usize].2),
-            );
+            .child(div().text_xs().text_color(muted_fg).child(if midi {
+                midi_modes[separate as usize]
+            } else {
+                modes[separate as usize].2
+            }));
 
         // ---- format ----
         let formats = div()
@@ -1940,16 +2008,43 @@ impl DawView {
                         })
                     }),
             )
+            .when(!midi && format.is_lossy(), |d| {
+                let kbps = self.export_kbps();
+                d.child(
+                    div()
+                        .h_flex()
+                        .gap_2()
+                        .child(div().text_sm().mr_1().child("Bit rate"))
+                        .children(format.bit_rates().iter().copied().enumerate().map(
+                            |(i, rate)| {
+                                let view = view.clone();
+                                let b = Button::new(("export-kbps", i))
+                                    .small()
+                                    .label(rate.to_string())
+                                    .disabled(busy);
+                                (if rate == kbps {
+                                    filled(b.primary(), true, cx)
+                                } else {
+                                    b
+                                })
+                                .on_click(move |_, _, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.export.kbps = Some(rate);
+                                        cx.notify();
+                                    })
+                                    .ok();
+                                })
+                            },
+                        ))
+                        .child(div().text_xs().text_color(muted_fg).child("kbit/s")),
+                )
+            })
             .child(div().text_xs().text_color(muted_fg).child(if midi {
-                "The detected notes, not audio: one file with a track per stem and the tempo \
-                 map. Always the whole song, at the recorded speed and pitch. The notes are \
-                 estimates, the drums most of all."
+                "The detected notes with the tempo map, not audio. Always the whole song, at \
+                 the recorded speed and pitch. The notes are estimates, the drums most of all."
                     .to_string()
             } else {
-                format!(
-                    "{} Stereo, 16 bit.",
-                    format.note(self.backend.settings.borrow().separation.stem_kbps)
-                )
+                format!("{} Stereo, 16 bit.", format.note(self.export_kbps()))
             }));
 
         // ---- what of the song: only asked when there is something to ask ----
@@ -2013,6 +2108,10 @@ impl DawView {
                 },
                 false,
             ),
+            _ if midi && separate => (
+                format!("{notes} notes in {with_notes} files, into a folder you pick"),
+                true,
+            ),
             _ if midi => (
                 format!(
                     "{notes} notes of {with_notes} {} in one file",
@@ -2061,7 +2160,7 @@ impl DawView {
                     .small()
                     .primary()
                     .label("Export…")
-                    .tooltip(if separate && !midi {
+                    .tooltip(if separate {
                         "Asks for the folder to put the files in"
                     } else {
                         "Asks where to save the file"
@@ -2084,9 +2183,10 @@ impl DawView {
             .gap_5()
             .child(tracks)
             .child(formats)
-            // A MIDI file is always one file of the whole song.
+            .child(mode)
+            // A MIDI file is always of the whole song.
             .when(!midi, |d| {
-                d.child(mode).child(
+                d.child(
                     div()
                         .v_flex()
                         .gap_1()
