@@ -34,18 +34,22 @@ const SECTIONS: [&str; 6] = [
     "Queue",
 ];
 
-/// What "Clear finished tasks" offers, in minutes; 0 is never.
-const CLEAR_DONE_AFTER: [u32; 5] = [0, 1, 10, 60, 24 * 60];
+/// What "Clear finished tasks" offers, in seconds; 0 is never.
+const CLEAR_DONE_AFTER: [u32; 5] = [0, 10, 60, 600, 3600];
 
-fn clear_done_label(minutes: u32) -> String {
-    match minutes {
+fn clear_done_label(seconds: u32) -> String {
+    let plural = |n: u32, unit: &str| {
+        if n == 1 {
+            format!("After 1 {unit}")
+        } else {
+            format!("After {n} {unit}s")
+        }
+    };
+    match seconds {
         0 => "Never".into(),
-        1 => "After 1 minute".into(),
-        60 => "After 1 hour".into(),
-        m if m % (24 * 60) == 0 && m > 24 * 60 => format!("After {} days", m / (24 * 60)),
-        m if m == 24 * 60 => "After 1 day".into(),
-        m if m % 60 == 0 => format!("After {} hours", m / 60),
-        m => format!("After {m} minutes"),
+        s if s % 3600 == 0 => plural(s / 3600, "hour"),
+        s if s % 60 == 0 => plural(s / 60, "minute"),
+        s => plural(s, "second"),
     }
 }
 
@@ -64,7 +68,7 @@ pub struct SettingsView {
     device: String,
     stem_format: StemFormat,
     auto_analysis: bool,
-    /// Minutes; 0 is never.
+    /// Seconds; 0 is never.
     clear_done_after: u32,
     source: Entity<InputState>,
     error: Option<String>,
@@ -107,7 +111,7 @@ impl SettingsView {
             device: device_choice(&settings.separation.device).0.to_string(),
             stem_format: StemFormat::from_setting(&settings.separation.stem_format),
             auto_analysis: settings.analysis.auto,
-            clear_done_after: settings.queue.clear_done_after_min,
+            clear_done_after: settings.queue.clear_done_after_s,
             source,
             error: None,
             original: settings,
@@ -131,7 +135,7 @@ impl SettingsView {
         s.stems_dir = self.stems_dir.clone();
         s.separation.default_model = self.default_model.clone();
         s.analysis.auto = self.auto_analysis;
-        s.queue.clear_done_after_min = self.clear_done_after;
+        s.queue.clear_done_after_s = self.clear_done_after;
         // Leave an untouched setting as it was written, so "no change" is recognised.
         if device_choice(&s.separation.device).0 != self.device {
             s.separation.device = self.device.clone();
@@ -600,10 +604,10 @@ impl Render for SettingsView {
                             .v_flex()
                             .gap_1()
                             .child(div().text_sm().child("Clear finished tasks"))
-                            .child(div().h_flex().flex_wrap().gap_2().children(choices.into_iter().map(|minutes| {
-                                let b = Button::new(("clear-done", minutes as usize)).small().label(clear_done_label(minutes));
-                                (if minutes == self.clear_done_after { b.primary() } else { b }).on_click(cx.listener(move |this, _, _, cx| {
-                                    this.clear_done_after = minutes;
+                            .child(div().h_flex().flex_wrap().gap_2().children(choices.into_iter().map(|seconds| {
+                                let b = Button::new(("clear-done", seconds as usize)).small().label(clear_done_label(seconds));
+                                (if seconds == self.clear_done_after { b.primary() } else { b }).on_click(cx.listener(move |this, _, _, cx| {
+                                    this.clear_done_after = seconds;
                                     cx.notify();
                                 }))
                             })))

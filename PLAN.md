@@ -299,7 +299,7 @@ auto = true                            # analyse a song when it is first opened 
 output_device = "default"
 
 [queue]
-clear_done_after_min = 10              # minutes until a task under "Done" leaves the queue; 0: never
+clear_done_after_s = 10                # seconds until a task under "Done" leaves the queue; 0: never
 ```
 
 ### SQLite schema
@@ -419,8 +419,8 @@ or unfolds its section; "Done" (finished, cancelled, or not run because of anoth
 starts folded, the others open. Each task shows the song it is for, its state in words, what
 a waiting task waits for, progress and time left, or its error, with "Cancel" per task,
 "Cancel all" on "Running" and "Pending", and "Clear" on "Failed" and "Done". A task under
-"Done" leaves the list by itself 10 minutes after it ended (settings, "Queue": never, or
-after 1 minute, 10 minutes, 1 hour or 1 day); a failed one stays until it is cleared. The
+"Done" leaves the list by itself 10 seconds after it ended (settings, "Queue": never, or
+after 10 seconds, 1 minute, 10 minutes or 1 hour); a failed one stays until it is cleared. The
 screen of a song without stems shows everything the "Analysis" dialog offers, in place:
 every separation model, the analysis with its options, notes and lyrics.
 

@@ -286,10 +286,10 @@ impl Backend {
     }
 
     pub fn housekeeping(&self) {
-        let minutes = self.settings.borrow().queue.clear_done_after_min;
-        if minutes > 0 {
+        let seconds = self.settings.borrow().queue.clear_done_after_s;
+        if seconds > 0 {
             self.jobs
-                .hide_done_older_than(std::time::Duration::from_secs(u64::from(minutes) * 60));
+                .hide_done_older_than(std::time::Duration::from_secs(u64::from(seconds)));
         }
         if let Some(engine) = &self.engine {
             engine.collect_garbage();
