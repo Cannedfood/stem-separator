@@ -1,4 +1,5 @@
-//! Library side panel: search field on top, list of songs below.
+//! Library side panel: a field that filters the list on top, the songs below. (Searching
+//! from anywhere is the title bar's `search_bar.rs`.)
 
 use std::ops::Range;
 use std::rc::Rc;
@@ -35,7 +36,7 @@ impl EventEmitter<OpenStorage> for LibraryPanel {}
 
 impl LibraryPanel {
     pub fn new(backend: Rc<Backend>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search songs"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Filter the list"));
         let sub = cx.subscribe_in(
             &search,
             window,
@@ -238,8 +239,13 @@ impl LibraryPanel {
 
 impl LibraryPanel {
     /// Puts the cursor into the search field.
-    pub fn focus_search(&self, window: &mut Window, cx: &mut App) {
-        self.search.focus_handle(cx).focus(window, cx);
+    /// Marks a song that was opened from elsewhere, and brings it into view.
+    pub fn show_opened(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.selected = Some(id);
+        if let Some(at) = self.tracks.iter().position(|t| t.id == id) {
+            self.scroll.scroll_to_item(at, ScrollStrategy::Center);
+        }
+        cx.notify();
     }
 }
 

@@ -6,6 +6,7 @@ mod backend;
 mod daw;
 mod library;
 mod queue_panel;
+mod search_bar;
 mod settings_view;
 mod storage_view;
 mod wizard;
@@ -22,14 +23,22 @@ use crate::backend::Backend;
 use crate::daw::DawView;
 use crate::library::{LibraryPanel, OpenStorage, OpenTrack};
 use crate::queue_panel::{QueueLeft, QueuePanel};
+use crate::search_bar::{SearchBar, SearchEvent};
 use crate::settings_view::{SettingsClosed, SettingsView};
 use crate::storage_view::{StorageChanged, StorageView};
 use crate::wizard::{SetupFinished, Wizard};
 use gpui_kit::component::button::Button;
 use stemsep_core::Settings;
 
+/// An action was chosen in the search: the window root does it, as for a key.
+struct RunAction(ActionId);
+
+impl EventEmitter<RunAction> for Workspace {}
+
 struct Workspace {
     backend: Rc<Backend>,
+    /// Shown in the title bar by the window root.
+    search: Entity<SearchBar>,
     library: Entity<LibraryPanel>,
     daw: Entity<DawView>,
     queue: Entity<QueuePanel>,
@@ -57,6 +66,26 @@ impl Workspace {
             |this, _, _: &StorageChanged, window, cx| {
                 this.library.update(cx, |library, cx| library.refresh(cx));
                 this.daw.update(cx, |daw, cx| daw.songs_changed(window, cx));
+            },
+        );
+        let search = cx.new(|cx| SearchBar::new(backend.clone(), window, cx));
+        let search_sub = cx.subscribe_in(
+            &search,
+            window,
+            |this, _, event: &SearchEvent, window, cx| {
+                // The keyboard goes back to the song either way.
+                this.daw.update(cx, |daw, cx| daw.focus(window, cx));
+                match event {
+                    SearchEvent::Open(id) => {
+                        let id = *id;
+                        this.daw
+                            .update(cx, |daw, cx| daw.open_track(id, window, cx));
+                        this.library
+                            .update(cx, |library, cx| library.show_opened(id, cx));
+                    }
+                    SearchEvent::Run(id) => cx.emit(RunAction(*id)),
+                    SearchEvent::Left => {}
+                }
             },
         );
         let queue_sub = cx.subscribe_in(&queue, window, |this, _, _: &QueueLeft, window, cx| {
@@ -111,13 +140,14 @@ impl Workspace {
         Self {
             last_songs: backend.store.songs_generation(),
             backend,
+            search,
             library,
             daw,
             queue,
             storage,
             last_generation: 0,
             was_active: false,
-            _subscriptions: vec![sub, queue_sub, open_storage_sub, storage_sub],
+            _subscriptions: vec![sub, queue_sub, open_storage_sub, storage_sub, search_sub],
         }
     }
 
@@ -126,12 +156,9 @@ impl Workspace {
     fn run_action(&mut self, id: ActionId, window: &mut Window, cx: &mut Context<Self>) {
         match id {
             ActionId::ToggleSidebar => self.toggle_sidebar(window, cx),
-            ActionId::FocusSearch => {
-                // Searching needs the search field: bring the sidebar back first.
-                self.set_sidebar_collapsed(false, window, cx);
-                self.library
-                    .update(cx, |library, cx| library.focus_search(window, cx))
-            }
+            ActionId::FocusSearch => self
+                .search
+                .update(cx, |search, cx| search.focus(window, cx)),
             ActionId::ToggleQueue => self.toggle_queue_focus(window, cx),
             ActionId::QueueClose
             | ActionId::QueuePrevious
@@ -400,7 +427,14 @@ impl Shell {
         match Backend::new() {
             Ok(backend) => {
                 cx.set_global(Shortcuts::new(&backend.settings.borrow().shortcuts));
-                Screen::Workspace(cx.new(|cx| Workspace::new(Rc::new(backend), window, cx)))
+                let workspace = cx.new(|cx| Workspace::new(Rc::new(backend), window, cx));
+                cx.subscribe_in(
+                    &workspace,
+                    window,
+                    |this, _, run: &RunAction, window, cx| this.run_action(run.0, window, cx),
+                )
+                .detach();
+                Screen::Workspace(workspace)
             }
             Err(e) => Screen::Failed(format!("{e:#}")),
         }
@@ -425,6 +459,8 @@ impl Render for Shell {
                     .child(
                         div()
                             .h_flex()
+                            .flex_1()
+                            .min_w_0()
                             .gap_3()
                             .child(div().text_sm().child("Stem Separator"))
                             .children(match &self.screen {
@@ -446,19 +482,26 @@ impl Render for Shell {
                                 _ => None,
                             }),
                     )
-                    .children(matches!(self.screen, Screen::Workspace(_)).then(|| {
-                        div().pr_2().child(
-                            Button::new("settings")
-                                .xsmall()
-                                .label("Settings")
-                                .when_some(hint(ActionId::OpenSettings, cx), |b, key| {
-                                    b.tooltip(key)
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_settings(window, cx)
-                                })),
-                        )
-                    })),
+                    // In the middle, whatever the sides hold.
+                    .children(match &self.screen {
+                        Screen::Workspace(workspace) => Some(workspace.read(cx).search.clone()),
+                        _ => None,
+                    })
+                    .child(div().h_flex().flex_1().min_w_0().justify_end().children(
+                        matches!(self.screen, Screen::Workspace(_)).then(|| {
+                            div().pr_2().child(
+                                Button::new("settings")
+                                    .xsmall()
+                                    .label("Settings")
+                                    .when_some(hint(ActionId::OpenSettings, cx), |b, key| {
+                                        b.tooltip(key)
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_settings(window, cx)
+                                    })),
+                            )
+                        }),
+                    )),
             )
             .child(match &self.screen {
                 Screen::Wizard(w) => w.clone().into_any_element(),
