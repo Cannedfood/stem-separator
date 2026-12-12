@@ -1507,7 +1507,31 @@ impl DawView {
                 div()
                     .v_flex()
                     .gap_2()
-                    .child(div().text_sm().child("Stems"))
+                    .child(
+                        div()
+                            .h_flex()
+                            .gap_3()
+                            .child(div().flex_1().min_w_0().text_sm().child("Stems"))
+                            .child({
+                                let view = view.clone();
+                                let folder = self.stems_folder();
+                                Button::new("stems-folder")
+                                    .small()
+                                    .label("Stems folder")
+                                    .tooltip(match &folder {
+                                        Ok(dir) => format!(
+                                            "Open {} in the file manager ({})",
+                                            dir.display(),
+                                            crate::shortcut("Shift+R")
+                                        ),
+                                        Err(why) => why.to_string(),
+                                    })
+                                    .disabled(folder.is_err())
+                                    .on_click(move |_, _, cx| {
+                                        view.update(cx, |this, cx| this.show_stems_folder(cx)).ok();
+                                    })
+                            }),
+                    )
                     .child(div().text_xs().text_color(muted_fg).child(
                         "Each model keeps its own stems, so you can switch between them. \
                          Separating again replaces that model's stems.",
@@ -3714,28 +3738,12 @@ impl DawView {
                     .text_color(color)
                     .child(text)
             }));
-            let folder = self.stems_folder();
-            bar = bar.child(
-                Button::new("stems-folder")
-                    .small()
-                    .label("Stems folder")
-                    .tooltip(match &folder {
-                        Ok(dir) => format!(
-                            "Open {} in the file manager ({})",
-                            dir.display(),
-                            crate::shortcut("Shift+R")
-                        ),
-                        Err(why) => why.to_string(),
-                    })
-                    .disabled(folder.is_err())
-                    .on_click(cx.listener(|this, _, _, cx| this.show_stems_folder(cx))),
-            );
             bar = bar.child(
                 Button::new("stems-dialog")
                     .small()
                     .label("Analysis")
                     .tooltip(format!(
-                        "Stems and analysis: switch model, separate, analyse ({})",
+                        "Stems and analysis: switch model, separate, analyse, open the stems folder ({})",
                         crate::shortcut("R")
                     ))
                     .on_click(

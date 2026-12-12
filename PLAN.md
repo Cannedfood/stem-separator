@@ -273,7 +273,7 @@ started, which the next scan of the library folders fills again; old stem folder
 the song folders has no place yet: it would run right after the store is opened, in the app
 and the CLI, and do nothing for a library that is up to date.
 
-"Stems folder" in the transport bar (Ctrl+Shift+R) opens the folder of the separation that is
+"Stems folder" in the analysis dialog (and Ctrl+Shift+R anywhere) opens the folder of the separation that is
 shown in the system's file manager (`xdg-open`, `open`, Explorer, through gpui). Without
 stems the button is disabled and its tooltip says why.
 
@@ -542,7 +542,7 @@ is decoded.
 **Analysis dialog** (one button in the transport bar, Ctrl+R). Stems: a table of the
 models, by number of tracks (4 or 6) and, among the 4-track models, by what each is the
 choice for (speed or quality), with this song's separation per model, "Show" to switch
-between them and "Separate (again)". Analysis: the
+between them, "Separate (again)" and "Stems folder". Analysis: the
 detected values, "Analyse (again)", and whether a new run may replace the tempo map. Notes:
 how many per stem, "Export MIDI…". Lyrics: state, language, "Transcribe (again)". Checks:
 what the quality checks found. New detection or separation features get a section here
