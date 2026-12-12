@@ -6768,9 +6768,6 @@ impl Render for DawView {
                 .child(self.render_tempo_lane(&paint, cx))
                 .child(self.render_sections_lane(&paint, cx));
             timeline = timeline.child(self.render_chords_lane(&paint, cx));
-            if !self.drum_beats.is_empty() {
-                timeline = timeline.child(self.render_drum_beats_lane(&paint, cx));
-            }
         }
         if self.track.is_some()
             && let Some(why) = &self.original_error
@@ -6788,6 +6785,10 @@ impl Render for DawView {
                     continue;
                 }
                 timeline = timeline.child(self.render_track(i, &paint, cx));
+                // The beat the drums are close to sits right under the drums.
+                if stem.name == "drums" && !self.drum_beats.is_empty() {
+                    timeline = timeline.child(self.render_drum_beats_lane(&paint, cx));
+                }
                 // The lyrics belong to the voice: they sit right under the vocal track.
                 if stem.name == "vocals" {
                     if self.lyrics.is_empty() && self.lyrics_prompt {
