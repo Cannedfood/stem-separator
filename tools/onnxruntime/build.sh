@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds ONNX Runtime for the app as one static library, target/onnxruntime/lib/libonnxruntime.a,
+# Builds ONNX Runtime for the app as one static library, onnxruntime/lib/libonnxruntime.a,
 # and checks that every model loads with it.
 #
 # Why: the ONNX Runtime that the `ort` crate downloads holds every operator there is and
@@ -7,16 +7,16 @@
 # Dawn in and leaves out the operators that none of the app's models use
 # (operators.config). On Linux that is one file of 96 MB instead of two of 105 MB.
 #
-# Nothing uses the library unless it is told to: a build with the environment variable
-#     ORT_LIB_LOCATION=<repository>/target/onnxruntime/lib
-# links it, any other build links what `ort` downloads, as before. `tools/publish.mjs
-# --bundle` sets the variable when the library is there.
+# Every cargo build of this checkout links the library: .cargo/config.toml points the
+# `ort-sys` crate at it (ORT_LIB_LOCATION). So run this once before the first build, and
+# again when `version` below or operators.config changes.
 #
 # When a model is added or exported anew, run operators.py first: an operator that is not
 # in operators.config makes the model fail to load ("Kernel not found").
 #
 # Needs git, cmake, ninja, a C++ compiler and uv; downloads the sources of ONNX Runtime and
-# of what it is made of (about 3 GB with the build, in target/onnxruntime). Takes a few
+# of what it is made of (about 3 GB with the build, in target/onnxruntime; `cargo clean`
+# removes that, but not the library, which is all that later builds need). Takes a few
 # minutes. Linux only so far: macOS needs `libtool -static` instead of `ar -M` below, and
 # Windows `lib.exe` and the DirectX libraries; neither was tried.
 set -euo pipefail
@@ -35,7 +35,8 @@ root=$(cd "$here/../.." && pwd)
 out=$root/target/onnxruntime
 src=$out/src-$version
 build=$out/build-$version
-mkdir -p "$out"
+lib=$root/onnxruntime/lib
+mkdir -p "$out" "$lib"
 
 if [[ ! -e $src/build.sh ]]; then
   git clone --depth 1 --branch v$version https://github.com/microsoft/onnxruntime.git "$src"
@@ -56,24 +57,22 @@ ninja -C "$build/Release" re2
 # All static libraries in one, which is what `ort-sys` links without knowing the build's
 # folders. Left out: what only the build itself runs (the protobuf compiler and the full
 # protobuf library it needs; ONNX Runtime uses the lite one).
-mkdir -p "$out/lib"
-rm -f "$out/lib/libonnxruntime.a"
+rm -f "$lib/libonnxruntime.a"
 (
   cd "$build/Release"
   {
-    echo "create $out/lib/libonnxruntime.a"
+    echo "create $lib/libonnxruntime.a"
     # Not the sources of the dependencies: some hold `.a` files for their tests.
     find . -name '*.a' ! -path '*-src/*' ! -name libprotoc.a ! -name libprotobuf.a | sort | sed 's/^/addlib /'
     echo save
     echo end
   } | ar -M
 )
-ls -l "$out/lib/libonnxruntime.a"
+ls -l "$lib/libonnxruntime.a"
 
 # cargo does not notice that the library changed.
 (cd "$root" && cargo clean --release -p ort-sys)
 
 # Every model has to load with it, without and with the graphics card.
-(cd "$root" && ORT_LIB_LOCATION=$out/lib cargo run --release -p stem-cli -- \
-  load-models models crates/analysis/models)
-echo "built $out/lib/libonnxruntime.a"
+(cd "$root" && cargo run --release -p stem-cli -- load-models models crates/analysis/models)
+echo "built $lib/libonnxruntime.a"

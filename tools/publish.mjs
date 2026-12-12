@@ -17,10 +17,9 @@
 //
 // Needs Node.js 18 or later and nothing else, so it runs on Linux, macOS and Windows.
 //
-// The app is built with the project's own ONNX Runtime when tools/onnxruntime/build.sh has
-// made one (target/onnxruntime/lib): it is smaller and needs no shared library next to the
-// executable. Without it the app is built with the one the `ort` crate downloads, as any
-// other build is, and the script says so.
+// The app is built as every build of this checkout is: with the project's own ONNX Runtime
+// (onnxruntime/lib, which tools/onnxruntime/build.sh makes), unless that was turned
+// off in .cargo/config.toml. With it, the archive holds the executable alone.
 //
 // The screenshots (website/src/assets/*.png) are taken from the app as this checkout builds
 // it, by tools/screenshots.sh, so the website never shows an older app than it offers. That
@@ -232,20 +231,11 @@ function bundleSite() {
   }
 }
 
-// The project's own ONNX Runtime, if it was built. The variable is read by the `ort-sys`
-// crate; it is set for everything this script starts, so that the screenshot script
-// builds the same app.
-const ownRuntimeDir = join(repo, 'target/onnxruntime/lib');
-const ownRuntime = bundle && ['libonnxruntime.a', 'onnxruntime.lib'].some((f) => existsSync(join(ownRuntimeDir, f)));
-if (ownRuntime) process.env.ORT_LIB_LOCATION = ownRuntimeDir;
+// Whether the app links the project's own ONNX Runtime: .cargo/config.toml says so.
+const ownRuntime = /^ORT_LIB_LOCATION\s*=/m.test(readFileSync(join(repo, '.cargo/config.toml'), 'utf8'));
 
 if (!skipBuild) {
   if (bundle) {
-    console.log(
-      ownRuntime
-        ? `building the app with the ONNX Runtime in ${ownRuntimeDir}`
-        : 'building the app with the downloaded ONNX Runtime (tools/onnxruntime/build.sh makes a smaller one)',
-    );
     run('cargo build --release -p stem-app');
   }
   takeScreenshots();

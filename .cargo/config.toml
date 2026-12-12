@@ -1,4 +1,5 @@
-# ONNX Runtime's WebGPU provider needs the Dawn shared library, which the `ort` build places
+# Only for a build with the ONNX Runtime that the `ort` crate downloads (see [env] at the
+# end): its WebGPU provider needs the Dawn shared library, which the `ort` build places
 # next to the binaries (target/<profile>/). Look for shared libraries next to the executable,
 # and one directory up for test binaries in target/<profile>/deps/.
 #
@@ -11,3 +12,16 @@ rustflags = ["-C", "link-arg=-Wl,-rpath,$ORIGIN:$ORIGIN/.."]
 rustflags = ["-C", "link-arg=-Wl,-rpath,@executable_path", "-C", "link-arg=-Wl,-rpath,@executable_path/.."]
 
 # Windows needs nothing here: DLLs are found in the executable's own folder.
+
+# Every build links the project's own ONNX Runtime, which tools/onnxruntime/build.sh makes
+# (its top says why): what is developed and tested is what is published. Without the
+# library the build stops in `ort-sys` with "could not link to the ONNX Runtime build":
+# run that script once.
+#
+# The script is for Linux only so far. Elsewhere, and where building ONNX Runtime is too
+# much to ask (the Arch package), remove this section: the build then links the ONNX
+# Runtime that the `ort` crate downloads. Keep the section the last of this file, as
+# packaging/arch/PKGBUILD cuts the file off here.
+[env]
+ORT_LIB_LOCATION = { value = "onnxruntime/lib", relative = true }
+

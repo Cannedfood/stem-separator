@@ -9,6 +9,15 @@ sample, learn a part or play along. Everything runs on your own computer.
 
 You need [Rust](https://rustup.rs) for the app, and Node.js for the website.
 
+The app links its own build of ONNX Runtime, which is made once, in a few minutes, by a
+script that needs git, cmake, ninja, a C++ compiler and [uv](https://docs.astral.sh/uv/)
+(Linux only so far; elsewhere remove the `[env]` section of `.cargo/config.toml`, and the
+build downloads a ready-made ONNX Runtime instead):
+
+```bash
+tools/onnxruntime/build.sh
+```
+
 ```bash
 cargo run --release -p stem-app
 ```

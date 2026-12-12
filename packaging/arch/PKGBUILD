@@ -40,6 +40,11 @@ pkgver() {
 
 prepare() {
   cd "$pkgname"
+  # The project's own ONNX Runtime (tools/onnxruntime/build.sh) would take cmake, ninja, uv
+  # and several minutes to build here. Without the last section of this file the app is
+  # built with the one the `ort` crate downloads, which needs its GPU library next to
+  # the executable (see package()).
+  sed -i '/^\[env\]/,$d' .cargo/config.toml
   cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
 }
 
