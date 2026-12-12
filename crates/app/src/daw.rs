@@ -15,6 +15,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use stemsep_analysis::Overwrite;
 use stemsep_analysis::midi::{drum_name, note_name};
+use stemsep_audio::encode::StemFormat;
 use stemsep_audio::engine::effective_gains;
 use stemsep_audio::loader;
 use stemsep_audio::peaks::Peaks;
@@ -1211,6 +1212,38 @@ impl DawView {
             }
         }
 
+        // The same choice as in Settings, here because this is where a song is separated.
+        // It is one setting for all songs, not one per song.
+        let format =
+            StemFormat::from_setting(&self.backend.settings.borrow().separation.stem_format);
+        let stem_format = div()
+            .v_flex()
+            .gap_1()
+            .child(
+                div()
+                    .h_flex()
+                    .gap_2()
+                    .child(div().text_sm().mr_1().child("Store stems as"))
+                    .children(StemFormat::ALL.into_iter().enumerate().map(|(i, f)| {
+                        let view = view.clone();
+                        let b = Button::new(("stems-format", i)).small().label(f.label());
+                        (if f == format { b.primary() } else { b }).on_click(move |_, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.backend.settings.borrow_mut().separation.stem_format =
+                                    f.id().to_string();
+                                this.backend.save_settings();
+                                cx.notify();
+                            })
+                            .ok();
+                        })
+                    })),
+            )
+            .child(div().text_xs().text_color(muted_fg).child(format!(
+                "{} Used for every song separated from now on; stems that exist stay as they \
+                 are until the song is separated again.",
+                format.note()
+            )));
+
         // ---- analysis ----
         let analysis_job = self
             .track
@@ -1536,7 +1569,8 @@ impl DawView {
                         "Each model keeps its own stems, so you can switch between them. \
                          Separating again replaces that model's stems.",
                     ))
-                    .child(rows),
+                    .child(rows)
+                    .child(stem_format),
             )
             .child(analysis)
             .child(notes)
