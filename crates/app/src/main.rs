@@ -600,7 +600,10 @@ impl Render for Shell {
                                             b.tooltip(key)
                                         })
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            this.toggle_sidebar(window, cx)
+                                            // Or the title bar takes a second quick click for a double click on
+                                            // itself and maximizes the window.
+                                            cx.stop_propagation();
+                                            this.toggle_sidebar(window, cx);
                                         })),
                                 ),
                                 _ => None,
@@ -625,7 +628,10 @@ impl Render for Shell {
                                             b.tooltip(key)
                                         })
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_shortcuts(window, cx)
+                                            // Or the title bar takes a second quick click for a double click on
+                                            // itself and maximizes the window.
+                                            cx.stop_propagation();
+                                            this.open_shortcuts(window, cx);
                                         })),
                                 )
                                 .child(
@@ -636,7 +642,10 @@ impl Render for Shell {
                                             b.tooltip(key)
                                         })
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_settings(window, cx)
+                                            // Or the title bar takes a second quick click for a double click on
+                                            // itself and maximizes the window.
+                                            cx.stop_propagation();
+                                            this.open_settings(window, cx);
                                         })),
                                 )
                         }),
