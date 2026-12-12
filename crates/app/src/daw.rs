@@ -2524,6 +2524,7 @@ impl DawView {
             })
             .collect();
         let bounds_cell = self.lane_bounds.clone();
+        let view = cx.entity_id();
         let p = paint.clone();
         div()
             .h_flex()
@@ -2546,7 +2547,15 @@ impl DawView {
                     )
                     .child(
                         canvas(
-                            move |bounds, _, _| bounds_cell.set(bounds),
+                            move |bounds, window, _| {
+                                // What was just laid out used the bounds of the frame
+                                // before (bar lines, labels, what is in view): after a
+                                // resize, lay it out again with the new ones.
+                                if bounds_cell.replace(bounds) != bounds {
+                                    // A notification is dropped while a frame is drawn.
+                                    window.on_next_frame(move |_, cx| cx.notify(view));
+                                }
+                            },
                             move |bounds, _, window, _| p.paint(bounds, window, true, true),
                         )
                         .absolute()
