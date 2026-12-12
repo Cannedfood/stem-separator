@@ -3775,7 +3775,88 @@ impl DawView {
         }
     }
 
+    /// The speed and pitch controls of the transport bar.
+    fn render_speed_and_pitch(&self, cx: &mut Context<Self>) -> Div {
+        let muted_fg = cx.theme().muted_foreground;
+        let (speed, pitch) = (self.speed_percent, self.pitch_semitones);
+        div()
+            .h_flex()
+            .gap_2()
+            .child(
+                div()
+                    .h_flex()
+                    .gap_1()
+                    .child(div().text_xs().text_color(muted_fg).child("Speed"))
+                    .child(
+                        Button::new("slower")
+                            .xsmall()
+                            .label("−")
+                            .tooltip("Slower, at the same pitch (,)")
+                            .disabled(speed <= *SPEED_RANGE.start())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_speed(this.speed_percent - SPEED_STEP, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("speed")
+                            .xsmall()
+                            .label(format!("{speed}%"))
+                            .tooltip("Back to the recorded speed")
+                            .selected(speed != 100)
+                            .on_click(cx.listener(|this, _, _, cx| this.set_speed(100, cx))),
+                    )
+                    .child(
+                        Button::new("faster")
+                            .xsmall()
+                            .label("+")
+                            .tooltip("Faster, at the same pitch (.)")
+                            .disabled(speed >= *SPEED_RANGE.end())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_speed(this.speed_percent + SPEED_STEP, cx)
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .gap_1()
+                    .child(div().text_xs().text_color(muted_fg).child("Pitch"))
+                    .child(
+                        Button::new("pitch-down")
+                            .xsmall()
+                            .label("−")
+                            .tooltip("A semitone down, at the same speed (Shift+Down)")
+                            .disabled(pitch <= *PITCH_RANGE.start())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_pitch(this.pitch_semitones - 1, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("pitch")
+                            .xsmall()
+                            .label(match pitch {
+                                0 => "0".to_string(),
+                                p => format!("{p:+}"),
+                            })
+                            .tooltip("Semitones up or down. Click: back to the recorded pitch")
+                            .selected(pitch != 0)
+                            .on_click(cx.listener(|this, _, _, cx| this.set_pitch(0, cx))),
+                    )
+                    .child(
+                        Button::new("pitch-up")
+                            .xsmall()
+                            .label("+")
+                            .tooltip("A semitone up, at the same speed (Shift+Up)")
+                            .disabled(pitch >= *PITCH_RANGE.end())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_pitch(this.pitch_semitones + 1, cx)
+                            })),
+                    ),
+            )
+    }
+
     fn render_transport(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let speed_and_pitch = self.render_speed_and_pitch(cx);
         let theme = cx.theme();
         let (border, muted_fg) = (theme.border, theme.muted_foreground);
         let t = &self.backend.transport;
@@ -3802,7 +3883,6 @@ impl DawView {
         };
 
         let audio = self.backend.settings.borrow().audio.clone();
-        let (speed, pitch) = (self.speed_percent, self.pitch_semitones);
         let mut bar = div()
             .h_flex()
             .h(px(46.0))
@@ -3891,77 +3971,7 @@ impl DawView {
                     .selected(audio.count_in)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_count_in(cx))),
             )
-            .child(
-                div()
-                    .h_flex()
-                    .gap_1()
-                    .child(div().text_xs().text_color(muted_fg).child("Speed"))
-                    .child(
-                        Button::new("slower")
-                            .xsmall()
-                            .label("−")
-                            .tooltip("Slower, at the same pitch (,)")
-                            .disabled(speed <= *SPEED_RANGE.start())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_speed(this.speed_percent - SPEED_STEP, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("speed")
-                            .xsmall()
-                            .label(format!("{speed}%"))
-                            .tooltip("Back to the recorded speed")
-                            .selected(speed != 100)
-                            .on_click(cx.listener(|this, _, _, cx| this.set_speed(100, cx))),
-                    )
-                    .child(
-                        Button::new("faster")
-                            .xsmall()
-                            .label("+")
-                            .tooltip("Faster, at the same pitch (.)")
-                            .disabled(speed >= *SPEED_RANGE.end())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_speed(this.speed_percent + SPEED_STEP, cx)
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .h_flex()
-                    .gap_1()
-                    .child(div().text_xs().text_color(muted_fg).child("Pitch"))
-                    .child(
-                        Button::new("pitch-down")
-                            .xsmall()
-                            .label("−")
-                            .tooltip("A semitone down, at the same speed (Shift+Down)")
-                            .disabled(pitch <= *PITCH_RANGE.start())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_pitch(this.pitch_semitones - 1, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("pitch")
-                            .xsmall()
-                            .label(match pitch {
-                                0 => "0".to_string(),
-                                p => format!("{p:+}"),
-                            })
-                            .tooltip("Semitones up or down. Click: back to the recorded pitch")
-                            .selected(pitch != 0)
-                            .on_click(cx.listener(|this, _, _, cx| this.set_pitch(0, cx))),
-                    )
-                    .child(
-                        Button::new("pitch-up")
-                            .xsmall()
-                            .label("+")
-                            .tooltip("A semitone up, at the same speed (Shift+Up)")
-                            .disabled(pitch >= *PITCH_RANGE.end())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_pitch(this.pitch_semitones + 1, cx)
-                            })),
-                    ),
-            );
+            .child(speed_and_pitch);
 
         if let Some((a, b)) = self.selection {
             bar = bar.child(div().text_xs().text_color(muted_fg).child(format!(
