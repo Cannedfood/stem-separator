@@ -14,6 +14,7 @@ be wrong, what is not built, and which decisions could have gone another way.
 | Crates and what each is for | `Cargo.toml`, and the first lines of each crate's `lib.rs` / `main.rs` |
 | Song folders and the format of the song files | `crates/core/src/store/song_files.rs`, `songs.rs` next to it, `crates/core/src/stem_layout.rs` (folder names) |
 | Library database and its versions | `crates/core/src/store.rs` |
+| Tags, cover art, order of the library | `read_track` in `crates/core/src/scanner.rs`, `crates/core/src/covers.rs`, `TrackOrder` in `store.rs`; the list: `crates/app/src/library.rs` |
 | Settings and their defaults | `crates/core/src/settings.rs` |
 | Processing queue | `crates/core/src/jobs.rs`; what is queued for a song: `crates/app/src/backend.rs` |
 | Song analysis: what is detected and how | `crates/analysis/src/lib.rs`, `steps.rs` and the module of each step |
@@ -34,6 +35,10 @@ or by operating the app in the headless session.
 * **Library**: "Add folder…" and "Rescan"; a music file moved while the app runs (finding
   the song again by its content is covered by unit tests only); watching folders on a
   network drive.
+* **Tags and covers**: tried with FLAC, MP3 and Ogg files made by ffmpeg and a `cover.jpg`
+  in a folder. Not tried: M4A, Opus, AIFF and WAV tags from real taggers, covers in other
+  formats than JPEG and PNG (they are left out), a library of thousands of songs with
+  covers.
 * **Metronome, count-in, speed and pitch**: never heard. The engine was rendered without a
   sound device in unit tests (clicks on the beats, the song waiting during the count-in,
   length and frequency of a tone at other speeds and pitches); how it sounds on music,
@@ -130,28 +135,27 @@ Roughly by value; the first group is what the app feels incomplete without.
       first; triads alone hide most of what makes a progression recognisable.
     * Editing notes, lyrics and key markers by hand; a manual edit survives a new run.
     * Better drum hits, word times and the rest of "Candidates for further analysis" below.
-13. **Cover art and richer metadata** in the library; sorting and grouping by artist/album.
-14. **GPU, remaining**:
+13. **GPU, remaining**:
     * picking the adapter on machines with several GPUs (Dawn chooses; it took the discrete
       card here);
     * falling back to the CPU when the GPU fails in the middle of a song (out of memory,
       device lost) — today that fails the job;
     * a benchmark hint in the wizard ("~40 s per song on this machine");
     * vendor providers (CUDA/TensorRT, MIGraphX) if WebGPU turns out too slow somewhere.
-15. **Packaging** — Linux package (AppImage or Flatpak) including the ONNX Runtime and Dawn
+14. **Packaging** — Linux package (AppImage or Flatpak) including the ONNX Runtime and Dawn
     libraries; the Vulkan loader must be a dependency of the
     package (ship `vulkan-1.dll` on Windows), or the app does not start without it (whisper.cpp links it); `libwebgpu_dawn.so` must ship next to the executable
     (the build puts it in `target/`, binaries look in their own directory via rpath).
-16. **Windows and macOS** — build and run there, signing/notarisation, auto-update.
+15. **Windows and macOS** — build and run there, signing/notarisation, auto-update.
     Prepared but untested: library search path for the GPU provider on macOS
     (`.cargo/config.toml`; Windows needs none), shortcuts use Cmd on macOS, the window is
     only see-through on Linux, no console window on Windows release builds. Known gaps:
     ONNX Runtime ships a GPU-capable prebuilt only for x64 Windows, x64 Linux and Apple
     Silicon (Intel Macs and ARM Windows would run on the CPU, if the build finds a binary
     at all); Alt+1–9 for solo may type characters on macOS keyboards.
-17. **Licences/attribution screen** — the app is GPL-3.0-or-later; credit Demucs (MIT), Beat
+16. **Licences/attribution screen** — the app is GPL-3.0-or-later; credit Demucs (MIT), Beat
     This! (MIT), the model weights, ONNX Runtime and the other dependencies.
-18. **Other separation models** (e.g. MDX / Roformer families, DrumSep).
+17. **Other separation models** (e.g. MDX / Roformer families, DrumSep).
 
 ## Candidates for further analysis
 
