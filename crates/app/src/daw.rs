@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::dialog::Confirm;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
@@ -1214,6 +1215,8 @@ impl DawView {
     fn stems_dialog_body(&self, view: WeakEntity<Self>, cx: &App) -> AnyElement {
         let theme = cx.theme();
         let (border, muted_fg, danger) = (theme.border, theme.muted_foreground, theme.danger);
+        let hover = theme.list_hover;
+        let (fg, primary, active) = (theme.foreground, theme.primary, theme.list_active);
         let job = self
             .track
             .as_ref()
@@ -1227,6 +1230,8 @@ impl DawView {
             let name = m.name;
             let has_stems = self.separated_models.iter().any(|s| s == name);
             let current = self.model == name;
+            // Nothing is being separated or read, so rows and buttons may act.
+            let idle = !busy && self.loading.is_none();
 
             let (status, status_color) = match job.as_ref().filter(|_| current) {
                 Some(j) if j.status == JobStatus::Queued => ("Queued".to_string(), muted_fg),
@@ -1241,27 +1246,15 @@ impl DawView {
                 Some(j) if j.status == JobStatus::Failed && !self.reload_on_done => {
                     ("Failed".to_string(), danger)
                 }
-                _ if current && has_stems => ("Showing".to_string(), muted_fg),
+                _ if current && has_stems => ("Showing".to_string(), fg),
+                // With no button for it, the row says what a click on it does, unless
+                // it does nothing just now.
+                _ if has_stems && idle => ("Separated · click to show".to_string(), muted_fg),
                 _ if has_stems => ("Separated".to_string(), muted_fg),
+                _ if idle => ("Not separated · click to separate".to_string(), muted_fg),
                 _ => ("Not separated".to_string(), muted_fg),
             };
 
-            let show = (has_stems && !current).then(|| {
-                let view = view.clone();
-                Button::new(("stems-show", i))
-                    .small()
-                    .label("Show")
-                    .disabled(busy)
-                    .on_click(move |_, window, cx| {
-                        view.update(cx, |this, cx| {
-                            if let Some(id) = this.track.as_ref().map(|t| t.id) {
-                                this.open(id, Some(name.to_string()), window, cx);
-                            }
-                        })
-                        .ok();
-                        window.close_dialog(cx);
-                    })
-            });
             // Two clicks: the first arms the button, the second deletes.
             let delete = has_stems.then(|| {
                 let view = view.clone();
@@ -1275,42 +1268,101 @@ impl DawView {
                     )
                     .disabled(busy || self.loading.is_some())
                     .on_click(move |_, window, cx| {
+                        // Not a click on the row, which would show or separate.
+                        cx.stop_propagation();
                         view.update(cx, |this, cx| this.delete_separation(name, window, cx))
                             .ok();
                     });
                 if armed { b.danger() } else { b }
             });
-            let separate = {
+            // Separating again replaces minutes of work, so it is a button of its own and
+            // not what a click on the row does.
+            let again = has_stems.then(|| {
                 let view = view.clone();
-                let b = Button::new(("stems-separate", i))
+                Button::new(("stems-separate", i))
                     .small()
-                    .label(if has_stems {
-                        "Separate again"
-                    } else {
-                        "Separate"
-                    })
+                    .label("Separate again")
                     // Not while the stems are still being read: replacing files that are open
                     // fails on Windows and would cut the load short everywhere.
                     .disabled(busy || self.loading.is_some())
                     .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
                         view.update(cx, |this, cx| this.separate_with(name, window, cx))
                             .ok();
-                    });
-                if has_stems { b } else { b.primary() }
-            };
+                    })
+            });
 
             // A table: the number of tracks, written once for the models that share it and
             // centred next to them, then what each of those is the choice for, then the
             // model itself. The line between two models with as many tracks stops short of
             // the first column.
             let new_group = i == 0 || CATALOG[i - 1].tracks != m.tracks;
+            // A click anywhere on the row shows the stems the model made, or separates with
+            // it when there are none; Tab reaches the row and Enter or Space click it. The
+            // row of the model that is showing does nothing.
+            let showing = current && has_stems;
+            let row_acts = !showing && idle;
+            let row_view = view.clone();
             group.push(
                 div()
+                    .id(("stems-row", i))
                     .h_flex()
                     .gap_3()
+                    .pl_2()
                     .pr_3()
                     .py_2()
                     .when(!new_group, |d| d.border_t_1().border_color(border))
+                    // The model that is showing: a filled row with a bar at its start, and
+                    // "Showing" written as large as the model's name.
+                    // The bar is an element of its own: as a border it would share its
+                    // colour with the line above the row.
+                    .relative()
+                    .when(showing, |d| {
+                        d.bg(active).child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .bottom_0()
+                                .w(px(2.0))
+                                .bg(primary),
+                        )
+                    })
+                    .when(row_acts, |d| {
+                        let act = std::rc::Rc::new(move |window: &mut Window, cx: &mut App| {
+                            row_view
+                                .update(cx, |this, cx| {
+                                    if has_stems {
+                                        if let Some(id) = this.track.as_ref().map(|t| t.id) {
+                                            this.open(id, Some(name.to_string()), window, cx);
+                                        }
+                                    } else {
+                                        this.separate_with(name, window, cx);
+                                    }
+                                })
+                                .ok();
+                            if has_stems {
+                                window.close_dialog(cx);
+                            }
+                        });
+                        let on_enter = act.clone();
+                        d.cursor_pointer()
+                            .tab_index(0)
+                            .hover(move |s| s.bg(hover))
+                            .focus_visible(move |s| s.bg(hover))
+                            // Enter is the dialog's key for closing it; on a row it is the
+                            // row's instead. Space arrives as a click.
+                            .on_action(move |_: &Confirm, window, cx| on_enter(window, cx))
+                            .on_click(move |event, window, cx| {
+                                let by_enter = matches!(
+                                    event,
+                                    ClickEvent::Keyboard(k) if k.button == KeyboardButton::Enter
+                                );
+                                if !by_enter {
+                                    act(window, cx);
+                                }
+                            })
+                    })
                     .child(div().w(px(56.0)).flex_shrink_0().text_sm().child(m.focus))
                     .child(
                         div()
@@ -1320,9 +1372,13 @@ impl DawView {
                             .child(div().text_sm().child(name))
                             .child(div().text_xs().text_color(muted_fg).child(m.description)),
                     )
-                    .child(div().text_xs().text_color(status_color).child(status))
-                    .children(show)
-                    .child(separate)
+                    .child(
+                        div()
+                            .text_color(status_color)
+                            .map(|d| if showing { d.text_sm() } else { d.text_xs() })
+                            .child(status),
+                    )
+                    .children(again)
                     .children(delete),
             );
             let last_of_group = CATALOG
@@ -1455,13 +1511,18 @@ impl DawView {
                                 |o| &mut o.chords,
                             ),
                         ];
-                        div().v_flex().flex_1().min_w_0().gap_1().children(kinds.map(
+                        div().v_flex().flex_1().min_w_0().children(kinds.map(
                             |(id, label, checked, flag)| {
                                 let view = view.clone();
                                 Checkbox::new(id)
                                     .label(label)
                                     .checked(checked)
                                     .disabled(analysing)
+                                    .px_2()
+                                    .py_1()
+                                    .when(!analysing, |c| {
+                                        c.cursor_pointer().hover(move |s| s.bg(hover))
+                                    })
                                     .on_click(move |on: &bool, _, cx| {
                                         view.update(cx, |this, cx| {
                                             *flag(&mut this.overwrite) = *on;

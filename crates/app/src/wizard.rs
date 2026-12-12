@@ -625,7 +625,7 @@ impl Wizard {
 
     fn page_models(&self, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme();
-        let (border, muted_fg) = (theme.border, theme.muted_foreground);
+        let (border, muted_fg, hover) = (theme.border, theme.muted_foreground, theme.list_hover);
         let default_model = self.base.separation.default_model.clone();
         let rows: Vec<_> = all_models()
             .map(|m| {
@@ -639,39 +639,49 @@ impl Wizard {
                 } else {
                     format!("When first needed · about {}", format_size(m.approx_size))
                 };
-                div()
-                    .h_flex()
+                // The checkbox is the whole row: a click anywhere on it ticks the model.
+                Checkbox::new(name)
+                    .accessibility_label(name)
+                    .checked(checked)
+                    .disabled(installed)
+                    .w_full()
+                    .items_center()
                     .gap_3()
                     .px_3()
                     .py_2()
                     .border_b_1()
                     .border_color(border)
-                    .child(
-                        Checkbox::new(name)
-                            .checked(checked)
-                            .disabled(installed)
-                            .on_click(cx.listener(move |this, on: &bool, _, cx| {
-                                if *on {
-                                    this.models_now.insert(name.to_string());
-                                } else {
-                                    this.models_now.remove(name);
-                                }
-                                cx.notify();
-                            })),
-                    )
+                    .when(!installed, |c| {
+                        c.cursor_pointer().hover(move |s| s.bg(hover))
+                    })
+                    .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                        if *on {
+                            this.models_now.insert(name.to_string());
+                        } else {
+                            this.models_now.remove(name);
+                        }
+                        cx.notify();
+                    }))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .v_flex()
-                            .child(div().text_sm().child(if name == default_model {
-                                format!("{name} (default)")
-                            } else {
-                                name.to_string()
-                            }))
-                            .child(div().text_xs().text_color(muted_fg).child(m.description)),
+                            .h_flex()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .v_flex()
+                                    .child(div().text_sm().child(if name == default_model {
+                                        format!("{name} (default)")
+                                    } else {
+                                        name.to_string()
+                                    }))
+                                    .child(
+                                        div().text_xs().text_color(muted_fg).child(m.description),
+                                    ),
+                            )
+                            .child(div().text_xs().text_color(muted_fg).child(state)),
                     )
-                    .child(div().text_xs().text_color(muted_fg).child(state))
             })
             .collect();
         div()
@@ -738,6 +748,7 @@ impl Wizard {
     fn page_processing(&self, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme();
         let (border, primary, muted_fg) = (theme.border, theme.primary, theme.muted_foreground);
+        let hover = theme.list_hover;
         let songs = self.song_count();
         let option = |id: &'static str,
                       on: bool,
@@ -754,6 +765,7 @@ impl Wizard {
                 .border_1()
                 .border_color(if selected { primary } else { border })
                 .cursor_pointer()
+                .hover(move |s| s.bg(hover))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.separate_library = on;
                     cx.notify();
@@ -791,19 +803,25 @@ impl Wizard {
                     .gap_1()
                     .pt_2()
                     .child(
+                        // Label and explanation are both part of the checkbox, so a click
+                        // on either ticks it.
                         Checkbox::new("auto-analysis")
                             .label("Analyse songs automatically")
                             .checked(self.base.analysis.auto)
+                            .w_full()
+                            .p_2()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover))
                             .on_click(cx.listener(|this, on: &bool, _, cx| {
                                 this.base.analysis.auto = *on;
                                 cx.notify();
-                            })),
-                    )
-                    .child(div().text_xs().text_color(muted_fg).child(
-                        "Detects tempo and bars, key, chords and sections, a few seconds per song. \
-                         During setup for songs separated now, otherwise when a song is first opened; \
-                         it can also be started by hand for each song.",
-                    )),
+                            }))
+                            .child(div().text_xs().text_color(muted_fg).child(
+                                "Detects tempo and bars, key, chords and sections, a few seconds per song. \
+                                 During setup for songs separated now, otherwise when a song is first opened; \
+                                 it can also be started by hand for each song.",
+                            )),
+                    ),
             )
     }
 

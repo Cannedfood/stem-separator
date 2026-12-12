@@ -290,6 +290,7 @@ impl Render for SettingsView {
             theme.danger,
             theme.warning,
         );
+        let hover = theme.list_hover;
         let muted = theme.muted;
         let free = |p: &Path| {
             free_space(p)
@@ -537,17 +538,23 @@ impl Render for SettingsView {
                         cx,
                     ))
                     .child(
+                        // Label and explanation are both part of the checkbox, so a click
+                        // on either ticks it.
                         Checkbox::new("auto-analysis")
                             .label("Analyse songs when they are first opened")
                             .checked(self.auto_analysis)
+                            .w_full()
+                            .p_2()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover))
                             .on_click(cx.listener(|this, on: &bool, _, cx| {
                                 this.auto_analysis = *on;
                                 cx.notify();
-                            })),
+                            }))
+                            .child(div().text_xs().text_color(muted_fg).child(
+                                "When off, use \"Analyse\" in a song's data dialog. A tempo map you made yourself is never replaced automatically.",
+                            )),
                     )
-                    .child(div().text_xs().text_color(muted_fg).child(
-                        "When off, use \"Analyse\" in a song's data dialog. A tempo map you made yourself is never replaced automatically.",
-                    ))
                     .children(ANALYSIS_MODELS.iter().map(|m| {
                         let installed = ModelManifest::is_installed(&models_dir, m.name);
                         div()
