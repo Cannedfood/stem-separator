@@ -1,21 +1,7 @@
 // No console window next to the app in Windows release builds.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-/// A keystroke with the platform's main modifier: `primary!("s")` is `cmd-s` on macOS and
-/// `ctrl-s` elsewhere. (gpui's own `secondary-` prefix is not resolved by `KeyBinding::new`.)
-#[cfg(target_os = "macos")]
-macro_rules! primary {
-    ($key:literal) => {
-        concat!("cmd-", $key)
-    };
-}
-#[cfg(not(target_os = "macos"))]
-macro_rules! primary {
-    ($key:literal) => {
-        concat!("ctrl-", $key)
-    };
-}
-
+mod actions;
 mod backend;
 mod daw;
 mod library;
@@ -31,30 +17,16 @@ use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::actions::{ActionId, KeyCombo, Shortcuts, Trigger, hint, scopes_of, typing};
 use crate::backend::Backend;
 use crate::daw::DawView;
 use crate::library::{LibraryPanel, OpenStorage, OpenTrack};
-use crate::queue_panel::{QueueLeft, QueuePanel, ToggleQueue};
+use crate::queue_panel::{QueueLeft, QueuePanel};
 use crate::settings_view::{SettingsClosed, SettingsView};
 use crate::storage_view::{StorageChanged, StorageView};
 use crate::wizard::{SetupFinished, Wizard};
 use gpui_kit::component::button::Button;
 use stemsep_core::Settings;
-
-/// How a shortcut with the platform's main modifier is written: Cmd on macOS, Ctrl elsewhere.
-/// The bindings themselves use `primary!`, which follows the same rule.
-pub(crate) fn shortcut(key: &str) -> String {
-    format!(
-        "{}+{key}",
-        if cfg!(target_os = "macos") {
-            "Cmd"
-        } else {
-            "Ctrl"
-        }
-    )
-}
-
-gpui_kit::actions!(app, [OpenSettings, FocusSearch, ToggleSidebar, Quit]);
 
 struct Workspace {
     backend: Rc<Backend>,
@@ -77,11 +49,7 @@ impl Workspace {
         let storage = cx.new(|_| StorageView::new(backend.clone()));
         let open_storage_sub =
             cx.subscribe_in(&library, window, |this, _, _: &OpenStorage, window, cx| {
-                this.storage.update(cx, |storage, cx| storage.opened(cx));
-                let storage = this.storage.clone();
-                window.open_dialog(cx, move |dialog, _, _| {
-                    dialog.title("Storage").w(px(720.0)).child(storage.clone())
-                });
+                this.open_storage(window, cx)
             });
         let storage_sub = cx.subscribe_in(
             &storage,
@@ -151,6 +119,41 @@ impl Workspace {
             was_active: false,
             _subscriptions: vec![sub, queue_sub, open_storage_sub, storage_sub],
         }
+    }
+
+    /// Does one of the main screen's actions (see `actions.rs`). What is not the
+    /// workspace's own goes to the song view.
+    fn run_action(&mut self, id: ActionId, window: &mut Window, cx: &mut Context<Self>) {
+        match id {
+            ActionId::ToggleSidebar => self.toggle_sidebar(window, cx),
+            ActionId::FocusSearch => {
+                // Searching needs the search field: bring the sidebar back first.
+                self.set_sidebar_collapsed(false, window, cx);
+                self.library
+                    .update(cx, |library, cx| library.focus_search(window, cx))
+            }
+            ActionId::ToggleQueue => self.toggle_queue_focus(window, cx),
+            ActionId::QueueClose
+            | ActionId::QueuePrevious
+            | ActionId::QueueNext
+            | ActionId::QueueCancel => self.queue.update(cx, |queue, cx| queue.run_action(id, cx)),
+            ActionId::RescanLibrary => self.backend.scan_library(),
+            ActionId::AddFolder => self
+                .library
+                .update(cx, |library, cx| library.add_folder(cx)),
+            ActionId::OpenStorage => self.open_storage(window, cx),
+            _ => self
+                .daw
+                .update(cx, |daw, cx| daw.run_action(id, window, cx)),
+        }
+    }
+
+    fn open_storage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.storage.update(cx, |storage, cx| storage.opened(cx));
+        let storage = self.storage.clone();
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog.title("Storage").w(px(720.0)).child(storage.clone())
+        });
     }
 
     fn sidebar_collapsed(&self) -> bool {
@@ -230,19 +233,8 @@ impl Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        daw::bind_shortcuts(div().key_context("Workspace"), &self.daw)
-            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
-                // Searching needs the search field: bring the sidebar back first.
-                this.set_sidebar_collapsed(false, window, cx);
-                this.library
-                    .update(cx, |library, cx| library.focus_search(window, cx))
-            }))
-            .on_action(
-                cx.listener(|this, _: &ToggleQueue, window, cx| {
-                    this.toggle_queue_focus(window, cx)
-                }),
-            )
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
             .h_flex()
             .flex_1()
             .min_h_0()
@@ -275,10 +267,14 @@ enum Screen {
 struct Shell {
     screen: Screen,
     _subscription: Option<Subscription>,
+    _keys: Subscription,
 }
 
 impl Shell {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // Every keystroke comes by here once gpui has resolved it.
+        let keys =
+            cx.observe_keystrokes(|shell, event, window, cx| shell.on_keystroke(event, window, cx));
         let path = Settings::default_path();
         let force_wizard = std::env::var_os("STEMSEP_WIZARD").is_some();
         match Settings::load(&path) {
@@ -290,6 +286,7 @@ impl Shell {
                 Self {
                     screen: Self::workspace(window, cx),
                     _subscription: None,
+                    _keys: keys,
                 }
             }
             Ok(settings) => {
@@ -302,12 +299,64 @@ impl Shell {
                 Self {
                     screen: Screen::Wizard(wizard),
                     _subscription: Some(sub),
+                    _keys: keys,
                 }
             }
             Err(e) => Self {
                 screen: Screen::Failed(format!("{e:#}")),
                 _subscription: None,
+                _keys: keys,
             },
+        }
+    }
+
+    /// The app's shortcuts: a keystroke that no text field, list or dialog had a use for
+    /// is looked up among them, for the place the keyboard is in.
+    fn on_keystroke(
+        &mut self,
+        event: &KeystrokeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.action.is_some() {
+            return;
+        }
+        let Some(pressed) = KeyCombo::from_keystroke(&event.keystroke) else {
+            return;
+        };
+        let scopes = scopes_of(&event.context_stack);
+        let typing = typing(&event.context_stack);
+        let Some(shortcuts) = cx.try_global::<Shortcuts>() else {
+            return;
+        };
+        let id = [Some(pressed), KeyCombo::typed(&event.keystroke)]
+            .into_iter()
+            .flatten()
+            // Plain keys belong to the text field the keyboard is in.
+            .filter(|combo| !typing || combo.works_while_typing())
+            .find_map(|combo| shortcuts.find(&Trigger::Key(combo), &scopes));
+        if let Some(id) = id {
+            self.run_action(id, window, cx);
+        }
+    }
+
+    /// Does an action (see `actions.rs`), whoever asked for it: a key, a MIDI event or
+    /// the search. Each screen does its own; the rest belongs to the main screen.
+    fn run_action(&mut self, id: ActionId, window: &mut Window, cx: &mut Context<Self>) {
+        match (&self.screen, id) {
+            (_, ActionId::Quit) => cx.quit(),
+            (Screen::Workspace(_), ActionId::OpenSettings) => self.open_settings(window, cx),
+            (Screen::Workspace(workspace), _) => {
+                let workspace = workspace.clone();
+                workspace.update(cx, |workspace, cx| workspace.run_action(id, window, cx));
+                // The title bar names what its buttons will do next.
+                cx.notify();
+            }
+            (Screen::Settings(view, _), _) => {
+                let view = view.clone();
+                view.update(cx, |view, cx| view.run_action(id, cx));
+            }
+            _ => {}
         }
     }
 
@@ -350,6 +399,7 @@ impl Shell {
     fn workspace(window: &mut Window, cx: &mut Context<Self>) -> Screen {
         match Backend::new() {
             Ok(backend) => {
+                cx.set_global(Shortcuts::new(&backend.settings.borrow().shortcuts));
                 Screen::Workspace(cx.new(|cx| Workspace::new(Rc::new(backend), window, cx)))
             }
             Err(e) => Screen::Failed(format!("{e:#}")),
@@ -366,12 +416,10 @@ impl Render for Shell {
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .on_action(
-                cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &ToggleSidebar, window, cx| this.toggle_sidebar(window, cx)),
-            )
+            // Where the keyboard is, for the shortcuts (`actions::scopes_of`).
+            .when(matches!(self.screen, Screen::Workspace(_)), |d| {
+                d.key_context("Workspace")
+            })
             .child(
                 TitleBar::new()
                     .child(
@@ -388,7 +436,9 @@ impl Render for Shell {
                                         } else {
                                             "Hide library"
                                         })
-                                        .tooltip(shortcut("B"))
+                                        .when_some(hint(ActionId::ToggleSidebar, cx), |b, key| {
+                                            b.tooltip(key)
+                                        })
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.toggle_sidebar(window, cx)
                                         })),
@@ -401,7 +451,9 @@ impl Render for Shell {
                             Button::new("settings")
                                 .xsmall()
                                 .label("Settings")
-                                .tooltip(shortcut(","))
+                                .when_some(hint(ActionId::OpenSettings, cx), |b, key| {
+                                    b.tooltip(key)
+                                })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_settings(window, cx)
                                 })),
@@ -431,16 +483,6 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
-            daw::init(cx);
-            queue_panel::init(cx);
-            settings_view::bind_keys(cx);
-            cx.bind_keys([
-                KeyBinding::new(primary!(","), OpenSettings, Some("Workspace")),
-                KeyBinding::new(primary!("f"), FocusSearch, Some("Workspace")),
-                KeyBinding::new(primary!("b"), ToggleSidebar, Some("Workspace")),
-                KeyBinding::new(primary!("q"), Quit, None),
-            ]);
-            cx.on_action(|_: &Quit, cx| cx.quit());
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,

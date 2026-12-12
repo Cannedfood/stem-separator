@@ -12,30 +12,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use stemsep_core::jobs::{JobSnapshot, JobStatus, Jobs, format_eta};
 
+use crate::actions::{ActionId, hint};
 use crate::backend::Backend;
-
-gpui_kit::actions!(
-    queue,
-    [
-        ToggleQueue,
-        CloseQueue,
-        SelectPrevious,
-        SelectNext,
-        CancelSelected
-    ]
-);
-
-pub fn init(cx: &mut App) {
-    let ctx = Some("Queue");
-    cx.bind_keys([
-        KeyBinding::new(primary!("j"), ToggleQueue, Some("Workspace")),
-        KeyBinding::new("escape", CloseQueue, ctx),
-        KeyBinding::new("up", SelectPrevious, ctx),
-        KeyBinding::new("down", SelectNext, ctx),
-        KeyBinding::new("delete", CancelSelected, ctx),
-        KeyBinding::new("backspace", CancelSelected, ctx),
-    ]);
-}
 
 /// The tasks the panel shows: everything that has not been cleared away.
 pub fn visible(jobs: &Jobs) -> Vec<JobSnapshot> {
@@ -120,7 +98,7 @@ fn state_text(task: &JobSnapshot) -> (String, bool) {
     }
 }
 
-/// The keyboard should leave the queue (Esc).
+/// The keyboard should leave the queue.
 pub struct QueueLeft;
 
 pub struct QueuePanel {
@@ -154,6 +132,17 @@ impl QueuePanel {
 
     pub fn is_focused(&self, window: &Window, cx: &App) -> bool {
         self.focus.contains_focused(window, cx)
+    }
+
+    /// Does one of the queue's actions (see `actions.rs`).
+    pub fn run_action(&mut self, id: ActionId, cx: &mut Context<Self>) {
+        match id {
+            ActionId::QueueClose => cx.emit(QueueLeft),
+            ActionId::QueuePrevious => self.select_by(-1, cx),
+            ActionId::QueueNext => self.select_by(1, cx),
+            ActionId::QueueCancel => self.cancel_selected(cx),
+            _ => {}
+        }
     }
 
     /// Gives the panel the keyboard, with a task selected if there is one.
@@ -422,13 +411,23 @@ impl Render for QueuePanel {
             }
         }
 
+        // The keys as they are set on the shortcuts page.
+        let hints = [
+            (ActionId::QueuePrevious, "up"),
+            (ActionId::QueueNext, "down"),
+            (
+                ActionId::QueueCancel,
+                "cancels a task and what waits for it",
+            ),
+            (ActionId::QueueClose, "leaves"),
+        ]
+        .into_iter()
+        .filter_map(|(id, what)| hint(id, cx).map(|key| format!("{key} {what}")))
+        .collect::<Vec<_>>()
+        .join(" · ");
         div()
             .key_context("Queue")
             .track_focus(&self.focus)
-            .on_action(cx.listener(|_, _: &CloseQueue, _, cx| cx.emit(QueueLeft)))
-            .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.select_by(-1, cx)))
-            .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.select_by(1, cx)))
-            .on_action(cx.listener(|this, _: &CancelSelected, _, cx| this.cancel_selected(cx)))
             .v_flex()
             .w_full()
             .flex_shrink_0()
@@ -446,7 +445,7 @@ impl Render for QueuePanel {
                         .border_color(border)
                         .text_xs()
                         .text_color(muted_fg)
-                        .child("Up/Down select · Delete cancels a task and what waits for it · Esc leaves"),
+                        .child(hints),
                 )
             })
             .into_any_element()

@@ -109,7 +109,8 @@ impl LibraryPanel {
         }
     }
 
-    fn add_folder(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+    /// Asks for folders and adds them to the library.
+    pub fn add_folder(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -357,7 +358,7 @@ impl Render for LibraryPanel {
                                 Button::new("add-folder")
                                     .small()
                                     .label("Add folder…")
-                                    .on_click(cx.listener(Self::add_folder)),
+                                    .on_click(cx.listener(|this, _, _, cx| this.add_folder(cx))),
                             ),
                     ),
             )

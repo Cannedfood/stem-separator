@@ -13,16 +13,8 @@ use stemsep_core::Settings;
 use stemsep_core::settings::free_space;
 use stemsep_separator::models::{ANALYSIS_MODELS, CATALOG, ModelManifest, is_url};
 
+use crate::actions::{ActionId, tip};
 use crate::wizard::{DEVICES, can_create_in, device_choice, format_size, stem_format_choice};
-
-actions!(settings, [CancelSettings, SaveSettings]);
-
-pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("escape", CancelSettings, Some("Settings")),
-        KeyBinding::new(primary!("s"), SaveSettings, Some("Settings")),
-    ]);
-}
 
 /// The sections of the screen, in order; also the entries of the table of contents.
 const SECTIONS: [&str; 6] = [
@@ -97,7 +89,7 @@ impl SettingsView {
                 .default_value(source_text)
         });
         cx.observe(&source, |_, _, cx| cx.notify()).detach();
-        // Escape and Ctrl+S need the focus inside this screen.
+        // The screen's shortcuts need the focus inside it.
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         Self {
@@ -197,6 +189,15 @@ impl SettingsView {
             }
         })
         .detach();
+    }
+
+    /// Does one of this screen's actions (see `actions.rs`).
+    pub fn run_action(&mut self, id: ActionId, cx: &mut Context<Self>) {
+        match id {
+            ActionId::SettingsCancel => cx.emit(SettingsClosed::Cancelled),
+            ActionId::SettingsSave => self.save(cx),
+            _ => {}
+        }
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
@@ -651,10 +652,6 @@ impl Render for SettingsView {
         div()
             .key_context("Settings")
             .track_focus(&self.focus)
-            .on_action(
-                cx.listener(|_, _: &CancelSettings, _, cx| cx.emit(SettingsClosed::Cancelled)),
-            )
-            .on_action(cx.listener(|this, _: &SaveSettings, _, cx| this.save(cx)))
             .flex_1()
             .min_h_0()
             .h_flex()
@@ -711,7 +708,11 @@ impl Render for SettingsView {
                                                 Button::new("save")
                                                     .primary()
                                                     .label("Save")
-                                                    .tooltip(crate::shortcut("S"))
+                                                    .tooltip(tip(
+                                                        "Save the settings",
+                                                        ActionId::SettingsSave,
+                                                        cx,
+                                                    ))
                                                     .disabled(blocked)
                                                     .on_click(
                                                         cx.listener(|this, _, _, cx| this.save(cx)),

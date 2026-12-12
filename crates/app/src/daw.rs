@@ -27,201 +27,76 @@ use stemsep_core::store::{
 use stemsep_core::tempo::{GridKind, GridLine, Position, TempoMap};
 use stemsep_separator::models::CATALOG;
 
+use crate::actions::{ActionId, tip};
 use crate::backend::{Backend, format_time};
 
-actions!(
-    daw,
-    [
-        TogglePlay,
-        Rewind,
-        ClearSelection,
-        SeekBack,
-        SeekForward,
-        ZoomIn,
-        ZoomOut,
-        ZoomFit,
-        OpenStems,
-        ShowStemsFolder,
-        ToggleNotes,
-        ToggleLyrics,
-        ToggleClick,
-        ToggleCountIn,
-        Slower,
-        Faster,
-        PitchDown,
-        PitchUp,
-        EditChord,
-        AddChord,
-        EditSection,
-        AddSection,
-        EditSignature,
-        AddSignature,
-        BarOneHere,
-        NudgeEarlier,
-        NudgeLater,
-        ShortenMarker,
-        LengthenMarker,
-        DeleteMarker,
-        Mute1,
-        Mute2,
-        Mute3,
-        Mute4,
-        Mute5,
-        Mute6,
-        Mute7,
-        Mute8,
-        Mute9,
-        Solo1,
-        Solo2,
-        Solo3,
-        Solo4,
-        Solo5,
-        Solo6,
-        Solo7,
-        Solo8,
-        Solo9
-    ]
-);
-
-/// Seconds that the arrow keys move the playhead.
+/// How far Left and Right move the playhead.
 const SEEK_STEP_S: f64 = 5.0;
-
-pub fn init(cx: &mut App) {
-    let ctx = Some("Workspace");
-    cx.bind_keys([
-        KeyBinding::new("space", TogglePlay, ctx),
-        KeyBinding::new("home", Rewind, ctx),
-        KeyBinding::new("escape", ClearSelection, ctx),
-        KeyBinding::new("left", SeekBack, ctx),
-        KeyBinding::new("right", SeekForward, ctx),
-        KeyBinding::new("=", ZoomIn, ctx),
-        KeyBinding::new("+", ZoomIn, ctx),
-        KeyBinding::new("-", ZoomOut, ctx),
-        KeyBinding::new("f", ZoomFit, ctx),
-        KeyBinding::new(primary!("r"), OpenStems, ctx),
-        KeyBinding::new(primary!("shift-r"), ShowStemsFolder, ctx),
-        KeyBinding::new("n", ToggleNotes, ctx),
-        KeyBinding::new("l", ToggleLyrics, ctx),
-        KeyBinding::new("k", ToggleClick, ctx),
-        KeyBinding::new("shift-k", ToggleCountIn, ctx),
-        KeyBinding::new(",", Slower, ctx),
-        KeyBinding::new(".", Faster, ctx),
-        KeyBinding::new("shift-down", PitchDown, ctx),
-        KeyBinding::new("shift-up", PitchUp, ctx),
-        KeyBinding::new("c", EditChord, ctx),
-        KeyBinding::new("shift-c", AddChord, ctx),
-        KeyBinding::new("s", EditSection, ctx),
-        KeyBinding::new("shift-s", AddSection, ctx),
-        KeyBinding::new("t", EditSignature, ctx),
-        KeyBinding::new("shift-t", AddSignature, ctx),
-        KeyBinding::new("b", BarOneHere, ctx),
-        KeyBinding::new("alt-left", NudgeEarlier, ctx),
-        KeyBinding::new("alt-right", NudgeLater, ctx),
-        KeyBinding::new("alt-shift-left", ShortenMarker, ctx),
-        KeyBinding::new("alt-shift-right", LengthenMarker, ctx),
-        KeyBinding::new("delete", DeleteMarker, ctx),
-        KeyBinding::new("backspace", DeleteMarker, ctx),
-    ]);
-    macro_rules! stem_keys {
-        ($($n:literal $mute:ident $solo:ident),*) => {
-            cx.bind_keys([
-                $(KeyBinding::new(concat!($n), $mute, ctx), KeyBinding::new(concat!("alt-", $n), $solo, ctx),)*
-            ]);
-        };
-    }
-    stem_keys!("1" Mute1 Solo1, "2" Mute2 Solo2, "3" Mute3 Solo3, "4" Mute4 Solo4, "5" Mute5 Solo5,
-               "6" Mute6 Solo6, "7" Mute7 Solo7, "8" Mute8 Solo8, "9" Mute9 Solo9);
-}
-
 /// Playback speed in percent: the range offered and the size of a step.
 const SPEED_RANGE: std::ops::RangeInclusive<i32> = 50..=150;
 const SPEED_STEP: i32 = 5;
 /// How far a song can be moved up or down, in semitones.
 const PITCH_RANGE: std::ops::RangeInclusive<i32> = -12..=12;
 
-/// True while the keyboard belongs to a text field, where plain keys must type.
-fn typing(window: &Window) -> bool {
-    window.context_stack().iter().any(|c| c.contains("Input"))
-}
-
-/// Attaches the song shortcuts to `el` (which needs the key context `Workspace`), so they
-/// work wherever the focus is in the main window, except while typing in a text field.
-pub fn bind_shortcuts(mut el: Div, daw: &Entity<DawView>) -> Div {
-    fn on<A: Action>(
-        el: Div,
-        daw: &Entity<DawView>,
-        run: fn(&mut DawView, &mut Window, &mut Context<DawView>),
-    ) -> Div {
-        let daw = daw.clone();
-        el.on_action(move |_: &A, window, cx| {
-            if typing(window) {
-                cx.propagate();
-            } else {
-                daw.update(cx, |daw, cx| run(daw, window, cx));
+impl DawView {
+    /// Does one of the song view's actions (see `actions.rs`); others are ignored.
+    pub fn run_action(&mut self, id: ActionId, window: &mut Window, cx: &mut Context<Self>) {
+        match id {
+            ActionId::TogglePlay => self.toggle_play(cx),
+            ActionId::Rewind => {
+                self.backend.transport.seek(0.0);
+                self.scroll_s = 0.0;
+                self.clamp_view();
+                cx.notify();
             }
-        })
+            ActionId::ClearSelection => {
+                self.deselect_markers();
+                self.set_selection(None);
+                cx.notify();
+            }
+            ActionId::SeekBack => self.seek_by(-SEEK_STEP_S, cx),
+            ActionId::SeekForward => self.seek_by(SEEK_STEP_S, cx),
+            ActionId::ZoomIn => {
+                self.zoom_by(1.5, self.lane_width() / 2.0);
+                cx.notify();
+            }
+            ActionId::ZoomOut => {
+                self.zoom_by(1.0 / 1.5, self.lane_width() / 2.0);
+                cx.notify();
+            }
+            ActionId::ZoomFit => {
+                self.zoom_fit();
+                cx.notify();
+            }
+            ActionId::OpenStems => self.open_stems_dialog(window, cx),
+            ActionId::ShowStemsFolder => self.show_stems_folder(cx),
+            ActionId::ToggleNotes => self.toggle_all_notes(cx),
+            ActionId::ToggleLyrics => self.toggle_lyrics(cx),
+            ActionId::ToggleClick => self.toggle_click(cx),
+            ActionId::ToggleCountIn => self.toggle_count_in(cx),
+            ActionId::Slower => self.set_speed(self.speed_percent - SPEED_STEP, cx),
+            ActionId::Faster => self.set_speed(self.speed_percent + SPEED_STEP, cx),
+            ActionId::PitchDown => self.set_pitch(self.pitch_semitones - 1, cx),
+            ActionId::PitchUp => self.set_pitch(self.pitch_semitones + 1, cx),
+            ActionId::EditChord => self.chord_at_playhead(false, window, cx),
+            ActionId::AddChord => self.chord_at_playhead(true, window, cx),
+            ActionId::EditSection => self.section_at_playhead(false, window, cx),
+            ActionId::AddSection => self.section_at_playhead(true, window, cx),
+            ActionId::EditSignature => self.event_at_playhead(false, window, cx),
+            ActionId::AddSignature => self.event_at_playhead(true, window, cx),
+            ActionId::BarOneHere => self.set_downbeat_at_playhead(window, cx),
+            ActionId::NudgeEarlier => self.nudge_selected(-1, false, cx),
+            ActionId::NudgeLater => self.nudge_selected(1, false, cx),
+            ActionId::ShortenMarker => self.nudge_selected(-1, true, cx),
+            ActionId::LengthenMarker => self.nudge_selected(1, true, cx),
+            ActionId::DeleteMarker => self.delete_selected_marker(cx),
+            ActionId::ResetSpeed => self.set_speed(100, cx),
+            ActionId::ResetPitch => self.set_pitch(0, cx),
+            ActionId::MuteStem(i) => self.toggle_stem(i as usize, false, cx),
+            ActionId::SoloStem(i) => self.toggle_stem(i as usize, true, cx),
+            _ => {}
+        }
     }
-    el = on::<TogglePlay>(el, daw, |d, _, cx| d.toggle_play(cx));
-    el = on::<Rewind>(el, daw, |d, _, cx| {
-        d.backend.transport.seek(0.0);
-        d.scroll_s = 0.0;
-        d.clamp_view();
-        cx.notify();
-    });
-    el = on::<ClearSelection>(el, daw, |d, _, cx| {
-        d.deselect_markers();
-        d.set_selection(None);
-        cx.notify();
-    });
-    el = on::<SeekBack>(el, daw, |d, _, cx| d.seek_by(-SEEK_STEP_S, cx));
-    el = on::<SeekForward>(el, daw, |d, _, cx| d.seek_by(SEEK_STEP_S, cx));
-    el = on::<ZoomIn>(el, daw, |d, _, cx| {
-        d.zoom_by(1.5, d.lane_width() / 2.0);
-        cx.notify();
-    });
-    el = on::<ZoomOut>(el, daw, |d, _, cx| {
-        d.zoom_by(1.0 / 1.5, d.lane_width() / 2.0);
-        cx.notify();
-    });
-    el = on::<ZoomFit>(el, daw, |d, _, cx| {
-        d.zoom_fit();
-        cx.notify();
-    });
-    el = on::<OpenStems>(el, daw, |d, window, cx| d.open_stems_dialog(window, cx));
-    el = on::<ShowStemsFolder>(el, daw, |d, _, cx| d.show_stems_folder(cx));
-    el = on::<ToggleNotes>(el, daw, |d, _, cx| d.toggle_all_notes(cx));
-    el = on::<ToggleLyrics>(el, daw, |d, _, cx| d.toggle_lyrics(cx));
-    el = on::<ToggleClick>(el, daw, |d, _, cx| d.toggle_click(cx));
-    el = on::<ToggleCountIn>(el, daw, |d, _, cx| d.toggle_count_in(cx));
-    el = on::<Slower>(el, daw, |d, _, cx| {
-        d.set_speed(d.speed_percent - SPEED_STEP, cx)
-    });
-    el = on::<Faster>(el, daw, |d, _, cx| {
-        d.set_speed(d.speed_percent + SPEED_STEP, cx)
-    });
-    el = on::<PitchDown>(el, daw, |d, _, cx| d.set_pitch(d.pitch_semitones - 1, cx));
-    el = on::<PitchUp>(el, daw, |d, _, cx| d.set_pitch(d.pitch_semitones + 1, cx));
-    el = on::<EditChord>(el, daw, |d, w, cx| d.chord_at_playhead(false, w, cx));
-    el = on::<AddChord>(el, daw, |d, w, cx| d.chord_at_playhead(true, w, cx));
-    el = on::<EditSection>(el, daw, |d, w, cx| d.section_at_playhead(false, w, cx));
-    el = on::<AddSection>(el, daw, |d, w, cx| d.section_at_playhead(true, w, cx));
-    el = on::<EditSignature>(el, daw, |d, w, cx| d.event_at_playhead(false, w, cx));
-    el = on::<AddSignature>(el, daw, |d, w, cx| d.event_at_playhead(true, w, cx));
-    el = on::<BarOneHere>(el, daw, |d, w, cx| d.set_downbeat_at_playhead(w, cx));
-    el = on::<NudgeEarlier>(el, daw, |d, _, cx| d.nudge_selected(-1, false, cx));
-    el = on::<NudgeLater>(el, daw, |d, _, cx| d.nudge_selected(1, false, cx));
-    el = on::<ShortenMarker>(el, daw, |d, _, cx| d.nudge_selected(-1, true, cx));
-    el = on::<LengthenMarker>(el, daw, |d, _, cx| d.nudge_selected(1, true, cx));
-    el = on::<DeleteMarker>(el, daw, |d, _, cx| d.delete_selected_marker(cx));
-    macro_rules! stem_keys {
-        ($($i:literal $mute:ident $solo:ident),*) => {$(
-            el = on::<$mute>(el, daw, |d, _, cx| d.toggle_stem($i, false, cx));
-            el = on::<$solo>(el, daw, |d, _, cx| d.toggle_stem($i, true, cx));
-        )*};
-    }
-    stem_keys!(0 Mute1 Solo1, 1 Mute2 Solo2, 2 Mute3 Solo3, 3 Mute4 Solo4, 4 Mute5 Solo5,
-               5 Mute6 Solo6, 6 Mute7 Solo7, 7 Mute8 Solo8, 8 Mute9 Solo9);
-    el
 }
 
 const HEADER_W: f32 = 200.0;
@@ -1644,10 +1519,10 @@ impl DawView {
                                     .small()
                                     .label("Stems folder")
                                     .tooltip(match &folder {
-                                        Ok(dir) => format!(
-                                            "Open {} in the file manager ({})",
-                                            dir.display(),
-                                            crate::shortcut("Shift+R")
+                                        Ok(dir) => tip(
+                                            &format!("Open {} in the file manager", dir.display()),
+                                            ActionId::ShowStemsFolder,
+                                            cx,
                                         ),
                                         Err(why) => why.to_string(),
                                     })
@@ -3378,14 +3253,14 @@ impl DawView {
             .child({
                 let b = Button::new("mute")
                     .label("M")
-                    .tooltip(format!("Mute ({})", i + 1))
+                    .tooltip(tip("Mute", ActionId::MuteStem(i as u8), cx))
                     .selected(stem.muted);
                 if stem.muted { b.warning() } else { b }
             })
             .child({
                 let b = Button::new("solo")
                     .label("S")
-                    .tooltip(format!("Solo (Alt+{})", i + 1))
+                    .tooltip(tip("Solo", ActionId::SoloStem(i as u8), cx))
                     .selected(stem.soloed);
                 if stem.soloed { b.primary() } else { b }
             })
@@ -3434,9 +3309,13 @@ impl DawView {
             b.xsmall()
                 .label("Lyrics")
                 .tooltip(if has_lyrics {
-                    "Show or hide the lyrics under this track (L)"
+                    tip(
+                        "Show or hide the lyrics under this track",
+                        ActionId::ToggleLyrics,
+                        cx,
+                    )
                 } else {
-                    "No lyrics yet: transcribe them in Analysis"
+                    "No lyrics yet: transcribe them in Analysis".to_string()
                 })
                 .selected(has_lyrics && stem.show_lyrics)
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -3791,7 +3670,7 @@ impl DawView {
                         Button::new("slower")
                             .xsmall()
                             .label("−")
-                            .tooltip("Slower, at the same pitch (,)")
+                            .tooltip(tip("Slower, at the same pitch", ActionId::Slower, cx))
                             .disabled(speed <= *SPEED_RANGE.start())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.set_speed(this.speed_percent - SPEED_STEP, cx)
@@ -3809,7 +3688,7 @@ impl DawView {
                         Button::new("faster")
                             .xsmall()
                             .label("+")
-                            .tooltip("Faster, at the same pitch (.)")
+                            .tooltip(tip("Faster, at the same pitch", ActionId::Faster, cx))
                             .disabled(speed >= *SPEED_RANGE.end())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.set_speed(this.speed_percent + SPEED_STEP, cx)
@@ -3825,7 +3704,11 @@ impl DawView {
                         Button::new("pitch-down")
                             .xsmall()
                             .label("−")
-                            .tooltip("A semitone down, at the same speed (Shift+Down)")
+                            .tooltip(tip(
+                                "A semitone down, at the same speed",
+                                ActionId::PitchDown,
+                                cx,
+                            ))
                             .disabled(pitch <= *PITCH_RANGE.start())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.set_pitch(this.pitch_semitones - 1, cx)
@@ -3846,7 +3729,11 @@ impl DawView {
                         Button::new("pitch-up")
                             .xsmall()
                             .label("+")
-                            .tooltip("A semitone up, at the same speed (Shift+Up)")
+                            .tooltip(tip(
+                                "A semitone up, at the same speed",
+                                ActionId::PitchUp,
+                                cx,
+                            ))
                             .disabled(pitch >= *PITCH_RANGE.end())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.set_pitch(this.pitch_semitones + 1, cx)
@@ -3896,7 +3783,7 @@ impl DawView {
                     .small()
                     .primary()
                     .label(if t.is_playing() { "Pause" } else { "Play" })
-                    .tooltip("Space")
+                    .tooltip(tip("Play or pause", ActionId::TogglePlay, cx))
                     .disabled(!ready)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_play(cx))),
             )
@@ -3904,7 +3791,7 @@ impl DawView {
                 Button::new("rewind")
                     .small()
                     .label("Rewind")
-                    .tooltip("Back to start (Home)")
+                    .tooltip(tip("Back to start", ActionId::Rewind, cx))
                     .disabled(!ready)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.backend
@@ -3929,7 +3816,7 @@ impl DawView {
                 Button::new("zoom-out")
                     .small()
                     .label("−")
-                    .tooltip("Zoom out (-)")
+                    .tooltip(tip("Zoom out", ActionId::ZoomOut, cx))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.zoom_by(1.0 / 1.5, this.lane_width() / 2.0);
                         cx.notify();
@@ -3939,7 +3826,7 @@ impl DawView {
                 Button::new("zoom-in")
                     .small()
                     .label("+")
-                    .tooltip("Zoom in (+)")
+                    .tooltip(tip("Zoom in", ActionId::ZoomIn, cx))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.zoom_by(1.5, this.lane_width() / 2.0);
                         cx.notify();
@@ -3949,7 +3836,7 @@ impl DawView {
                 Button::new("zoom-fit")
                     .small()
                     .label("Fit")
-                    .tooltip("Show the whole song (F)")
+                    .tooltip(tip("Show the whole song", ActionId::ZoomFit, cx))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.zoom_fit();
                         cx.notify();
@@ -3959,7 +3846,11 @@ impl DawView {
                 Button::new("click")
                     .small()
                     .label("Click")
-                    .tooltip("Metronome: a click on every beat of the tempo map (K)")
+                    .tooltip(tip(
+                        "Metronome: a click on every beat of the tempo map",
+                        ActionId::ToggleClick,
+                        cx,
+                    ))
                     .selected(audio.metronome)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_click(cx))),
             )
@@ -3967,7 +3858,11 @@ impl DawView {
                 Button::new("count-in")
                     .small()
                     .label("Count-in")
-                    .tooltip("One bar of clicks before playback starts (Shift+K)")
+                    .tooltip(tip(
+                        "One bar of clicks before playback starts",
+                        ActionId::ToggleCountIn,
+                        cx,
+                    ))
                     .selected(audio.count_in)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_count_in(cx))),
             )
@@ -4035,9 +3930,10 @@ impl DawView {
                 Button::new("stems-dialog")
                     .small()
                     .label("Analysis")
-                    .tooltip(format!(
-                        "Stems and analysis: switch model, separate, analyse, open the stems folder ({})",
-                        crate::shortcut("R")
+                    .tooltip(tip(
+                        "Stems and analysis: switch model, separate, analyse, open the stems folder",
+                        ActionId::OpenStems,
+                        cx,
                     ))
                     .on_click(
                         cx.listener(|this, _, window, cx| this.open_stems_dialog(window, cx)),

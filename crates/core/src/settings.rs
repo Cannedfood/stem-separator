@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -26,6 +27,9 @@ pub struct Settings {
     pub analysis: AnalysisSettings,
     pub audio: AudioSettings,
     pub queue: QueueSettings,
+    /// Shortcuts that are not the defaults: the app's name of an action, and all of its
+    /// shortcuts (key combinations like `ctrl-shift-k`, MIDI events like `midi:note:60`).
+    pub shortcuts: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -94,6 +98,7 @@ impl Default for Settings {
             analysis: AnalysisSettings::default(),
             audio: AudioSettings::default(),
             queue: QueueSettings::default(),
+            shortcuts: BTreeMap::new(),
         }
     }
 }
