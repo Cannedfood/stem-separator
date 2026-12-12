@@ -1,6 +1,6 @@
 ---
 import Logo from '../components/Logo.astro';
-import { logoSvg, site } from '../data/site';
+import { base, logoSvg, site } from '../data/site';
 import '../styles.css';
 
 const favicon = `data:image/svg+xml,${encodeURIComponent(logoSvg)}`;
@@ -20,7 +20,7 @@ const favicon = `data:image/svg+xml,${encodeURIComponent(logoSvg)}`;
   </head>
   <body>
     <header class="wrap top">
-      <a class="brand" href="/"><Logo />{site.name}</a>
+      <a class="brand" href={base}><Logo />{site.name}</a>
       <nav>
         <a href="#features">Features</a>
         <a href="#principles">Principles</a>

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds everything and assembles dist/site/, the folder to upload as the root of a CDN:
+# Builds everything and assembles dist/site/, the folder that tools/publish.mjs --bundle uploads
+# to https://aze.band/stems:
 #
 #   index.html, _astro/    the website
 #   download/<archive>     the app only: the executable and the shared libraries it needs
@@ -55,4 +56,4 @@ done
 
 echo
 echo "site: $site ($(du -sh "$site" | cut -f1)); app archive $(du -sh "$site/download/$archive" | cut -f1)"
-echo "upload the contents of $site wherever the site is served; the model source is that URL + /models"
+echo "publish it with: node tools/publish.mjs --bundle   (the page expects to be served from /stems, see website/astro.config.mjs)"
