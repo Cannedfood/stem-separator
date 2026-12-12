@@ -179,6 +179,8 @@ struct JobState {
     total: AtomicU64,
     cancelled: AtomicBool,
     hidden: AtomicBool,
+    /// When the task ended (done, failed, cancelled or not run).
+    ended: Mutex<Option<Instant>>,
     /// Dropped from the queue with [`Jobs::forget`]; it may still be running to its end.
     forgotten: AtomicBool,
     eta: Mutex<EtaEstimator>,
@@ -205,6 +207,7 @@ impl JobState {
             total: AtomicU64::new(0),
             cancelled: AtomicBool::new(false),
             hidden: AtomicBool::new(false),
+            ended: Mutex::new(None),
             forgotten: AtomicBool::new(false),
             eta: Mutex::new(EtaEstimator::default()),
             part_of: None,
@@ -213,6 +216,13 @@ impl JobState {
 
     fn status(&self) -> JobStatus {
         *self.status.lock()
+    }
+
+    fn set_status(&self, status: JobStatus) {
+        if !matches!(status, JobStatus::Queued | JobStatus::Running) {
+            *self.ended.lock() = Some(Instant::now());
+        }
+        *self.status.lock() = status;
     }
 
     fn is_cancelled(&self) -> bool {
@@ -543,7 +553,7 @@ impl Jobs {
                 not_run: false,
                 failed: true,
             });
-            *handle.0.status.lock() = JobStatus::Cancelled;
+            handle.0.set_status(JobStatus::Cancelled);
             self.0.generation.fetch_add(1, Ordering::Relaxed);
         } else {
             sched.pending.push((handle, Box::new(body)));
@@ -574,7 +584,7 @@ impl Jobs {
                     });
                     job.cancelled.store(true, Ordering::Relaxed);
                 }
-                *job.status.lock() = JobStatus::Cancelled;
+                job.set_status(JobStatus::Cancelled);
                 drop(sched.pending.remove(i));
                 inner.generation.fetch_add(1, Ordering::Relaxed);
                 continue;
@@ -587,7 +597,7 @@ impl Jobs {
             }
             let (handle, body) = sched.pending.remove(i);
             sched.running[lane] += 1;
-            *job.status.lock() = JobStatus::Running;
+            job.set_status(JobStatus::Running);
             inner.generation.fetch_add(1, Ordering::Relaxed);
             let weak = Arc::downgrade(inner);
             let spawned = std::thread::Builder::new()
@@ -595,7 +605,7 @@ impl Jobs {
                 .spawn(move || Self::run(weak, handle, body));
             if let Err(e) = spawned {
                 *job.error.lock() = Some(format!("could not start a thread: {e}"));
-                *job.status.lock() = JobStatus::Failed;
+                job.set_status(JobStatus::Failed);
                 sched.running[lane] -= 1;
                 // Start over: what waits for this task has to go too.
                 i = 0;
@@ -622,12 +632,12 @@ impl Jobs {
         match queue.upgrade() {
             Some(inner) => {
                 let mut sched = inner.sched.lock();
-                *job.status.lock() = status;
+                job.set_status(status);
                 sched.running[job.lane.index()] -= 1;
                 inner.generation.fetch_add(1, Ordering::Relaxed);
                 Self::schedule(&inner, &mut sched);
             }
-            None => *job.status.lock() = status,
+            None => job.set_status(status),
         }
     }
 
@@ -765,6 +775,29 @@ impl Jobs {
             }
         }
         self.0.generation.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl Jobs {
+    /// Hides the tasks that ended without a failure (done, cancelled, or not run because of
+    /// another task) at least `age` ago, as [`Jobs::hide`] does. A failed task stays: it
+    /// waits for someone to read it.
+    pub fn hide_done_older_than(&self, age: Duration) {
+        let sched = self.0.sched.lock();
+        let now = Instant::now();
+        let mut any = false;
+        for j in &sched.jobs {
+            let old = (*j.0.ended.lock()).is_some_and(|at| now.duration_since(at) >= age);
+            if old
+                && matches!(j.0.status(), JobStatus::Done | JobStatus::Cancelled)
+                && !j.0.hidden.swap(true, Ordering::Relaxed)
+            {
+                any = true;
+            }
+        }
+        if any {
+            self.0.generation.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -1116,6 +1149,54 @@ mod tests {
         jobs.hide(&all.iter().map(|j| j.id).collect::<Vec<_>>());
         assert!(jobs.snapshot().iter().all(|j| j.hidden));
         assert!(jobs.find("song:1:a").is_some());
+    }
+
+    #[test]
+    fn old_done_tasks_are_hidden_but_failures_and_unfinished_ones_stay() {
+        let jobs = Jobs::new();
+        jobs.add(Task::new(Lane::Io, "ok", "ok"), |_| Ok(()));
+        let bad = jobs.add(Task::new(Lane::Io, "bad", "bad"), |_| anyhow::bail!("no"));
+        jobs.add(
+            Task::new(Lane::Io, "not-run", "not run").after([bad]),
+            |_| Ok(()),
+        );
+        wait_idle(&jobs);
+        let release = Arc::new(AtomicBool::new(false));
+        let hold = release.clone();
+        jobs.add(Task::new(Lane::Io, "busy", "busy"), move |_| {
+            while !hold.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        });
+        let hidden = |jobs: &Jobs| -> Vec<String> {
+            let mut keys: Vec<String> = jobs
+                .snapshot()
+                .into_iter()
+                .filter(|j| j.hidden)
+                .map(|j| j.key)
+                .collect();
+            keys.sort();
+            keys
+        };
+
+        // Nothing ended an hour ago.
+        let generation = jobs.generation();
+        jobs.hide_done_older_than(Duration::from_secs(3600));
+        assert!(hidden(&jobs).is_empty());
+        assert_eq!(jobs.generation(), generation);
+
+        jobs.hide_done_older_than(Duration::ZERO);
+        assert_eq!(hidden(&jobs), ["not-run", "ok"]);
+        assert!(jobs.generation() > generation);
+
+        // The task that was running then is hidden once it has ended, not before.
+        release.store(true, Ordering::Relaxed);
+        wait_idle(&jobs);
+        jobs.hide_done_older_than(Duration::from_secs(3600));
+        assert_eq!(hidden(&jobs), ["not-run", "ok"]);
+        jobs.hide_done_older_than(Duration::ZERO);
+        assert_eq!(hidden(&jobs), ["busy", "not-run", "ok"]);
     }
 
     #[test]

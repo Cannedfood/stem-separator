@@ -25,6 +25,23 @@ pub struct Settings {
     pub separation: SeparationSettings,
     pub analysis: AnalysisSettings,
     pub audio: AudioSettings,
+    pub queue: QueueSettings,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QueueSettings {
+    /// Minutes after which a task that ended without a failure leaves the queue view;
+    /// 0 keeps it until it is cleared by hand.
+    pub clear_done_after_min: u32,
+}
+
+impl Default for QueueSettings {
+    fn default() -> Self {
+        Self {
+            clear_done_after_min: 10,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -72,6 +89,7 @@ impl Default for Settings {
             separation: SeparationSettings::default(),
             analysis: AnalysisSettings::default(),
             audio: AudioSettings::default(),
+            queue: QueueSettings::default(),
         }
     }
 }

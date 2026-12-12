@@ -25,13 +25,29 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 /// The sections of the screen, in order; also the entries of the table of contents.
-const SECTIONS: [&str; 5] = [
+const SECTIONS: [&str; 6] = [
     "Library folders",
     "Storage",
     "Models",
     "Analysis",
     "Performance",
+    "Queue",
 ];
+
+/// What "Clear finished tasks" offers, in minutes; 0 is never.
+const CLEAR_DONE_AFTER: [u32; 5] = [0, 1, 10, 60, 24 * 60];
+
+fn clear_done_label(minutes: u32) -> String {
+    match minutes {
+        0 => "Never".into(),
+        1 => "After 1 minute".into(),
+        60 => "After 1 hour".into(),
+        m if m % (24 * 60) == 0 && m > 24 * 60 => format!("After {} days", m / (24 * 60)),
+        m if m == 24 * 60 => "After 1 day".into(),
+        m if m % 60 == 0 => format!("After {} hours", m / 60),
+        m => format!("After {m} minutes"),
+    }
+}
 
 pub enum SettingsClosed {
     Saved,
@@ -48,6 +64,8 @@ pub struct SettingsView {
     device: String,
     stem_format: StemFormat,
     auto_analysis: bool,
+    /// Minutes; 0 is never.
+    clear_done_after: u32,
     source: Entity<InputState>,
     error: Option<String>,
     focus: FocusHandle,
@@ -89,6 +107,7 @@ impl SettingsView {
             device: device_choice(&settings.separation.device).0.to_string(),
             stem_format: StemFormat::from_setting(&settings.separation.stem_format),
             auto_analysis: settings.analysis.auto,
+            clear_done_after: settings.queue.clear_done_after_min,
             source,
             error: None,
             original: settings,
@@ -112,6 +131,7 @@ impl SettingsView {
         s.stems_dir = self.stems_dir.clone();
         s.separation.default_model = self.default_model.clone();
         s.analysis.auto = self.auto_analysis;
+        s.queue.clear_done_after_min = self.clear_done_after;
         // Leave an untouched setting as it was written, so "no change" is recognised.
         if device_choice(&s.separation.device).0 != self.device {
             s.separation.device = self.device.clone();
@@ -561,6 +581,35 @@ impl Render for SettingsView {
                                 }))
                             })))
                             .child(div().text_xs().text_color(muted_fg).child(current.2))
+                    })
+            )
+            .child(
+                div()
+                    .v_flex()
+                    .flex_shrink_0()
+                    .gap_3()
+                    .child(Self::section("Queue", Some("The list of running and finished tasks below the library.".into()), cx))
+                    .child({
+                        // A time written into the settings file by hand is offered too.
+                        let mut choices = CLEAR_DONE_AFTER.to_vec();
+                        if !choices.contains(&self.clear_done_after) {
+                            choices.push(self.clear_done_after);
+                            choices.sort();
+                        }
+                        div()
+                            .v_flex()
+                            .gap_1()
+                            .child(div().text_sm().child("Clear finished tasks"))
+                            .child(div().h_flex().flex_wrap().gap_2().children(choices.into_iter().map(|minutes| {
+                                let b = Button::new(("clear-done", minutes as usize)).small().label(clear_done_label(minutes));
+                                (if minutes == self.clear_done_after { b.primary() } else { b }).on_click(cx.listener(move |this, _, _, cx| {
+                                    this.clear_done_after = minutes;
+                                    cx.notify();
+                                }))
+                            })))
+                            .child(div().text_xs().text_color(muted_fg).child(
+                                "Tasks under \"Done\" leave the list this long after they ended. Failed tasks stay until you clear them.",
+                            ))
                     })
             )
             // Room below the last section, so every section can be scrolled to the top.
