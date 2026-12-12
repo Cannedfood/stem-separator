@@ -350,7 +350,7 @@ impl Backend {
         };
         // Filled in below, for the separation to queue the notes of stems it was the first
         // to know of.
-        let late_notes: Arc<Mutex<Option<(u64, (u64, u64))>>> = Arc::default();
+        let late_notes: Arc<Mutex<Option<[u64; 3]>>> = Arc::default();
 
         let store = self.store.clone();
         let model_name = model.to_string();
@@ -366,7 +366,7 @@ impl Backend {
                 let separation =
                     pipeline::separate_track(&store, &settings, track_id, &model_name, job)?;
                 let late = late.lock().unwrap_or_else(|e| e.into_inner()).take();
-                if let Some((separation_task, (key_task, beats_task))) = late {
+                if let Some([separation_task, key_task, beats_task]) = late {
                     let stems: Vec<String> =
                         separation.stems.iter().map(|s| s.name.clone()).collect();
                     late_plan.notes(&stems, Some(separation_task), key_task, beats_task);
@@ -382,7 +382,7 @@ impl Backend {
                 Some(stems) => plan.notes(&stems, Some(separation), key_task, beats_task),
                 None => {
                     *late_notes.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some((separation, (key_task, beats_task)))
+                        Some([separation, key_task, beats_task])
                 }
             }
         }

@@ -6,7 +6,7 @@ use std::path::Path;
 use anyhow::{Result, anyhow};
 use midly::num::{u4, u7, u15, u24, u28};
 use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
-use stem_core::store::{DRUM_HAT, DRUM_KICK, DRUM_SNARE, Note};
+use stem_core::store::{DRUM_CRASH, DRUM_HAT, DRUM_KICK, DRUM_OPEN_HAT, DRUM_SNARE, Note};
 use stem_core::tempo::TempoMap;
 
 use crate::key::NOTE_NAMES;
@@ -29,6 +29,8 @@ pub fn drum_name(pitch: u8) -> &'static str {
         DRUM_KICK => "Kick",
         DRUM_SNARE => "Snare",
         DRUM_HAT => "Hi-hat",
+        DRUM_OPEN_HAT => "Open hi-hat",
+        DRUM_CRASH => "Crash",
         _ => "Drum",
     }
 }

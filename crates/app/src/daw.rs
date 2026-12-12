@@ -26,8 +26,8 @@ use stem_core::jobs::{JobStatus, format_eta};
 use stem_core::stem_layout;
 use stem_core::store::song_files::{OriginalMix, Practice};
 use stem_core::store::{
-    Analysis, Check, Chord, DRUM_HAT, DRUM_KICK, DRUM_SNARE, KeyChange, NO_CHORD, Section, Track,
-    Word,
+    Analysis, Check, Chord, DRUM_CRASH, DRUM_HAT, DRUM_KICK, DRUM_OPEN_HAT, DRUM_SNARE, DrumBeat,
+    KeyChange, NO_CHORD, Section, Track, Word,
 };
 use stem_core::tempo::{GridKind, GridLevel, GridLine, Position, TempoMap};
 use stem_core::{harmony, settings, theory};
@@ -117,6 +117,8 @@ const HEADER_W: f32 = 200.0;
 const RULER_H: f32 = 26.0;
 const TEMPO_H: f32 = 24.0;
 const SECTION_H: f32 = 28.0;
+/// Height of the lanes that only show what the analysis found.
+const ANALYSIS_H: f32 = 24.0;
 const CHORD_H: f32 = 24.0;
 /// Height of the row under the chords that names the progressions known by a name; only
 /// there in a song that has one.
@@ -622,6 +624,8 @@ pub struct DawView {
     chords: Vec<Chord>,
     /// Stretches in different keys; empty if the song stays in one.
     key_changes: Vec<KeyChange>,
+    /// The common drum beats the drums are close to, stretch by stretch.
+    drum_beats: Vec<DrumBeat>,
     /// What the chords say when read against the key (`harmony_reading`), with a
     /// fingerprint of everything it was read from: it is read again only when that changed.
     reading: RefCell<Option<(u64, Rc<theory::Reading>)>>,
@@ -791,6 +795,7 @@ impl DawView {
             analysis: None,
             chords: Vec::new(),
             key_changes: Vec::new(),
+            drum_beats: Vec::new(),
             reading: RefCell::new(None),
             lyrics: Rc::new(Vec::new()),
             lyrics_info: None,
@@ -914,6 +919,7 @@ impl DawView {
         self.analysis = None;
         self.chords.clear();
         self.key_changes.clear();
+        self.drum_beats.clear();
         self.lyrics = Rc::new(Vec::new());
         self.lyrics_info = None;
         self.lyrics_prompt = false;
@@ -1228,6 +1234,7 @@ impl DawView {
         self.analysis = store.analysis(track.id).ok().flatten();
         self.chords = store.chords(track.id).unwrap_or_default();
         self.key_changes = store.key_changes(track.id).unwrap_or_default();
+        self.drum_beats = store.drum_beats(track.id).unwrap_or_default();
         self.checks = store.checks(track.id).unwrap_or_default();
         self.lyrics = Rc::new(store.lyrics(track.id).unwrap_or_default());
         self.lyrics_info = store.lyrics_info(track.id).ok().flatten();
@@ -5155,7 +5162,119 @@ impl DawView {
         if !self.chords.is_empty() {
             out.push(("Chords", format!("{} changes", self.chords.len())));
         }
+        if self.key_changes.len() > 1 {
+            out.push(("Key changes", (self.key_changes.len() - 1).to_string()));
+        }
         out
+    }
+
+    /// The common drum beats the drums are close to, each over its stretch of the song,
+    /// with how close it is.
+    #[profiling::function]
+    fn render_drum_beats_lane(
+        &self,
+        paint: &LanePaint,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let (border, fg, muted) = (theme.border, theme.muted_foreground, theme.muted);
+        let width = self.lane_width();
+        let blocks: Vec<_> = self
+            .drum_beats
+            .iter()
+            .filter_map(|b| {
+                let x0 = paint.x(b.start_s).max(-4.0);
+                let x1 = paint.x(b.end_s).min(width + 4.0);
+                (x1 - x0 >= 1.0).then(|| {
+                    div()
+                        .absolute()
+                        .left(px(x0))
+                        .top(px(3.0))
+                        .w(px(x1 - x0 - 1.0))
+                        .h(px(ANALYSIS_H - 7.0))
+                        .overflow_hidden()
+                        .rounded_sm()
+                        .bg(muted)
+                        .px_1p5()
+                        .h_flex()
+                        .text_size(px(11.0))
+                        .text_color(fg)
+                        .child(div().truncate().child(format!(
+                            "{} · {:.0}% alike",
+                            b.name,
+                            b.similarity * 100.0
+                        )))
+                })
+            })
+            .collect();
+        let p = paint.clone();
+        div()
+            .h_flex()
+            .child(self.header_cell("Drum beat", ANALYSIS_H, cx))
+            .child(
+                div()
+                    .id("drum-beats-lane")
+                    .relative()
+                    .flex_1()
+                    .h(px(ANALYSIS_H))
+                    .overflow_hidden()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| p.paint(bounds, window, false, false),
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                    .children(blocks),
+            )
+    }
+
+    /// Everything else the analysis found, in one line: what holds for the whole song, and
+    /// what is played where the playhead is.
+    #[profiling::function]
+    fn render_analysis_lane(&self, paint: &LanePaint, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (border, muted_fg) = (theme.border, theme.muted_foreground);
+        let now = paint.playhead_s;
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(chord) = self
+            .chords
+            .iter()
+            .find(|c| c.start_s <= now && now < c.end_s && c.label != NO_CHORD)
+        {
+            parts.push(format!("Chord {}", self.sounding_chord(chord)));
+        }
+        if let Some(beat) = self
+            .drum_beats
+            .iter()
+            .find(|b| b.start_s <= now && now < b.end_s)
+        {
+            parts.push(format!("Beat {}", beat.name));
+        }
+        parts.extend(
+            self.analysis_facts()
+                .into_iter()
+                .map(|(label, value)| format!("{label} {value}")),
+        );
+        div()
+            .h_flex()
+            .child(self.header_cell("Analysis", ANALYSIS_H, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(ANALYSIS_H))
+                    .px_2()
+                    .h_flex()
+                    .border_b_1()
+                    .border_color(border)
+                    .text_size(px(11.0))
+                    .text_color(muted_fg)
+                    .child(div().truncate().child(parts.join("  ·  "))),
+            )
     }
 
     /// A nearly silent stem, folded up to one thin row.
@@ -5696,10 +5815,17 @@ impl DawView {
         // Where a pitch sits in the lane, as a share of its height (centre of its row).
         let pitch_y =
             move |pitch: u8| (high.saturating_sub(pitch.clamp(low, high)) as f32 + 0.5) / rows;
+        // Cymbals share the top row: a closed hi-hat is a thin mark, an open one a wider
+        // one, a crash the widest.
         let drum_row = |pitch: u8| match pitch {
-            DRUM_HAT => 0.0,
+            DRUM_HAT | DRUM_OPEN_HAT | DRUM_CRASH => 0.0,
             DRUM_SNARE => 1.0,
             _ => 2.0,
+        };
+        let drum_width = |pitch: u8| match pitch {
+            DRUM_OPEN_HAT => 4.0,
+            DRUM_CRASH => 8.0,
+            _ => 1.5,
         };
 
         // Names: every note that is wide enough, the three drums once at the left.
@@ -5838,7 +5964,7 @@ impl DawView {
                                             bounds.origin.x + px(x),
                                             bounds.origin.y + px(bottom - mark),
                                         ),
-                                        size(px(1.5), px(mark)),
+                                        size(px(drum_width(n.pitch)), px(mark)),
                                     ),
                                     color,
                                 ));
@@ -6687,6 +6813,12 @@ impl Render for DawView {
                 .child(self.render_tempo_lane(&paint, cx))
                 .child(self.render_sections_lane(&paint, cx));
             timeline = timeline.child(self.render_chords_lane(&paint, cx));
+            if !self.drum_beats.is_empty() {
+                timeline = timeline.child(self.render_drum_beats_lane(&paint, cx));
+            }
+            if self.analysis.is_some() {
+                timeline = timeline.child(self.render_analysis_lane(&paint, cx));
+            }
         }
         if self.track.is_some()
             && let Some(why) = &self.original_error
