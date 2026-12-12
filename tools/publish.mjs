@@ -2,19 +2,26 @@
 // Publishes the website to https://aze.band/stems/ (Bunny storage zone "aze-band", folder
 // "stems"), uploading only what changed.
 //
-//   node tools/publish.mjs              build the website, then publish website/dist
+//   node tools/publish.mjs              take the website's screenshots anew, build the
+//                                       website, then publish website/dist
 //   node tools/publish.mjs --bundle     also build the app and publish it with the website:
 //                                       dist/site is put together from the website, the
 //                                       app download (the executable and the shared
 //                                       libraries it needs, as an archive for this
 //                                       machine's system) and the models in ./models
 //                                       (tools/export/fetch-models.sh makes them)
-//   --skip-build                        do not build: publish website/dist, or dist/site,
-//                                       as it is
+//   --skip-build                        do not build and take no screenshots: publish
+//                                       website/dist, or dist/site, as it is
 //   --dry-run                           only print what would be uploaded and deleted
 //   --purge                             purge the CDN cache even if nothing changed
 //
 // Needs Node.js 18 or later and nothing else, so it runs on Linux, macOS and Windows.
+//
+// The screenshots (website/src/assets/*.png) are taken from the app as this checkout builds
+// it, by tools/screenshots.sh, so the website never shows an older app than it offers. That
+// script runs on Linux only and needs sway, grim, wtype and ImageMagick: elsewhere, or
+// without them, the pictures that are checked in are published and the script says so. A
+// picture that changed is a changed file in the working tree, to be committed.
 //
 // What is uploaded: the storage API lists every remote file with its size and SHA-256. A
 // local file whose size and SHA-256 match is skipped, so a model of several hundred megabytes
@@ -154,6 +161,19 @@ function run(command, cwd = repo) {
   if (result.status !== 0) process.exit(result.status ?? 1);
 }
 
+// Takes the website's screenshots anew where that is possible (see the top of this file).
+function takeScreenshots() {
+  const keeping = 'publishing the screenshots that are in website/src/assets';
+  if (process.platform !== 'linux') {
+    console.log(`screenshots are only taken on Linux: ${keeping}`);
+    return;
+  }
+  const result = spawnSync('tools/screenshots.sh', { cwd: repo, stdio: 'inherit' });
+  // 3: a tool the script needs is not installed, which it has said.
+  if (result.status === 3) console.log(`no screenshots taken: ${keeping}`);
+  else if (result.status !== 0) process.exit(result.status ?? 1);
+}
+
 // Puts dist/site together: the website, download/<archive> with the app, and models/.
 function bundleSite() {
   const os = { linux: 'linux', darwin: 'macos', win32: 'windows' }[process.platform];
@@ -205,6 +225,7 @@ function bundleSite() {
 
 if (!skipBuild) {
   if (bundle) run('cargo build --release -p stem-app');
+  takeScreenshots();
   run('npm ci', join(repo, 'website'));
   run('npm run build', join(repo, 'website'));
   if (bundle) bundleSite();

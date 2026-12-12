@@ -22,7 +22,7 @@ use crate::activity::active_regions;
 use crate::spectral::{mono, power_envelope};
 use crate::whisper_onnx::Whisper;
 
-pub const MODEL_NAME: &str = "whisper";
+pub const MODEL_NAME: &str = stem_separation::models::LYRICS_MODEL;
 /// Sample rate Whisper expects (mono).
 const SAMPLE_RATE: u32 = 16000;
 const ENVELOPE_HOP_S: f64 = 0.05;
@@ -59,8 +59,7 @@ const TOKENS_FILE: &str = ".tokens";
 const LANGUAGE_PASSAGES: usize = 3;
 
 /// The name of the installed lyrics model, like `whisper-large-v3-turbo-q4`; `None` if
-/// what is installed is not a model this version can run (until December 2026 the model
-/// was a file for whisper.cpp).
+/// its manifest names no encoder.
 fn model_name(manifest: &ModelManifest) -> Option<String> {
     manifest
         .files
@@ -73,8 +72,8 @@ fn model_name(manifest: &ModelManifest) -> Option<String> {
 /// too; with "auto" the CPU takes over when the graphics card cannot be used.
 pub fn load_model(models_dir: &Path, device: Device) -> Result<Whisper> {
     let manifest = ModelManifest::load(models_dir, MODEL_NAME)?;
-    let name = model_name(&manifest)
-        .ok_or_else(|| anyhow!("the installed lyrics model is for an older version of the app"))?;
+    let name =
+        model_name(&manifest).ok_or_else(|| anyhow!("the lyrics model has no encoder file"))?;
     let file = |end: &str| models_dir.join(format!("{name}{end}"));
     let load = |gpu: bool| {
         Whisper::load(
@@ -191,15 +190,12 @@ pub fn transcribe_track(
     job.set_fraction(0.0);
     ensure_model(settings, MODEL_NAME, job)?;
     let models_dir = settings.models_dir();
-    // A model from before December 2026 is a file only whisper.cpp could read. It is not
-    // replaced behind the user's back: that would be a large download they did not ask for.
-    let model_file =
-        model_name(&ModelManifest::load(&models_dir, MODEL_NAME)?).ok_or_else(|| {
-            anyhow!(
-                "the installed lyrics model is for an older version of the app; remove it in the \
-             settings and start the lyrics again to fetch the new one"
-            )
-        })?;
+    // The model of an earlier version of the app has another name and is of no use now.
+    if let Err(e) = stem_separation::models::remove_retired_models(&models_dir) {
+        eprintln!("removing the lyrics model of an earlier version: {e:#}");
+    }
+    let model_file = model_name(&ModelManifest::load(&models_dir, MODEL_NAME)?)
+        .ok_or_else(|| anyhow!("the lyrics model has no encoder file"))?;
 
     job.set_message("Reading the vocals");
     let audio = decode::decode_file(&vocals.path)

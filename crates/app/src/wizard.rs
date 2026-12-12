@@ -148,7 +148,7 @@ impl Wizard {
         models_now.extend(
             ANALYSIS_MODELS
                 .iter()
-                .filter(|m| m.name != "whisper")
+                .filter(|m| m.name != stem_separation::models::LYRICS_MODEL)
                 .map(|m| m.name.to_string()),
         );
         let mut this = Self {

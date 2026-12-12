@@ -306,8 +306,21 @@ enum Screen {
 }
 
 /// Window root: the setup wizard on first launch, the workspace afterwards.
+/// The name of the app.
+const APP_NAME: &str = "Stem Separator";
+
+/// What the title bar and the window are called: the app, and the open song if there is one.
+fn app_title(song: Option<String>) -> String {
+    match song {
+        Some(song) => format!("{APP_NAME} - {song}"),
+        None => APP_NAME.to_string(),
+    }
+}
+
 struct Shell {
     screen: Screen,
+    /// Shown in the title bar; the window has the same title.
+    title: SharedString,
     _subscription: Option<Subscription>,
     _keys: Subscription,
 }
@@ -343,6 +356,7 @@ impl Shell {
                 Self {
                     screen: Self::workspace(window, cx),
                     _subscription: None,
+                    title: APP_NAME.into(),
                     _keys: keys,
                 }
             }
@@ -356,12 +370,14 @@ impl Shell {
                 Self {
                     screen: Screen::Wizard(wizard),
                     _subscription: Some(sub),
+                    title: APP_NAME.into(),
                     _keys: keys,
                 }
             }
             Err(e) => Self {
                 screen: Screen::Failed(format!("{e:#}")),
                 _subscription: None,
+                title: APP_NAME.into(),
                 _keys: keys,
             },
         }
@@ -508,6 +524,19 @@ impl Shell {
             Ok(backend) => {
                 cx.set_global(Shortcuts::new(&backend.settings.borrow().shortcuts));
                 let workspace = cx.new(|cx| Workspace::new(Rc::new(backend), window, cx));
+                // The title bar and the window are named after the open song.
+                let daw = workspace.read(cx).daw.clone();
+                cx.observe_in(&daw, window, |this, daw, window, cx| {
+                    let title = app_title(daw.read(cx).song_name());
+                    if this.title != title {
+                        window.set_window_title(&title);
+                        this.title = title.into();
+                        cx.notify();
+                    }
+                })
+                .detach();
+                // A song that was opened with the workspace is named right away.
+                daw.update(cx, |_, cx| cx.notify());
                 cx.subscribe_in(
                     &workspace,
                     window,
@@ -542,7 +571,13 @@ impl Render for Shell {
                             .flex_1()
                             .min_w_0()
                             .gap_3()
-                            .child(div().text_sm().child("Stem Separator"))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .child(self.title.clone()),
+                            )
                             .children(match &self.screen {
                                 Screen::Workspace(workspace) => Some(
                                     Button::new("toggle-sidebar")
@@ -616,9 +651,31 @@ impl Render for Shell {
     }
 }
 
+// The icons the components draw, plus the ones only this app uses.
+gpui_kit::assets::icon_assets!(ExtraIcons, [SkipBack]);
+
+struct AppAssets;
+
+impl AssetSource for AppAssets {
+    fn load(&self, path: &str) -> gpui_kit::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        match ExtraIcons.load(path)? {
+            Some(bytes) => Ok(Some(bytes)),
+            None => gpui_kit::assets::Assets.load(path),
+        }
+    }
+
+    fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
+        let mut paths = gpui_kit::assets::Assets.list(path)?;
+        paths.extend(ExtraIcons.list(path)?);
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
+    }
+}
+
 fn main() {
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);

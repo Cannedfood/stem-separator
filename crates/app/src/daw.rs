@@ -8,7 +8,7 @@ use std::sync::Arc;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::Confirm;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, MaskPattern};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::*;
@@ -106,6 +106,8 @@ const TEMPO_H: f32 = 24.0;
 const SECTION_H: f32 = 28.0;
 const CHORD_H: f32 = 24.0;
 const LYRICS_H: f32 = 24.0;
+/// Height of the lane that offers to transcribe the lyrics: room for a button.
+const LYRICS_PROMPT_H: f32 = 34.0;
 /// Height of a stem that is nearly silent and shown folded up.
 const FOLDED_H: f32 = 26.0;
 /// Notes narrower than this are drawn without their name: zoomed out that far, the names
@@ -275,6 +277,19 @@ fn stem_color(name: &str, index: usize) -> Hsla {
     rgb(STEM_COLORS[i]).into()
 }
 
+/// A toggle that is on, filled. A filled button has no border, an outlined one has: this
+/// gives it the border an outlined button has at its place, `first` in its group or on its
+/// own. So switching it on does not make it narrower and move what follows, and two that
+/// are on next to each other keep the line between them.
+fn filled(button: Button, first: bool, cx: &App) -> Button {
+    let button = button
+        .border_t_1()
+        .border_b_1()
+        .border_r_1()
+        .border_color(cx.theme().border);
+    if first { button.border_l_1() } else { button }
+}
+
 /// A volume the way it is shown and typed: `+1.5`, `-12.0`, `-∞` at the bottom of the range.
 fn gain_text(db: f64) -> String {
     if db <= MIN_GAIN_DB as f64 {
@@ -282,6 +297,53 @@ fn gain_text(db: f64) -> String {
     } else {
         format!("{db:+.1}")
     }
+}
+
+/// A pitch change the way it is shown and typed: always with its sign, since it is an offset.
+fn pitch_text(semitones: i32) -> String {
+    format!("{semitones:+}")
+}
+
+/// A whole number as people type it: `+3`, `−2`, `95 %`, `3 st`, `2,0`. The unit is optional.
+fn parse_whole(text: &str, unit: &[&str]) -> Option<i32> {
+    let mut t = text
+        .trim()
+        .to_lowercase()
+        .replace(',', ".")
+        .replace('−', "-");
+    for u in unit {
+        if let Some(rest) = t.strip_suffix(u) {
+            t = rest.to_string();
+            break;
+        }
+    }
+    let v = t.trim().parse::<f64>().ok().filter(|v| v.is_finite())?;
+    Some(v.round().clamp(-1e6, 1e6) as i32)
+}
+
+/// A time as `format_time` writes it (`1:23.4`), or plain seconds (`83.4`).
+fn parse_time(text: &str) -> Option<f64> {
+    let t = text.trim().replace(',', ".");
+    let (minutes, seconds) = match t.split_once(':') {
+        Some((m, s)) => (m.trim().parse::<u32>().ok()? as f64, s.trim()),
+        None => (0.0, t.as_str()),
+    };
+    let seconds = seconds.parse::<f64>().ok().filter(|v| v.is_finite())?;
+    (seconds >= 0.0).then_some(minutes * 60.0 + seconds)
+}
+
+/// A bar, or a bar and a beat in it, both counted from 1 as they are shown: `12`, `12.3`.
+fn parse_bar_beat(text: &str) -> Option<Position> {
+    let t = text.trim();
+    let (bar, beat) = match t.split_once(['.', ' ', ':']) {
+        Some((bar, beat)) => (bar, beat.trim().parse::<u32>().ok()?),
+        None => (t, 1),
+    };
+    let bar = bar.trim().parse::<i64>().ok()?;
+    (beat >= 1).then(|| Position {
+        bar: bar - 1,
+        beat: (beat - 1) as f64,
+    })
 }
 
 /// Reads what `gain_text` writes, plus the usual variations (`3`, `-4,5 dB`, `-inf`).
@@ -548,6 +610,16 @@ pub struct DawView {
     /// Both go back to normal when another song is opened.
     speed_percent: i32,
     pitch_semitones: i32,
+    /// Where speed, pitch and the playhead (as time, and as bar and beat) are shown and
+    /// typed. Each shows the current value whenever it is not being typed in.
+    speed_input: Entity<InputState>,
+    pitch_input: Entity<InputState>,
+    time_input: Entity<InputState>,
+    bar_input: Entity<InputState>,
+    /// The lyrics lane was asked for while the song has no lyrics: it offers to make them.
+    /// Which of the four fields above had the keyboard when they were last filled.
+    typing_in: Option<usize>,
+    lyrics_prompt: bool,
     /// The tempo map and song length the metronome was last given the beats of.
     click_synced: Option<(TempoMap, f64)>,
     /// Choice in the analysis dialog: what analysing again may replace. Back to nothing
@@ -567,6 +639,12 @@ impl DawView {
         let section_input = cx.new(|cx| InputState::new(window, cx).placeholder("Section name"));
         let chord_input = cx.new(|cx| InputState::new(window, cx).placeholder("Chord"));
         let language_input = cx.new(|cx| InputState::new(window, cx).placeholder("auto"));
+        // No mask: a sign, a unit or a colon may be typed; what was typed is read on Enter.
+        let mut free = |cx: &mut Context<Self>| {
+            cx.new(|cx| InputState::new(window, cx).mask_pattern(MaskPattern::None))
+        };
+        let (speed_input, pitch_input, time_input, bar_input) =
+            (free(cx), free(cx), free(cx), free(cx));
         // Enter and leaving the field save what was typed; Enter also gives the keyboard back
         // to the song shortcuts.
         let mut subs = Vec::new();
@@ -589,6 +667,34 @@ impl DawView {
                     if enter {
                         this.focus.focus(window, cx);
                     }
+                },
+            ));
+        }
+        // What was typed counts on Enter. For speed and pitch also when the field is left,
+        // which `fill_inputs` sees; not for the playhead: leaving the field must not send a
+        // playing song back to where it was when the field was clicked.
+        type Typed = fn(&mut DawView, &str, &mut Context<DawView>);
+        let typed: [(&Entity<InputState>, Typed); 4] = [
+            (&speed_input, Self::speed_typed),
+            (&pitch_input, Self::pitch_typed),
+            (&time_input, Self::time_typed),
+            (&bar_input, Self::bar_typed),
+        ];
+        for (input, commit) in typed {
+            subs.push(cx.subscribe_in(
+                input,
+                window,
+                move |this, input, event: &InputEvent, window, cx| {
+                    // Typing replaces the number that is there.
+                    if matches!(event, InputEvent::Focus) {
+                        input.update(cx, |input, cx| input.select_all(window, cx));
+                    }
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        let text = input.read(cx).value().to_string();
+                        commit(this, &text, cx);
+                        this.focus.focus(window, cx);
+                    }
+                    cx.notify();
                 },
             ));
         }
@@ -631,6 +737,12 @@ impl DawView {
             confirm_delete: None,
             speed_percent: 100,
             pitch_semitones: 0,
+            speed_input,
+            pitch_input,
+            time_input,
+            bar_input,
+            typing_in: None,
+            lyrics_prompt: false,
             click_synced: None,
             overwrite: Overwrite::NONE,
             loading: None,
@@ -641,6 +753,17 @@ impl DawView {
     }
 
     // ---- loading --------------------------------------------------------------------------
+
+    /// The open song as the title bar and the window title name it: its title, and its
+    /// artist if it has one.
+    pub fn song_name(&self) -> Option<String> {
+        let track = self.track.as_ref()?;
+        Some(if track.artist.is_empty() {
+            track.title.clone()
+        } else {
+            format!("{} · {}", track.title, track.artist)
+        })
+    }
 
     /// Opens a song with its most recently made stems.
     pub fn open_track(&mut self, track_id: i64, window: &mut Window, cx: &mut Context<Self>) {
@@ -683,6 +806,7 @@ impl DawView {
         self.key_changes.clear();
         self.lyrics = Rc::new(Vec::new());
         self.lyrics_info = None;
+        self.lyrics_prompt = false;
         self.checks.clear();
         self.midi_status = None;
 
@@ -1013,11 +1137,74 @@ impl DawView {
     }
 
     /// Shows or hides the lyrics under the vocal track.
+    /// A song without lyrics gets a lane that offers to transcribe them instead.
     fn toggle_lyrics(&mut self, cx: &mut Context<Self>) {
         if let Some(i) = self.stems.iter().position(|s| s.name == "vocals") {
-            self.stems[i].show_lyrics = !self.stems[i].show_lyrics;
+            if self.lyrics.is_empty() {
+                self.lyrics_prompt = !self.lyrics_prompt;
+                // So that the words show as soon as there are some.
+                self.stems[i].show_lyrics = true;
+            } else {
+                self.stems[i].show_lyrics = !self.stems[i].show_lyrics;
+            }
             self.save_stem_view(i);
             cx.notify();
+        }
+    }
+
+    /// Starts reading the lyrics from the vocal stem, in the language typed in the analysis
+    /// dialog (none: the model decides).
+    fn transcribe(&mut self, cx: &mut Context<Self>) {
+        if let Some(track) = &self.track {
+            let language = self.language_input.read(cx).value().to_string();
+            self.backend.transcribe(track.id, &track.title, &language);
+        }
+        cx.notify();
+    }
+
+    /// Where the lyrics stand, in a sentence, and whether that is a failure / still going on.
+    fn lyrics_status(&self) -> (String, bool, bool) {
+        let job = self
+            .track
+            .as_ref()
+            .and_then(|t| self.backend.jobs.find(&Backend::lyrics_key(t.id)));
+        match &job {
+            Some(j) if j.is_active() => (
+                format!(
+                    "{}{}",
+                    if j.message.is_empty() {
+                        "Transcribing…"
+                    } else {
+                        &j.message
+                    },
+                    j.fraction()
+                        .map(|f| format!(" {:.0}%", f * 100.0))
+                        .unwrap_or_default()
+                ),
+                false,
+                true,
+            ),
+            Some(j) if j.status == JobStatus::Failed => (
+                format!(
+                    "Transcription failed: {}",
+                    j.error.clone().unwrap_or_default()
+                ),
+                true,
+                false,
+            ),
+            _ => (
+                match &self.lyrics_info {
+                    Some((language, _)) if self.lyrics.is_empty() => {
+                        format!("No words found (language: {language})")
+                    }
+                    Some((language, _)) => {
+                        format!("{} words · language: {language}", self.lyrics.len())
+                    }
+                    None => "Not transcribed yet".to_string(),
+                },
+                false,
+                false,
+            ),
         }
     }
 
@@ -1426,7 +1613,12 @@ impl DawView {
                     .children(StemFormat::ALL.into_iter().enumerate().map(|(i, f)| {
                         let view = view.clone();
                         let b = Button::new(("stems-format", i)).small().label(f.label());
-                        (if f == format { b.primary() } else { b }).on_click(move |_, _, cx| {
+                        (if f == format {
+                            filled(b.primary(), true, cx)
+                        } else {
+                            b
+                        })
+                        .on_click(move |_, _, cx| {
                             view.update(cx, |this, cx| {
                                 this.backend.settings.borrow_mut().separation.stem_format =
                                     f.id().to_string();
@@ -1602,52 +1794,16 @@ impl DawView {
             }));
 
         // ---- lyrics ----
-        let lyrics_job = self
-            .track
-            .as_ref()
-            .and_then(|t| self.backend.jobs.find(&Backend::lyrics_key(t.id)));
-        let transcribing = lyrics_job.as_ref().is_some_and(|j| j.is_active());
+        let (lyrics_status, lyrics_failed, transcribing) = self.lyrics_status();
+        let lyrics_color = if lyrics_failed { danger } else { muted_fg };
         let has_vocals = self.stems.iter().any(|s| s.name == "vocals");
-        let (lyrics_status, lyrics_color) = match &lyrics_job {
-            Some(j) if transcribing => (
-                format!(
-                    "{}{}",
-                    if j.message.is_empty() {
-                        "Transcribing…"
-                    } else {
-                        &j.message
-                    },
-                    j.fraction()
-                        .map(|f| format!(" {:.0}%", f * 100.0))
-                        .unwrap_or_default()
-                ),
-                muted_fg,
-            ),
-            Some(j) if j.status == JobStatus::Failed => (
-                format!(
-                    "Transcription failed: {}",
-                    j.error.clone().unwrap_or_default()
-                ),
-                danger,
-            ),
-            _ => match &self.lyrics_info {
-                Some((language, _)) if self.lyrics.is_empty() => {
-                    (format!("No words found (language: {language})"), muted_fg)
-                }
-                Some((language, _)) => (
-                    format!("{} words · language: {language}", self.lyrics.len()),
-                    muted_fg,
-                ),
-                None => ("Not transcribed yet".to_string(), muted_fg),
-            },
-        };
         let lyrics = div()
             .v_flex()
             .gap_2()
             .child(div().text_sm().child("Lyrics"))
             .child(div().text_xs().text_color(muted_fg).child(
                 "Words with their times, read from the vocal stem with Whisper. This needs the \
-                 lyrics model (\"whisper\", about 760 MB) and takes a minute or more. Expect \
+                 lyrics model (about 760 MB) and takes a minute or more. Expect \
                  wrong words, and times that are off by a few tenths of a second.",
             ))
             .child(
@@ -1682,15 +1838,7 @@ impl DawView {
                             )
                             .disabled(transcribing || !has_vocals)
                             .on_click(move |_, _, cx| {
-                                view.update(cx, |this, cx| {
-                                    if let Some(track) = &this.track {
-                                        let language =
-                                            this.language_input.read(cx).value().to_string();
-                                        this.backend.transcribe(track.id, &track.title, &language);
-                                    }
-                                    cx.notify();
-                                })
-                                .ok();
+                                view.update(cx, |this, cx| this.transcribe(cx)).ok();
                             });
                         if self.lyrics_info.is_some() {
                             b
@@ -1859,22 +2007,6 @@ impl DawView {
         self.scroll_s + lane_x as f64 / self.pps
     }
 
-    /// What the playhead and everything that is dragged snap to at this zoom, in words:
-    /// the grid lines that are drawn where the view is.
-    fn snap_label(&self) -> String {
-        let t = self.scroll_s + self.lane_width() as f64 / self.pps / 2.0;
-        match self.tempo.grid_level(t, self.pps, MIN_GRID_PX) {
-            // Never coarser than a bar, whatever lines are drawn.
-            GridLevel::Bars(_) => "bar".into(),
-            GridLevel::Beats => "beat".into(),
-            GridLevel::Parts(parts) => {
-                let bar = self.tempo.bar_at(t).floor() as i64;
-                let note = self.tempo.signature_at_bar(bar).denominator * parts;
-                format!("1/{note} note")
-            }
-        }
-    }
-
     /// `t` moved to where things belong: the start or end of a section if one is within a
     /// few pixels, else the nearest grid line that is drawn at this zoom (so zooming in
     /// makes the steps finer), and never coarser than a bar. Holding Shift switches that
@@ -1969,6 +2101,144 @@ impl DawView {
         self.pitch_semitones = semitones.clamp(*PITCH_RANGE.start(), *PITCH_RANGE.end());
         self.apply_speed_and_pitch();
         cx.notify();
+    }
+
+    fn speed_typed(&mut self, text: &str, cx: &mut Context<Self>) {
+        if let Some(percent) = parse_whole(text, &["%", "percent"]) {
+            self.set_speed(percent, cx);
+        }
+    }
+
+    fn pitch_typed(&mut self, text: &str, cx: &mut Context<Self>) {
+        if let Some(semitones) = parse_whole(text, &["semitones", "semitone", "st"]) {
+            self.set_pitch(semitones, cx);
+        }
+    }
+
+    fn time_typed(&mut self, text: &str, cx: &mut Context<Self>) {
+        if let Some(t) = parse_time(text) {
+            self.seek_to(t, cx);
+        }
+    }
+
+    fn bar_typed(&mut self, text: &str, cx: &mut Context<Self>) {
+        if let Some(position) = parse_bar_beat(text) {
+            self.seek_to(self.tempo.time_of(position), cx);
+        }
+    }
+
+    /// Moves the playhead to a typed place and brings it into view.
+    fn seek_to(&mut self, t: f64, cx: &mut Context<Self>) {
+        if !matches!(self.state, LoadState::Ready) {
+            return;
+        }
+        let t = t.clamp(0.0, self.duration_s);
+        self.backend.transport.seek(t);
+        let visible = self.lane_width() as f64 / self.pps;
+        if t < self.scroll_s || t > self.scroll_s + visible {
+            self.scroll_s = t - visible / 2.0;
+            self.clamp_view();
+        }
+        cx.notify();
+    }
+
+    /// Puts the current values into the fields for speed, pitch and the playhead, except
+    /// into one that is being typed in.
+    fn sync_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.fill_inputs(false, window, cx);
+    }
+
+    /// Escape in one of these fields: what was typed is dropped and the keyboard goes back
+    /// to the song.
+    fn escape_leaves_field(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key == "escape" {
+            // First the old values, so that leaving the field finds nothing new in it.
+            self.fill_inputs(true, window, cx);
+            self.focus.focus(window, cx);
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    /// A click anywhere but in the field that is being typed in leaves it, as it would on a
+    /// web page: buttons, lanes and empty space do not take the keyboard by themselves, so
+    /// the field would keep it. Seen before what was clicked gets the click, which may be
+    /// another field.
+    fn click_leaves_field(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let fields = [
+            &self.speed_input,
+            &self.pitch_input,
+            &self.time_input,
+            &self.bar_input,
+            &self.bpm_input,
+            &self.signature_input,
+            &self.section_input,
+            &self.chord_input,
+        ];
+        let left = fields
+            .into_iter()
+            .chain(self.stems.iter().map(|s| &s.gain_input))
+            .any(|field| {
+                let state = field.read(cx);
+                state.focus_handle(cx).is_focused(window)
+                    && !state
+                        .input_bounds()
+                        .dilate(px(6.0))
+                        .contains(&event.position)
+            });
+        if left {
+            self.focus.focus(window, cx);
+        }
+    }
+
+    /// `all`: also the field that is being typed in, whose text is dropped.
+    fn fill_inputs(&mut self, all: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let fields = [
+            self.speed_input.clone(),
+            self.pitch_input.clone(),
+            self.time_input.clone(),
+            self.bar_input.clone(),
+        ];
+        let focused = fields
+            .iter()
+            .position(|f| f.read(cx).focus_handle(cx).is_focused(window));
+        // A speed or pitch that was typed counts when its field is left, however that
+        // happened (Tab, a click elsewhere). Taken here, before the field is filled anew.
+        if let Some(i) = self.typing_in.filter(|i| !all && focused != Some(*i)) {
+            let text = fields[i].read(cx).value().to_string();
+            match i {
+                0 => self.speed_typed(&text, cx),
+                1 => self.pitch_typed(&text, cx),
+                _ => {}
+            }
+        }
+        self.typing_in = focused.filter(|_| !all);
+        let pos = self.backend.transport.position_s();
+        // The playhead sits on whole samples, so a hair before the beat that was typed:
+        // half a millisecond later is that beat, and what was typed reads back as typed.
+        let musical = self.tempo.position_at(pos + 0.0005);
+        let texts = [
+            self.speed_percent.to_string(),
+            pitch_text(self.pitch_semitones),
+            format_time(pos),
+            format!("{}.{}", musical.bar + 1, musical.beat.floor() as i64 + 1),
+        ];
+        for (i, (input, text)) in fields.iter().zip(texts).enumerate() {
+            if self.typing_in == Some(i) || input.read(cx).value() == text {
+                continue;
+            }
+            input.update(cx, |input, cx| input.set_value(text, window, cx));
+        }
     }
 
     /// Metronome on or off (K). The choice is kept for all songs.
@@ -3370,7 +3640,28 @@ impl DawView {
         let p = paint.clone();
         div()
             .h_flex()
-            .child(self.header_cell("Chords", CHORD_H, cx))
+            // The detected key sits with the chords it explains. In a song that changes key,
+            // this is the key at the playhead; a "?" marks a guess.
+            .child(
+                self.header_cell("Chords", CHORD_H, cx)
+                    .id("chords-header")
+                    .justify_between()
+                    .gap_2()
+                    .children(self.key_at(paint.playhead_s).map(|key| {
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(fg)
+                            .child(format!("Key: {key}"))
+                    }))
+                    .tooltip(|window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(
+                            "The detected key at the playhead; a question mark means it is a \
+                             guess. More of what was detected is in Analysis",
+                        )
+                        .build(window, cx)
+                    }),
+            )
             .child(
                 div()
                     .id("chords-lane")
@@ -3569,6 +3860,82 @@ impl DawView {
             )
     }
 
+    /// The lyrics lane of a song without lyrics: says where they stand and offers to
+    /// transcribe them, right where they will show.
+    fn render_lyrics_prompt(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (border, muted_fg, danger) = (theme.border, theme.muted_foreground, theme.danger);
+        let (status, failed, transcribing) = self.lyrics_status();
+        let installed = self.backend.lyrics_model_installed();
+        let again = failed || self.lyrics_info.is_some();
+        let hint = if transcribing {
+            "The song stays playable meanwhile; the words show here when they are done."
+        } else if installed {
+            "Reads the words from the vocals with Whisper. Takes a minute or more; expect \
+             some wrong words."
+        } else {
+            "About 760 MB. Reads the words from the vocals; expect some wrong ones."
+        };
+        div()
+            .h_flex()
+            .flex_shrink_0()
+            .child(self.header_cell("Lyrics", LYRICS_PROMPT_H, cx))
+            .child(
+                div()
+                    .id("lyrics-prompt")
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(LYRICS_PROMPT_H))
+                    .h_flex()
+                    .gap_3()
+                    .px_3()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(if failed { danger } else { muted_fg })
+                            .child(status),
+                    )
+                    .children((!transcribing).then(|| {
+                        Button::new("transcribe-here")
+                            .xsmall()
+                            .primary()
+                            .label(match (again, installed) {
+                                // Said first: it is what the click starts with.
+                                (_, false) => "Download model and transcribe",
+                                (true, true) => "Transcribe again",
+                                (false, true) => "Transcribe",
+                            })
+                            .tooltip(
+                                "The language is detected; to name it, or for the other \
+                                 analysis options, open Analysis",
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.transcribe(cx)))
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .child(hint),
+                    )
+                    .child(
+                        Button::new("lyrics-prompt-hide")
+                            .xsmall()
+                            .ghost()
+                            .label("Hide")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.lyrics_prompt = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
+
     fn render_track(
         &self,
         i: usize,
@@ -3643,14 +4010,22 @@ impl DawView {
                     .label("M")
                     .tooltip(tip("Mute", ActionId::MuteStem(i as u8), cx))
                     .selected(stem.muted);
-                if stem.muted { b.warning() } else { b }
+                if stem.muted {
+                    filled(b.warning(), true, cx)
+                } else {
+                    b
+                }
             })
             .child({
                 let b = Button::new("solo")
                     .label("S")
                     .tooltip(tip("Solo", ActionId::SoloStem(i as u8), cx))
                     .selected(stem.soloed);
-                if stem.soloed { b.primary() } else { b }
+                if stem.soloed {
+                    filled(b.primary(), false, cx)
+                } else {
+                    b
+                }
             })
             .on_click(cx.listener(move |this, on: &Vec<usize>, _, cx| {
                 if let Some(s) = this.stems.get_mut(i) {
@@ -3674,45 +4049,53 @@ impl DawView {
                     })
                     .disabled(!has_notes)
                     .selected(view_notes);
-                if view_notes { b.primary() } else { b }
+                if view_notes {
+                    filled(b.primary(), true, cx)
+                } else {
+                    b
+                }
             })
             .child({
                 let b = Button::new("wave")
                     .label("Wave")
                     .tooltip("Show the waveform")
                     .selected(!view_notes);
-                if view_notes { b } else { b.primary() }
+                if view_notes {
+                    b
+                } else {
+                    filled(b.primary(), false, cx)
+                }
             })
             .on_click(cx.listener(move |this, clicked: &Vec<usize>, _, cx| {
                 this.set_stem_view(i, clicked.contains(&0), cx);
             }));
 
+        let lyrics_shown = if has_lyrics {
+            stem.show_lyrics
+        } else {
+            self.lyrics_prompt
+        };
         let lyrics_button = is_vocals.then(|| {
             let b = Button::new(("lyrics", i));
-            let b = if has_lyrics && stem.show_lyrics {
-                b.primary()
+            let b = if lyrics_shown {
+                filled(b.primary(), true, cx)
             } else {
                 b
             };
             b.xsmall()
                 .label("Lyrics")
-                .tooltip(if has_lyrics {
-                    tip(
-                        "Show or hide the lyrics under this track",
-                        ActionId::ToggleLyrics,
-                        cx,
-                    )
-                } else {
-                    "No lyrics yet: transcribe them in Analysis".to_string()
-                })
-                .selected(has_lyrics && stem.show_lyrics)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    if this.lyrics.is_empty() {
-                        this.open_stems_dialog(window, cx);
+                .tooltip(tip(
+                    if has_lyrics {
+                        "Show or hide the lyrics under this track"
                     } else {
-                        this.toggle_lyrics(cx);
-                    }
-                }))
+                        "No lyrics yet: shows how to get them, under this track"
+                    },
+                    ActionId::ToggleLyrics,
+                    cx,
+                ))
+                .selected(lyrics_shown)
+                .toggled(lyrics_shown)
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_lyrics(cx)))
         });
         let fold_button = stem.silent().then(|| {
             Button::new(("fold", i))
@@ -4042,92 +4425,144 @@ impl DawView {
         }
     }
 
+    /// A number that can be typed, with its unit, between a button to lower and one to
+    /// raise it, in one frame.
+    fn stepper(
+        input: &Entity<InputState>,
+        unit: &'static str,
+        width: f32,
+        lower: Button,
+        raise: Button,
+        cx: &App,
+    ) -> Div {
+        let theme = cx.theme();
+        div()
+            .h_flex()
+            .flex_shrink_0()
+            .border_1()
+            .border_color(theme.input)
+            .rounded(theme.radius)
+            .child(lower.xsmall().ghost().label("−"))
+            .child(
+                div().w(px(width)).child(
+                    Input::new(input)
+                        .xsmall()
+                        .appearance(false)
+                        .text_align(TextAlign::Right)
+                        .suffix(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(unit),
+                        ),
+                ),
+            )
+            .child(raise.xsmall().ghost().label("+"))
+    }
+
     /// The speed and pitch controls of the transport bar.
     fn render_speed_and_pitch(&self, cx: &mut Context<Self>) -> Div {
         let muted_fg = cx.theme().muted_foreground;
         let (speed, pitch) = (self.speed_percent, self.pitch_semitones);
+        let label = |text: &'static str| div().text_xs().text_color(muted_fg).child(text);
+        let hint = |id: &'static str, text: String, stepper: Div| {
+            div()
+                .id(id)
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(text.clone()).build(window, cx)
+                })
+                .child(stepper)
+        };
+        let speed_stepper = Self::stepper(
+            &self.speed_input,
+            "%",
+            46.0,
+            Button::new("slower")
+                .tooltip(tip("Slower, at the same pitch", ActionId::Slower, cx))
+                .disabled(speed <= *SPEED_RANGE.start())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_speed(this.speed_percent - SPEED_STEP, cx)
+                })),
+            Button::new("faster")
+                .tooltip(tip("Faster, at the same pitch", ActionId::Faster, cx))
+                .disabled(speed >= *SPEED_RANGE.end())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_speed(this.speed_percent + SPEED_STEP, cx)
+                })),
+            cx,
+        );
+        let pitch_stepper = Self::stepper(
+            &self.pitch_input,
+            "st",
+            46.0,
+            Button::new("pitch-down")
+                .tooltip(tip(
+                    "A semitone down, at the same speed",
+                    ActionId::PitchDown,
+                    cx,
+                ))
+                .disabled(pitch <= *PITCH_RANGE.start())
+                .on_click(
+                    cx.listener(|this, _, _, cx| this.set_pitch(this.pitch_semitones - 1, cx)),
+                ),
+            Button::new("pitch-up")
+                .tooltip(tip(
+                    "A semitone up, at the same speed",
+                    ActionId::PitchUp,
+                    cx,
+                ))
+                .disabled(pitch >= *PITCH_RANGE.end())
+                .on_click(
+                    cx.listener(|this, _, _, cx| this.set_pitch(this.pitch_semitones + 1, cx)),
+                ),
+            cx,
+        );
         div()
             .h_flex()
+            .flex_shrink_0()
             .gap_2()
             .child(
-                div()
-                    .h_flex()
-                    .gap_1()
-                    .child(div().text_xs().text_color(muted_fg).child("Speed"))
-                    .child(
-                        Button::new("slower")
-                            .xsmall()
-                            .label("−")
-                            .tooltip(tip("Slower, at the same pitch", ActionId::Slower, cx))
-                            .disabled(speed <= *SPEED_RANGE.start())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_speed(this.speed_percent - SPEED_STEP, cx)
-                            })),
+                div().h_flex().gap_1().child(label("Speed")).child(
+                    hint(
+                        "speed-field",
+                        format!(
+                            "Speed in percent of the recorded one, {} to {}. Type a number and \
+                             press Enter; Escape leaves the field",
+                            SPEED_RANGE.start(),
+                            SPEED_RANGE.end()
+                        ),
+                        speed_stepper,
                     )
-                    .child(
-                        Button::new("speed")
-                            .xsmall()
-                            .label(format!("{speed}%"))
-                            .tooltip("Back to the recorded speed")
-                            .selected(speed != 100)
-                            .on_click(cx.listener(|this, _, _, cx| this.set_speed(100, cx))),
-                    )
-                    .child(
-                        Button::new("faster")
-                            .xsmall()
-                            .label("+")
-                            .tooltip(tip("Faster, at the same pitch", ActionId::Faster, cx))
-                            .disabled(speed >= *SPEED_RANGE.end())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_speed(this.speed_percent + SPEED_STEP, cx)
-                            })),
-                    ),
+                    .capture_key_down(cx.listener(Self::escape_leaves_field)),
+                ),
             )
             .child(
-                div()
-                    .h_flex()
-                    .gap_1()
-                    .child(div().text_xs().text_color(muted_fg).child("Pitch"))
-                    .child(
-                        Button::new("pitch-down")
-                            .xsmall()
-                            .label("−")
-                            .tooltip(tip(
-                                "A semitone down, at the same speed",
-                                ActionId::PitchDown,
-                                cx,
-                            ))
-                            .disabled(pitch <= *PITCH_RANGE.start())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_pitch(this.pitch_semitones - 1, cx)
-                            })),
+                div().h_flex().gap_1().child(label("Pitch")).child(
+                    hint(
+                        "pitch-field",
+                        format!(
+                            "Pitch change in semitones (st), {} to {:+}. Type a number and \
+                             press Enter; Escape leaves the field",
+                            PITCH_RANGE.start(),
+                            PITCH_RANGE.end()
+                        ),
+                        pitch_stepper,
                     )
-                    .child(
-                        Button::new("pitch")
-                            .xsmall()
-                            .label(match pitch {
-                                0 => "0".to_string(),
-                                p => format!("{p:+}"),
-                            })
-                            .tooltip("Semitones up or down. Click: back to the recorded pitch")
-                            .selected(pitch != 0)
-                            .on_click(cx.listener(|this, _, _, cx| this.set_pitch(0, cx))),
-                    )
-                    .child(
-                        Button::new("pitch-up")
-                            .xsmall()
-                            .label("+")
-                            .tooltip(tip(
-                                "A semitone up, at the same speed",
-                                ActionId::PitchUp,
-                                cx,
-                            ))
-                            .disabled(pitch >= *PITCH_RANGE.end())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_pitch(this.pitch_semitones + 1, cx)
-                            })),
-                    ),
+                    .capture_key_down(cx.listener(Self::escape_leaves_field)),
+                ),
             )
+            // After both fields, so that neither moves when it shows.
+            .children((speed != 100 || pitch != 0).then(|| {
+                Button::new("speed-pitch-reset")
+                    .xsmall()
+                    .ghost()
+                    .label("Reset")
+                    .tooltip("Back to the recorded speed and pitch")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_speed(100, cx);
+                        this.set_pitch(0, cx);
+                    }))
+            }))
     }
 
     fn render_transport(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4136,28 +4571,18 @@ impl DawView {
         let (border, muted_fg) = (theme.border, theme.muted_foreground);
         let t = &self.backend.transport;
         let ready = matches!(self.state, LoadState::Ready);
-        let pos = t.position_s();
-        let musical = self.tempo.position_at(pos);
-        let title = self
-            .track
-            .as_ref()
-            .map(|t| {
-                if t.artist.is_empty() {
-                    t.title.clone()
-                } else {
-                    format!("{} — {}", t.title, t.artist)
-                }
-            })
-            .unwrap_or_default();
-        // The detected key rides along with the title; the rest is in the analysis dialog
-        // (the tempo is in the tempo lane, where it can differ from the detected one).
-        // In a song that changes key, this is the key at the playhead.
-        let title = match self.key_at(pos) {
-            Some(key) => format!("{title}  ·  {key}"),
-            None => title,
-        };
 
+        let playing = t.is_playing();
         let audio = self.backend.settings.borrow().audio.clone();
+        // What sets the groups of the bar apart, and names one.
+        let separator = || div().flex_shrink_0().w(px(1.0)).h(px(20.0)).bg(border);
+        let group_label = |text: &'static str| {
+            div()
+                .flex_shrink_0()
+                .text_xs()
+                .text_color(muted_fg)
+                .child(text)
+        };
         let mut bar = div()
             .h_flex()
             .h(px(46.0))
@@ -4166,128 +4591,157 @@ impl DawView {
             .px_3()
             .border_b_1()
             .border_color(border)
+            // Icons here, where every player has them. Their names are in the tooltip and
+            // are what a screen reader says; the shape, not a colour, tells play from pause.
             .child(
-                Button::new("play")
+                ButtonGroup::new("transport")
                     .small()
-                    .primary()
-                    .label(if t.is_playing() { "Pause" } else { "Play" })
-                    .tooltip(tip("Play or pause", ActionId::TogglePlay, cx))
-                    .disabled(!ready)
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_play(cx))),
-            )
-            .child(
-                Button::new("rewind")
-                    .small()
-                    .label("Rewind")
-                    .tooltip(tip(
-                        "Back to the start of the selection, else to the first beat; \
-                         from there, to the very start",
-                        ActionId::Rewind,
+                    .child(
+                        Button::new("rewind")
+                            .icon(Icon::new(gpui_kit::assets::IconName::SkipBack))
+                            .accessibility_label("Rewind")
+                            .tooltip(tip(
+                                "Rewind: back to the start of the selection, else to the first \
+                                 beat; from there, to the very start",
+                                ActionId::Rewind,
+                                cx,
+                            ))
+                            .disabled(!ready)
+                            .on_click(cx.listener(|this, _, _, cx| this.rewind(cx))),
+                    )
+                    .child(filled(
+                        Button::new("play")
+                            .primary()
+                            .icon(if playing {
+                                IconName::Pause
+                            } else {
+                                IconName::Play
+                            })
+                            .accessibility_label(if playing { "Pause" } else { "Play" })
+                            .tooltip(tip(
+                                if playing { "Pause" } else { "Play" },
+                                ActionId::TogglePlay,
+                                cx,
+                            ))
+                            .disabled(!ready)
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_play(cx))),
+                        false,
                         cx,
-                    ))
-                    .disabled(!ready)
-                    .on_click(cx.listener(|this, _, _, cx| this.rewind(cx))),
-            )
-            .child(div().w(px(64.0)).text_sm().child(format_time(pos)))
-            .child(
-                div()
-                    .w(px(72.0))
-                    .text_sm()
-                    .text_color(muted_fg)
-                    .child(format!(
-                        "{}.{}",
-                        musical.bar + 1,
-                        musical.beat.floor() as i64 + 1
                     )),
             )
             .child(
-                Button::new("zoom-out")
-                    .small()
-                    .label("−")
-                    .tooltip(tip("Zoom out", ActionId::ZoomOut, cx))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.zoom_by(1.0 / 1.5, this.lane_width() / 2.0);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("zoom-in")
-                    .small()
-                    .label("+")
-                    .tooltip(tip("Zoom in", ActionId::ZoomIn, cx))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.zoom_by(1.5, this.lane_width() / 2.0);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("zoom-fit")
-                    .small()
-                    .label("Fit")
-                    .tooltip(tip("Show the whole song", ActionId::ZoomFit, cx))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.zoom_fit();
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("click")
-                    .small()
-                    .label("Click")
-                    .tooltip(tip(
-                        "Metronome: a click on every beat of the tempo map",
-                        ActionId::ToggleClick,
-                        cx,
-                    ))
-                    .selected(audio.metronome)
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_click(cx))),
-            )
-            .child(
-                Button::new("count-in")
-                    .small()
-                    .label("Count-in")
-                    .tooltip(tip(
-                        "One bar of clicks before playback starts",
-                        ActionId::ToggleCountIn,
-                        cx,
-                    ))
-                    .selected(audio.count_in)
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_count_in(cx))),
-            )
-            .child(speed_and_pitch)
-            .child(
                 div()
-                    .id("snap")
+                    .id("position")
+                    .capture_key_down(cx.listener(Self::escape_leaves_field))
+                    .h_flex()
                     .flex_shrink_0()
-                    .text_xs()
-                    .text_color(muted_fg)
-                    .child(format!("Snap: {}", self.snap_label()))
+                    .gap_1()
                     .tooltip(|window, cx| {
                         gpui_kit::component::tooltip::Tooltip::new(
-                            "The playhead, the selection and what is dragged go to the start or \
-                             end of a section close by, else to the nearest grid line. Zoom in \
-                             for finer steps; hold Shift to place freely.",
+                            "The playhead as time and as bar.beat. Type a place in either \
+                             (1:23.4 or 83, 12 or 12.3) and press Enter to go there; Escape leaves the field",
                         )
                         .build(window, cx)
+                    })
+                    .child(
+                        div()
+                            .w(px(64.0))
+                            .child(Input::new(&self.time_input).small().disabled(!ready)),
+                    )
+                    .child(
+                        div()
+                            .w(px(54.0))
+                            .child(Input::new(&self.bar_input).small().disabled(!ready)),
+                    ),
+            )
+            .child(separator())
+            .child(group_label("Zoom"))
+            .child(
+                ButtonGroup::new("zoom")
+                    .small()
+                    .child(
+                        Button::new("zoom-out")
+                            .label("−")
+                            .tooltip(tip("Zoom out", ActionId::ZoomOut, cx))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.zoom_by(1.0 / 1.5, this.lane_width() / 2.0);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("zoom-in")
+                            .label("+")
+                            .tooltip(tip("Zoom in", ActionId::ZoomIn, cx))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.zoom_by(1.5, this.lane_width() / 2.0);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("zoom-fit")
+                            .label("Fit")
+                            .tooltip(tip("Show the whole song", ActionId::ZoomFit, cx))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.zoom_fit();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(separator())
+            // On is filled, off is outlined: a difference that needs no eye for shades.
+            .child(
+                ButtonGroup::new("metronome")
+                    .small()
+                    .child({
+                        let b = Button::new("click")
+                            .label("Click")
+                            .tooltip(tip(
+                                "Metronome: a click on every beat of the tempo map",
+                                ActionId::ToggleClick,
+                                cx,
+                            ))
+                            .selected(audio.metronome)
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_click(cx)));
+                        if audio.metronome {
+                            filled(b.primary(), true, cx)
+                        } else {
+                            b
+                        }
+                    })
+                    .child({
+                        let b = Button::new("count-in")
+                            .label("Count-in")
+                            .tooltip(tip(
+                                "One bar of clicks before playback starts",
+                                ActionId::ToggleCountIn,
+                                cx,
+                            ))
+                            .selected(audio.count_in)
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_count_in(cx)));
+                        if audio.count_in {
+                            filled(b.primary(), false, cx)
+                        } else {
+                            b
+                        }
                     }),
-            );
+            )
+            .child(separator())
+            .child(speed_and_pitch);
 
         if let Some((a, b)) = self.selection {
-            bar = bar.child(div().text_xs().text_color(muted_fg).child(format!(
-                "Loop {} – {}",
-                format_time(a),
-                format_time(b)
-            )));
+            // Gives way first when the window is narrow: the loop is in the timeline too.
+            bar = bar.child(
+                div()
+                    .flex_shrink(1.0)
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(muted_fg)
+                    .child(format!("Loop {} – {}", format_time(a), format_time(b))),
+            );
         }
-        bar = bar.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_sm()
-                .text_color(muted_fg)
-                .child(title),
-        );
+        // The song's name is in the title bar; what follows keeps to the right.
+        bar = bar.child(div().flex_1().min_w_0());
         // One slot for what is going on in the background, then the door to everything that
         // is derived from the song (stems, analysis), which lives in a dialog.
         if let Some(track) = &self.track {
@@ -4557,6 +5011,7 @@ fn capitalize(s: &str) -> String {
 impl Render for DawView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_click_track();
+        self.sync_inputs(window, cx);
         let playing = self.backend.transport.is_playing();
         if self.fit_pending && self.lane_bounds.get().size.width > px(1.0) {
             self.fit_pending = false;
@@ -4607,8 +5062,12 @@ impl Render for DawView {
                 }
                 timeline = timeline.child(self.render_track(i, &paint, cx));
                 // The lyrics belong to the voice: they sit right under the vocal track.
-                if stem.name == "vocals" && stem.show_lyrics && !self.lyrics.is_empty() {
-                    timeline = timeline.child(self.render_lyrics_lane(&paint, cx));
+                if stem.name == "vocals" {
+                    if self.lyrics.is_empty() && self.lyrics_prompt {
+                        timeline = timeline.child(self.render_lyrics_prompt(cx));
+                    } else if stem.show_lyrics && !self.lyrics.is_empty() {
+                        timeline = timeline.child(self.render_lyrics_lane(&paint, cx));
+                    }
                 }
             }
         } else {
@@ -4631,6 +5090,7 @@ impl Render for DawView {
             .h_full()
             .bg(bg)
             .text_color(fg)
+            .capture_any_mouse_down(cx.listener(Self::click_leaves_field))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .child(self.render_transport(cx))
@@ -4649,7 +5109,9 @@ impl Render for DawView {
 
 #[cfg(test)]
 mod tests {
-    use super::DawView;
+    use super::{
+        DawView, Position, format_time, parse_bar_beat, parse_time, parse_whole, pitch_text,
+    };
 
     #[test]
     fn rewind_goes_to_the_first_beat_and_then_to_the_very_start() {
@@ -4703,5 +5165,32 @@ mod tests {
         assert_eq!(super::section_edge_near(edges(), 32.4, 1.0), Some(33.0));
         assert_eq!(super::section_edge_near(edges(), 20.0, 1.0), None);
         assert_eq!(super::section_edge_near(edges(), 31.0, 0.2), None);
+    }
+
+    #[test]
+    fn typed_numbers_are_read_with_or_without_their_unit() {
+        assert_eq!(parse_whole("95", &["%"]), Some(95));
+        assert_eq!(parse_whole(" 95 % ", &["%"]), Some(95));
+        assert_eq!(parse_whole("+3 st", &["st"]), Some(3));
+        assert_eq!(parse_whole("−2", &["st"]), Some(-2));
+        assert_eq!(parse_whole("2,4", &["st"]), Some(2));
+        assert_eq!(parse_whole("fast", &["%"]), None);
+        assert_eq!(pitch_text(0), "+0");
+        assert_eq!(pitch_text(-5), "-5");
+        assert_eq!(parse_whole(&pitch_text(7), &["st"]), Some(7));
+    }
+
+    #[test]
+    fn typed_places_are_read_as_time_or_as_bar_and_beat() {
+        assert_eq!(parse_time("1:23.5"), Some(83.5));
+        assert_eq!(parse_time("83,5"), Some(83.5));
+        assert_eq!(parse_time(&format_time(61.2)), Some(61.2));
+        assert_eq!(parse_time("-3"), None);
+        assert_eq!(parse_time("soon"), None);
+        let at = |bar, beat| Some(Position { bar, beat });
+        assert_eq!(parse_bar_beat("12"), at(11, 0.0));
+        assert_eq!(parse_bar_beat("12.3"), at(11, 2.0));
+        assert_eq!(parse_bar_beat("12.0"), None);
+        assert_eq!(parse_bar_beat("x"), None);
     }
 }

@@ -330,6 +330,11 @@ impl Backend {
         format!("lyrics:{track_id}")
     }
 
+    /// Whether the lyrics model is on disk, so that transcribing needs no download first.
+    pub fn lyrics_model_installed(&self) -> bool {
+        stem_analysis::lyrics::is_installed(&self.settings.borrow())
+    }
+
     /// Queues the transcription of a song's lyrics from its vocal stem, after the download
     /// of the lyrics model if that is needed. `language` is a Whisper language code; empty
     /// or `auto` lets the model decide.

@@ -16,7 +16,7 @@ cargo run --release -p stem-app
 - `node tools/publish.mjs` builds and publishes the website, uploading only what changed
   (`--bundle` also builds the app and publishes it and the models, `--dry-run` only shows
   what would happen).
-- `tools/screenshots.sh` takes the website's screenshots anew (Linux only).
+- `tools/screenshots.sh` takes the website's screenshots anew (Linux only); `tools/publish.mjs` runs it.
 - `packaging/arch/PKGBUILD` builds a package for Arch Linux; the website says how to install
   it with paru straight from this repository. The menu entry and icon are in `packaging/`.
 - `tools/export/fetch-models.sh` exports or downloads the models into `models/`; the

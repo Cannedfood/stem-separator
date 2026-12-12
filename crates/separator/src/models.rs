@@ -182,6 +182,22 @@ pub const CATALOG: &[CatalogEntry] = &[
 
 /// Models the song analysis uses; installed like the separation models but never chosen
 /// as one.
+/// The lyrics model. The number counts the formats its files have had: when the app can no
+/// longer run the files of the last one, the model gets a new name, so that an old one
+/// simply counts as not downloaded.
+pub const LYRICS_MODEL: &str = "whisper-2";
+
+/// Names models had before: nothing reads them any more. Removed from the models folder
+/// once their successor is there ([`remove_retired_models`]).
+const RETIRED_MODELS: &[&str] = &["whisper"];
+
+/// Deletes the models of earlier versions of the app that this one cannot run.
+pub fn remove_retired_models(models_dir: &Path) -> Result<()> {
+    RETIRED_MODELS
+        .iter()
+        .try_for_each(|name| remove_model(models_dir, name))
+}
+
 pub const ANALYSIS_MODELS: &[CatalogEntry] = &[
     CatalogEntry {
         name: "beat_this",
@@ -191,7 +207,7 @@ pub const ANALYSIS_MODELS: &[CatalogEntry] = &[
         focus: "",
     },
     CatalogEntry {
-        name: "whisper",
+        name: LYRICS_MODEL,
         description: "Lyrics with word timing, read from the vocal stem. Large; only needed for lyrics.",
         approx_size: 760_000_000,
         tracks: 0,
