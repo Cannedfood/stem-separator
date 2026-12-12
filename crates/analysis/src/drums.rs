@@ -1,5 +1,15 @@
-//! Drum hits without a model: sudden rises of energy in the drum stem, told apart by where
-//! in the spectrum they happen.
+//! Drum hits: sudden rises of energy in the drum stem.
+//!
+//! Where a model has split the drums into the pieces of the kit
+//! (`stem_separation::DrumSplit`), the hits of each piece are found in its own recording
+//! ([`hits_from_pieces`]): kick, snare, toms, hi-hat (closed or open by how long it rings),
+//! ride and crash. On recordings whose hits people wrote down this finds about four of
+//! five hits and is right about nine times of ten; toms, rides, crashes and open hi-hats
+//! are missed more often than kick, snare and closed hi-hat, and brushes and ghost notes
+//! mostly (`examples/score.rs` measures it).
+//!
+//! Without the model ([`detect_hits`]) they are told apart by where in the spectrum they
+//! happen, which is a good deal worse and knows no toms and no ride:
 //!
 //! A kick is a rise in the lows; a snare a rise in the mids that lasts a moment, together
 //! with its body below; a hi-hat or cymbal a rise at the very top, told apart by how long
@@ -7,7 +17,11 @@
 //! except a hi-hat on a snare. This is a rough sorting: toms land with the kick or the
 //! snare, and a ride is a hi-hat.
 
-use stem_core::store::{DRUM_CRASH, DRUM_HAT, DRUM_KICK, DRUM_OPEN_HAT, DRUM_SNARE, Note};
+use stem_core::store::{
+    DRUM_CRASH, DRUM_HAT, DRUM_KICK, DRUM_OPEN_HAT, DRUM_RIDE, DRUM_SNARE, DRUM_TOM, Note,
+};
+
+use stem_audio::{AudioBuffer, resample};
 
 use crate::spectral::{Spectrogram, spectrogram};
 
@@ -161,6 +175,71 @@ pub fn onsets(samples: &[f32], sample_rate: u32, floor: f32) -> Vec<Onset> {
         .collect()
 }
 
+/// A hit in a piece counts if it reaches this share of the loudest sample of all pieces:
+/// what is left of the other pieces in a recording is quieter than that. (Half or double
+/// of this scores about the same on the test recordings; so do other thresholds for what
+/// counts as a peak.)
+const PIECE_FLOOR: f32 = 0.025;
+/// The sample rate the hits in a piece are found at.
+const PIECE_RATE: u32 = 22050;
+
+/// The General MIDI drum number of a piece of the kit as the model that splits the drums
+/// names it; `None` for a piece this does not know.
+fn pitch_of_piece(name: &str) -> Option<u8> {
+    Some(match name {
+        "kick" => DRUM_KICK,
+        "snare" => DRUM_SNARE,
+        "toms" => DRUM_TOM,
+        "hh" => DRUM_HAT,
+        "ride" => DRUM_RIDE,
+        "crash" => DRUM_CRASH,
+        _ => return None,
+    })
+}
+
+/// The drum hits in the pieces of a kit, each given with its name and its recording
+/// (mono, all of one length). Notes are ordered by time.
+#[profiling::function]
+pub fn hits_from_pieces(pieces: &[(&str, &[f32])], sample_rate: u32, stem: &str) -> Vec<Note> {
+    let loudest = pieces
+        .iter()
+        .flat_map(|(_, samples)| samples.iter())
+        .fold(0f32, |m, x| m.max(x.abs()));
+    let mut out = Vec::new();
+    for (name, samples) in pieces {
+        let Some(pitch) = pitch_of_piece(name) else {
+            continue;
+        };
+        // The hits are found at the rate the thresholds were set at.
+        let samples = if sample_rate == PIECE_RATE {
+            samples.to_vec()
+        } else {
+            resample::resample(
+                AudioBuffer::new(sample_rate, 1, samples.to_vec()),
+                PIECE_RATE,
+            )
+            .samples
+        };
+        for onset in onsets(&samples, PIECE_RATE, PIECE_FLOOR * loudest) {
+            // An open hi-hat is told from a closed one by how long it rings.
+            let pitch = if pitch == DRUM_HAT && onset.ring_s >= OPEN_HAT_S {
+                DRUM_OPEN_HAT
+            } else {
+                pitch
+            };
+            out.push(Note {
+                stem: stem.to_string(),
+                start_s: onset.time_s,
+                end_s: onset.time_s + HIT_LENGTH_S,
+                pitch,
+                velocity: onset.strength.clamp(0.1, 1.0) as f64,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.start_s.total_cmp(&b.start_s));
+    out
+}
+
 /// A snare sounds for a moment in the mids, where a kick only clicks and a hi-hat is not.
 const SNARE_MIDS_HZ: (f64, f64) = (700.0, 3000.0);
 /// A hi-hat that rings at least this long is an open one; a cymbal that rings this long
@@ -271,6 +350,64 @@ mod tests {
         for (o, v) in out[start..].iter_mut().zip(sound) {
             *o += v;
         }
+    }
+
+    #[test]
+    fn finds_the_hits_of_each_piece_and_not_what_is_left_of_the_others() {
+        let mut state = 3u32;
+        let t = |k: usize| k as f32 / RATE as f32;
+        let len = (0.25 * RATE as f32) as usize;
+        let kick: Vec<f32> = (0..len)
+            .map(|k| 0.8 * (-18.0 * t(k)).exp() * (2.0 * std::f32::consts::PI * 60.0 * t(k)).sin())
+            .collect();
+        let hiss = |state: &mut u32, decay: f32, len_s: f32| -> Vec<f32> {
+            let len = (len_s * RATE as f32) as usize;
+            let raw: Vec<f32> = (0..len).map(|_| noise(state)).collect();
+            let high = band(&raw, 5000.0, 11000.0);
+            (0..len)
+                .map(|k| 1.5 * (-decay * t(k)).exp() * high[k])
+                .collect()
+        };
+        let closed = hiss(&mut state, 60.0, 0.25);
+        let open = hiss(&mut state, 4.0, 0.8);
+
+        let silence = vec![0f32; RATE as usize * 4];
+        let (mut kicks, mut hats, mut toms) = (silence.clone(), silence.clone(), silence.clone());
+        [0.5, 1.5, 2.5]
+            .iter()
+            .for_each(|s| add(&mut kicks, *s, &kick));
+        [0.5, 1.0, 1.5]
+            .iter()
+            .for_each(|s| add(&mut hats, *s, &closed));
+        add(&mut hats, 2.5, &open);
+        // What the model left of the kick in the recording of the toms: far too quiet.
+        let faint: Vec<f32> = kick.iter().map(|v| v * 0.01).collect();
+        [0.5, 1.5, 2.5]
+            .iter()
+            .for_each(|s| add(&mut toms, *s, &faint));
+
+        let hits = hits_from_pieces(
+            &[
+                ("kick", &kicks),
+                ("hh", &hats),
+                ("toms", &toms),
+                ("ride", &silence),
+                ("something else", &kicks),
+            ],
+            RATE,
+            "drums",
+        );
+        let times = |pitch: u8| -> Vec<f64> {
+            hits.iter()
+                .filter(|n| n.pitch == pitch)
+                .map(|n| (n.start_s * 20.0).round() / 20.0)
+                .collect()
+        };
+        assert_eq!(times(DRUM_KICK), [0.5, 1.5, 2.5]);
+        assert_eq!(times(DRUM_HAT), [0.5, 1.0, 1.5]);
+        assert_eq!(times(DRUM_OPEN_HAT), [2.5]);
+        assert_eq!(hits.len(), 7, "{hits:?}");
+        assert!(hits.windows(2).all(|w| w[0].start_s <= w[1].start_s));
     }
 
     #[test]

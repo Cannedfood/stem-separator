@@ -26,8 +26,8 @@ use stem_core::jobs::{JobStatus, format_eta};
 use stem_core::stem_layout;
 use stem_core::store::song_files::{OriginalMix, Practice};
 use stem_core::store::{
-    Analysis, Check, Chord, DRUM_CRASH, DRUM_HAT, DRUM_KICK, DRUM_OPEN_HAT, DRUM_SNARE, DrumBeat,
-    KeyChange, NO_CHORD, Section, Track, Word,
+    Analysis, Check, Chord, DRUM_CRASH, DRUM_HAT, DRUM_KICK, DRUM_OPEN_HAT, DRUM_RIDE, DRUM_SNARE,
+    DRUM_TOM, DrumBeat, KeyChange, NO_CHORD, Section, Track, Word,
 };
 use stem_core::tempo::{GridKind, GridLevel, GridLine, Position, TempoMap};
 use stem_core::{harmony, settings, theory};
@@ -5770,30 +5770,52 @@ impl DawView {
         // Where a pitch sits in the lane, as a share of its height (centre of its row).
         let pitch_y =
             move |pitch: u8| (high.saturating_sub(pitch.clamp(low, high)) as f32 + 0.5) / rows;
-        // Cymbals share the top row: a closed hi-hat is a thin mark, an open one a wider
-        // one, a crash the widest.
-        let drum_row = |pitch: u8| match pitch {
-            DRUM_HAT | DRUM_OPEN_HAT | DRUM_CRASH => 0.0,
-            DRUM_SNARE => 1.0,
-            _ => 2.0,
+        // A row per piece of the kit, from the cymbals down to the kick: hi-hat, snare and
+        // kick always, the others if the song has them. An open hi-hat is a wider mark in
+        // the row of the hi-hat.
+        let row_of = |pitch: u8| {
+            if pitch == DRUM_OPEN_HAT {
+                DRUM_HAT
+            } else {
+                pitch
+            }
         };
-        let drum_width = |pitch: u8| match pitch {
-            DRUM_OPEN_HAT => 4.0,
-            DRUM_CRASH => 8.0,
-            _ => 1.5,
+        let drum_rows: Vec<u8> = [
+            DRUM_CRASH, DRUM_RIDE, DRUM_HAT, DRUM_TOM, DRUM_SNARE, DRUM_KICK,
+        ]
+        .into_iter()
+        .filter(|row| {
+            matches!(*row, DRUM_HAT | DRUM_SNARE | DRUM_KICK)
+                || (is_drums && notes.iter().any(|n| row_of(n.pitch) == *row))
+        })
+        .collect();
+        let drum_row_count = drum_rows.len() as f32;
+        let drum_row = move |pitch: u8| {
+            drum_rows
+                .iter()
+                .position(|row| *row == row_of(pitch))
+                .unwrap_or(drum_rows.len() - 1) as f32
         };
+        let drum_width = |pitch: u8| if pitch == DRUM_OPEN_HAT { 4.0 } else { 1.5 };
 
-        // Names: every note that is wide enough, the three drums once at the left.
+        // Names: every note that is wide enough, the pieces of the kit once at the left.
         let width = self.lane_width();
         let mut labels: Vec<Div> = Vec::new();
         if view_notes && is_drums {
-            for (row, pitch) in [DRUM_HAT, DRUM_SNARE, DRUM_KICK].into_iter().enumerate() {
+            for pitch in [
+                DRUM_CRASH, DRUM_RIDE, DRUM_HAT, DRUM_TOM, DRUM_SNARE, DRUM_KICK,
+            ] {
+                let row = drum_row(pitch);
+                // A piece the song does not have has no row (it falls onto the last one).
+                if pitch != DRUM_KICK && row == drum_row_count - 1.0 {
+                    continue;
+                }
                 labels.push(
                     div()
                         .absolute()
                         .left(px(4.0))
-                        .top(relative(row as f32 / 3.0))
-                        .mt(px(2.0))
+                        .top(relative(row / drum_row_count))
+                        .mt(px(1.0))
                         .text_size(px(10.0))
                         .text_color(muted_fg)
                         .child(drum_name(pitch)),
@@ -5904,15 +5926,15 @@ impl DawView {
                             x += 1.0;
                         }
                         if view_notes && is_drums {
-                            // Three rows: hi-hat, snare, kick; a louder hit is a taller mark.
-                            let row_h = h / 3.0;
+                            // A row per piece of the kit; a louder hit is a taller mark.
+                            let row_h = h / drum_row_count;
                             for n in notes.iter() {
                                 let x = p.x(n.start_s);
                                 if x < -3.0 || x > w {
                                     continue;
                                 }
-                                let mark = (row_h - 8.0).max(4.0) * (0.35 + 0.65 * n.velocity);
-                                let bottom = (drum_row(n.pitch) + 1.0) * row_h - 3.0;
+                                let mark = (row_h - 5.0).max(3.0) * (0.35 + 0.65 * n.velocity);
+                                let bottom = (drum_row(n.pitch) + 1.0) * row_h - 2.0;
                                 window.paint_quad(fill(
                                     Bounds::new(
                                         point(

@@ -11,7 +11,7 @@
 //! would count, the names are off in the same way: a rock beat counted at half its tempo
 //! looks like a double-time beat.
 
-use stem_core::store::{DRUM_KICK, DRUM_SNARE, Note};
+use stem_core::store::{DRUM_KICK, DRUM_SNARE, DRUM_TOM, Note};
 
 /// Steps in a bar.
 const STEPS: usize = 16;
@@ -154,6 +154,8 @@ fn steps_of(hits: &[Note], start_s: f64, end_s: f64) -> [u16; 3] {
         let which = match hit.pitch {
             DRUM_KICK => 0,
             DRUM_SNARE => 1,
+            // None of the beats has toms.
+            DRUM_TOM => continue,
             _ => 2,
         };
         out[which] |= 1 << (at.round() as usize).min(STEPS - 1);

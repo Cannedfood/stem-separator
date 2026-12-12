@@ -298,6 +298,9 @@ pub const DRUM_HAT: u8 = 42;
 /// An open hi-hat and a crash cymbal: kinds of [`DRUM_HAT`] that ring.
 pub const DRUM_OPEN_HAT: u8 = 46;
 pub const DRUM_CRASH: u8 = 49;
+/// A tom of any size, and a ride cymbal.
+pub const DRUM_TOM: u8 = 45;
+pub const DRUM_RIDE: u8 = 51;
 
 /// From `start_s` on (until the next change) the song is in `key`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

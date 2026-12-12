@@ -10,7 +10,7 @@
 //! | [`levels`] | nothing |
 //! | [`key`], [`chords`], [`key_changes`], [`sections`] | [`beats`]: the beats and the bar grid |
 //! | [`notes`] of bass and vocals | [`key`]: the tuning |
-//! | [`notes`] of the drums (the hits and the beats they are close to) | [`beats`]: the bar grid |
+//! | [`notes`] of the drums (the hits and the beats they are close to; with the model that splits drums, if it is there) | [`beats`]: the bar grid |
 //! | [`notes`] of other stems | nothing |
 //!
 //! All but [`beats`] work on the stems where the song has some, so they also need the
@@ -542,7 +542,13 @@ pub fn sections(
 /// Bass and vocals are followed as one voice (SwiftF0) and use the tuning the [`key`] step
 /// stored (0 if it did not run); the other pitched stems go through Basic Pitch.
 #[profiling::function]
-pub fn notes(store: &Store, track_id: i64, stem: &str, job: &JobHandle) -> Result<usize> {
+pub fn notes(
+    store: &Store,
+    settings: &Settings,
+    track_id: i64,
+    stem: &str,
+    job: &JobHandle,
+) -> Result<usize> {
     job.set_message("Reading the stem");
     job.set_fraction(0.0);
     let separation = store
@@ -557,6 +563,8 @@ pub fn notes(store: &Store, track_id: i64, stem: &str, job: &JobHandle) -> Resul
         .with_context(|| format!("decoding {}", file.path.display()))?;
     let duration_s = audio.duration_s();
     let samples = to_analysis_rate(mono(&audio), audio.sample_rate);
+    // The drums are split into the pieces of the kit where the model for that is there.
+    let drums_in_stereo = (stem == "drums" && drums_are_split(settings)).then(|| audio.clone());
     drop(audio);
     job.check_cancelled()?;
 
@@ -589,7 +597,27 @@ pub fn notes(store: &Store, track_id: i64, stem: &str, job: &JobHandle) -> Resul
             .unwrap_or(0.0))
     };
     let found: Vec<Note> = match stem {
-        "drums" => drums::detect_hits(&samples, ANALYSIS_RATE, stem),
+        "drums" => match drums_in_stereo {
+            Some(audio) => {
+                job.set_message("Splitting the drums");
+                let mut model = DrumSplit::load(
+                    &settings.models_dir(),
+                    Device::from_setting(&settings.separation.device),
+                )?;
+                let audio = resample::resample(audio.into_stereo(), model.manifest.sample_rate);
+                let pieces = model.split(&audio, progress)?;
+                job.set_message("Detecting drum hits");
+                let rate = model.manifest.sample_rate;
+                let pieces: Vec<(&str, &[f32])> = model
+                    .pieces()
+                    .iter()
+                    .map(String::as_str)
+                    .zip(pieces.iter().map(Vec::as_slice))
+                    .collect();
+                drums::hits_from_pieces(&pieces, rate, stem)
+            }
+            None => drums::detect_hits(&samples, ANALYSIS_RATE, stem),
+        },
         // One voice at a time: follow its pitch. The bass is tracked an octave up,
         // because its lowest notes are below the range of the model.
         "bass" => {
@@ -641,6 +669,15 @@ pub fn notes(store: &Store, track_id: i64, stem: &str, job: &JobHandle) -> Resul
     }
     done(job);
     Ok(found.len())
+}
+
+/// True if the model that splits the drums into the pieces of the kit is installed: the
+/// drum hits are then found in those pieces, and finding them is heavy work.
+pub fn drums_are_split(settings: &Settings) -> bool {
+    ModelManifest::is_installed(
+        &settings.models_dir(),
+        stem_separation::drum_split::MODEL_NAME,
+    )
 }
 
 /// True if the notes of this stem need the tuning from the [`key`] step.

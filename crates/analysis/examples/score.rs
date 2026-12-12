@@ -1,6 +1,7 @@
 //! Scores the drum transcription against recordings whose hits people wrote down.
 //!
-//!   cargo run --release -p stem-analysis --example score -- <MDB Drums folder> [<split folder>]
+//!   cargo run --release -p stem-analysis --example score -- <MDB Drums folder>
+//!       [--model <models folder> | <split folder>]
 //!
 //! The folder is the `MDB Drums` folder of the dataset of that name
 //! (github.com/CarlSouthall/MDBDrums; CC BY-NC-SA 4.0, so it is not part of this
@@ -8,9 +9,10 @@
 //! stem is, and `annotations/subclass/<track>_subclass.txt` holds a time and a label per
 //! hit. Nothing is written.
 //!
-//! With a split folder, the hits are not looked for in the drums as a whole but in
-//! recordings of the pieces of the kit, as a model that splits drums makes them:
-//! `<split folder>/<track>/<piece>.wav`, the pieces named as [`kind_of_piece`] knows them.
+//! Without more, the drums are not split and the hits are told apart by rules. With
+//! `--model`, the drums are split by the app's model in that folder, as the analysis does.
+//! With a split folder, the hits are looked for in pieces that something else split:
+//! `<split folder>/<track>/<piece>.wav`.
 //!
 //! A found hit counts if a hit of the same kind was written down within [`TOLERANCE_S`] of
 //! it and no other found hit has claimed that one. Per kind it prints how many of the
@@ -24,7 +26,10 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use stem_analysis::{drums, spectral};
 use stem_audio::{AudioBuffer, decode, resample};
-use stem_core::store::{DRUM_CRASH, DRUM_HAT, DRUM_KICK, DRUM_OPEN_HAT, DRUM_SNARE};
+use stem_core::store::{
+    DRUM_CRASH, DRUM_HAT, DRUM_KICK, DRUM_OPEN_HAT, DRUM_RIDE, DRUM_SNARE, DRUM_TOM,
+};
+use stem_separation::{Device, DrumSplit};
 
 const RATE: u32 = 22050;
 /// How far a found hit may be from the written one. 50 ms is what papers on drum
@@ -65,35 +70,35 @@ fn kind_of_pitch(pitch: u8) -> Option<usize> {
         DRUM_SNARE => 1,
         DRUM_HAT => 2,
         DRUM_OPEN_HAT => 3,
-        51 | 53 | 59 => 4,
-        DRUM_CRASH | 52 | 55 | 57 => 5,
-        41 | 43 | 45 | 47 | 48 | 50 => 6,
+        DRUM_RIDE => 4,
+        DRUM_CRASH => 5,
+        DRUM_TOM => 6,
         _ => return None,
     })
 }
 
-/// The kind a recording of one piece of the kit holds, by its file name. A recording of
+/// The name the model that splits drums has for the piece a file holds. A recording of
 /// all cymbals counts as hi-hats: only the second table is fair to it.
-fn kind_of_piece(name: &str) -> Option<usize> {
-    Some(match name {
-        "kick" | "bombo" => 0,
-        "snare" | "redoblante" => 1,
-        "hh" | "cymbals" | "platillos" => 2,
-        "ride" => 4,
-        "crash" => 5,
-        "toms" => 6,
-        _ => return None,
-    })
+fn piece_of_file(name: &str) -> &str {
+    match name {
+        "bombo" => "kick",
+        "redoblante" => "snare",
+        "cymbals" | "platillos" => "hh",
+        other => other,
+    }
 }
-
-/// A hit in the split recording counts if it reaches this share of the loudest sample of
-/// all of them.
-const FLOOR: f32 = 0.05;
 
 fn samples_of(file: &Path) -> Result<Vec<f32>> {
     let audio = decode::decode_file(file)?;
     let mono = spectral::mono(&audio);
     Ok(resample::resample(AudioBuffer::new(audio.sample_rate, 1, mono), RATE).samples)
+}
+
+fn kinds(notes: &[stem_core::store::Note]) -> Vec<(f64, usize)> {
+    notes
+        .iter()
+        .filter_map(|n| Some((n.start_s, kind_of_pitch(n.pitch)?)))
+        .collect()
 }
 
 /// The hits found in the recordings of the pieces of the kit in `folder`.
@@ -102,27 +107,31 @@ fn hits_of_split(folder: &Path) -> Result<Vec<(f64, usize)>> {
     for entry in std::fs::read_dir(folder).with_context(|| folder.display().to_string())? {
         let file = entry?.path();
         let name = file.file_stem().unwrap().to_string_lossy().to_string();
-        if let Some(kind) = kind_of_piece(&name) {
-            pieces.push((kind, name == "hh", samples_of(&file)?));
-        }
+        pieces.push((piece_of_file(&name).to_string(), samples_of(&file)?));
     }
-    let loudest = pieces
+    let pieces: Vec<(&str, &[f32])> = pieces
         .iter()
-        .flat_map(|(_, _, s)| s.iter())
-        .fold(0f32, |m, x| m.max(x.abs()));
-    let mut hits = Vec::new();
-    for (kind, hat, samples) in &pieces {
-        for onset in drums::onsets(samples, RATE, FLOOR * loudest) {
-            // An open hi-hat is told from a closed one by how long it rings.
-            let kind = if *hat && onset.ring_s >= drums::OPEN_HAT_S {
-                3
-            } else {
-                *kind
-            };
-            hits.push((onset.time_s, kind));
-        }
-    }
-    Ok(hits)
+        .map(|(name, samples)| (name.as_str(), samples.as_slice()))
+        .collect();
+    Ok(kinds(&drums::hits_from_pieces(&pieces, RATE, "drums")))
+}
+
+/// The hits found by splitting the drums with the model in `models`, as the app does.
+fn hits_of_model(model: &mut DrumSplit, file: &Path) -> Result<Vec<(f64, usize)>> {
+    let audio = decode::decode_file(file)?;
+    let audio = resample::resample(audio.into_stereo(), model.manifest.sample_rate);
+    let pieces = model.split(&audio, |_| true)?;
+    let pieces: Vec<(&str, &[f32])> = model
+        .pieces()
+        .iter()
+        .map(String::as_str)
+        .zip(pieces.iter().map(Vec::as_slice))
+        .collect();
+    Ok(kinds(&drums::hits_from_pieces(
+        &pieces,
+        model.manifest.sample_rate,
+        "drums",
+    )))
 }
 
 fn coarse(kind: usize) -> Option<usize> {
@@ -219,9 +228,22 @@ fn written(path: &Path) -> Result<Vec<(f64, usize)>> {
 
 fn main() -> Result<()> {
     let Some(folder) = std::env::args().nth(1) else {
-        bail!("usage: score <MDB Drums folder> [<split folder>]");
+        bail!("usage: score <MDB Drums folder> [--model <models folder> | <split folder>]");
     };
-    let split = std::env::args().nth(2);
+    // `--model <models folder>` splits the drums with the app's model; a bare folder holds
+    // pieces that something else split.
+    let rest: Vec<String> = std::env::args().skip(2).collect();
+    let (mut model, split) = match rest.as_slice() {
+        [flag, models] if flag == "--model" => (
+            Some(DrumSplit::load(Path::new(models), Device::Auto)?),
+            None,
+        ),
+        [split] => (None, Some(split.clone())),
+        _ => (None, None),
+    };
+    if let Some(model) = &model {
+        println!("splitting on the {}", model.device().label());
+    }
     let folder = Path::new(&folder);
     let mut files: Vec<_> = std::fs::read_dir(folder.join("audio/drum_only"))
         .with_context(|| format!("no audio/drum_only in {}", folder.display()))?
@@ -237,12 +259,10 @@ fn main() -> Result<()> {
         let name = file.file_stem().unwrap().to_string_lossy();
         let track = name.trim_end_matches("_Drum");
         let truth = written(&folder.join(format!("annotations/subclass/{track}_subclass.txt")))?;
-        let hits: Vec<(f64, usize)> = match &split {
-            Some(split) => hits_of_split(&Path::new(split).join(track))?,
-            None => drums::detect_hits(&samples_of(file)?, RATE, "drums")
-                .iter()
-                .filter_map(|n| Some((n.start_s, kind_of_pitch(n.pitch)?)))
-                .collect(),
+        let hits = match (&mut model, &split) {
+            (Some(model), _) => hits_of_model(model, file)?,
+            (None, Some(split)) => hits_of_split(&Path::new(split).join(track))?,
+            (None, None) => kinds(&drums::detect_hits(&samples_of(file)?, RATE, "drums")),
         };
 
         let (found, wrote): ([Vec<f64>; 3], [Vec<f64>; 3]) =

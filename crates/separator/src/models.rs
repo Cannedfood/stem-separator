@@ -213,6 +213,17 @@ pub const ANALYSIS_MODELS: &[CatalogEntry] = &[
         tracks: 0,
         focus: "",
     },
+    // DrumSep (MDX23C) by aufr33 and jarredou. Their own address for it is gone and the
+    // copies that exist name different licences or none: to be settled, and the model
+    // named with its authors and licence wherever the app's models are, before the
+    // exported model is published.
+    CatalogEntry {
+        name: crate::drum_split::MODEL_NAME,
+        description: "Splits the drums into kick, snare, toms, hi-hat, ride and crash, so the drum hits are told apart much better. Large; without it there are no toms and no ride.",
+        approx_size: 472_000_000,
+        tracks: 0,
+        focus: "",
+    },
 ];
 
 /// Every model the app can install.

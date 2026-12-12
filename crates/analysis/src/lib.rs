@@ -35,6 +35,7 @@ use stem_core::store::{
 use stem_core::tempo::TempoMap;
 use stem_core::{Settings, Store};
 use stem_separation::pipeline::ensure_model;
+use stem_separation::{Device, DrumSplit, ModelManifest};
 
 use crate::beats::BeatTracker;
 use crate::spectral::{Chroma, l2_normalize, mono, power_envelope, power_to_db};
@@ -339,7 +340,7 @@ pub fn analyze_track(
     for (k, stem) in stems.iter().enumerate() {
         let share = 0.3 / stems.len() as f32;
         let part = job.part(0.6 + share * k as f32, 0.6 + share * (k + 1) as f32);
-        match steps::notes(store, track_id, stem, &part) {
+        match steps::notes(store, settings, track_id, stem, &part) {
             Ok(found) => notes += found,
             Err(e) => {
                 job.check_cancelled()?;

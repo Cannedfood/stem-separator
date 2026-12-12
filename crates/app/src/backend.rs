@@ -347,6 +347,7 @@ impl Backend {
             path: path.clone(),
             priority,
             batch,
+            heavy: self.heavy(),
         };
         // Filled in below, for the separation to queue the notes of stems it was the first
         // to know of.
@@ -440,6 +441,7 @@ impl Backend {
             path: self.groups(track_id, title),
             priority,
             batch,
+            heavy: self.heavy(),
         };
         // A separation of the song that is still in the queue comes first.
         let separation = self
@@ -612,11 +614,25 @@ struct AnalysisPlan {
     path: Vec<Group>,
     priority: Priority,
     batch: u64,
+    /// What a step that runs a large model uses ([`Backend::heavy`]).
+    heavy: Resources,
 }
 
 impl AnalysisPlan {
     fn add<T>(
         &self,
+        step: &str,
+        title: impl Into<String>,
+        after: impl IntoIterator<Item = u64>,
+        body: impl FnOnce(&Store, &Settings, &JobHandle) -> Result<T> + Send + 'static,
+    ) -> u64 {
+        self.add_using(uses::ANALYSIS_STEP, step, title, after, body)
+    }
+
+    /// [`AnalysisPlan::add`] for a step that uses something else than most.
+    fn add_using<T>(
+        &self,
+        uses: Resources,
         step: &str,
         title: impl Into<String>,
         after: impl IntoIterator<Item = u64>,
@@ -634,7 +650,7 @@ impl AnalysisPlan {
                 format!("{}{step}", Backend::analysis_key(self.track_id)),
                 title,
             )
-            .uses(uses::ANALYSIS_STEP)
+            .uses(uses)
             .priority(self.priority)
             .within(path)
             .batch(self.batch)
@@ -729,11 +745,18 @@ impl AnalysisPlan {
             let grid = (stem == "drums").then_some(beats);
             let after = separation.into_iter().chain(tuning).chain(grid);
             let name = stem.clone();
-            self.add(
+            // Splitting the drums into the pieces of the kit is the work of a large model.
+            let uses = if stem == "drums" && steps::drums_are_split(&self.settings) {
+                self.heavy
+            } else {
+                uses::ANALYSIS_STEP
+            };
+            self.add_using(
+                uses,
                 &format!("notes:{stem}"),
                 title,
                 after,
-                move |store, _, job| steps::notes(store, id, &name, job),
+                move |store, settings, job| steps::notes(store, settings, id, &name, job),
             );
         }
     }
@@ -868,6 +891,7 @@ mod tests {
             path: vec![Group::new("song:7", "Song")],
             priority: Priority::Normal,
             batch: jobs.new_batch(),
+            heavy: Resources::cores(2).gpu(),
         };
         let (key, beats_task) = plan.all_but_notes(Overwrite::NONE, Some(separation), None);
         let stems = ["drums", "bass", "other", "vocals"].map(String::from);
