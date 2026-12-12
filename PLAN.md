@@ -53,7 +53,7 @@ or by operating the app in the headless session.
   tried without playing.
 * **Storage dialog**: a download that fails, a library of thousands of song folders.
 * **Markers**: creating a section by dragging on the lane, editing the BPM, Shift to switch
-  the snap off.
+  the snap off while dragging (Shift with a click that sets the playhead was tried).
 * **Key changes**: neither test song changes key, so key markers were never seen.
 * **Notes**: not compared with a transcription by hand; the MIDI file was not opened in
   another program; "Export MIDI…" in the dialog was not clicked.
@@ -123,8 +123,9 @@ Roughly by value; the first group is what the app feels incomplete without.
    keys in a row; actions with a choice in the search ("separate with htdemucs_ft",
    "show the stems of …", "export"); the search finding sections, chords and lyrics of
    the open song.
-10. **Snap settings and keyboard navigation** — jump by bar/section, nudge selection,
-    loop next/previous section.
+10. **Snap settings and keyboard navigation** — a snap that stays off, or a step chosen
+    by hand instead of by the zoom; jump by bar/section, nudge selection, loop
+    next/previous section.
 11. **Section names and colours** — presets for naming sections by hand; the detected names
     are guesses.
 12. **More analysis and ways to read it**:

@@ -41,6 +41,37 @@ pub struct GridLine {
     pub bar: i64,
 }
 
+/// How fine the grid is at a zoom: which lines are drawn, and so what things snap to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GridLevel {
+    /// Every this many bars.
+    Bars(i64),
+    Beats,
+    /// This many parts of a beat: 2 or 4.
+    Parts(u32),
+}
+
+impl Segment {
+    /// The finest level whose lines are at least `min_px` pixels apart.
+    fn level(&self, px_per_second: f64, min_px: f64) -> GridLevel {
+        let beat_px = self.beat_dur * px_per_second;
+        if beat_px / 4.0 >= min_px {
+            GridLevel::Parts(4)
+        } else if beat_px / 2.0 >= min_px {
+            GridLevel::Parts(2)
+        } else if beat_px >= min_px {
+            GridLevel::Beats
+        } else {
+            let bar_px = self.bar_dur * px_per_second;
+            let mut step: i64 = 1;
+            while bar_px * (step as f64) < min_px && step < 1 << 20 {
+                step *= 2;
+            }
+            GridLevel::Bars(step)
+        }
+    }
+}
+
 /// A musical position.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Position {
@@ -361,29 +392,20 @@ impl TempoMap {
             if lo > hi {
                 continue;
             }
-            let beat_px = seg.beat_dur * px_per_second;
-            let bar_px = seg.bar_dur * px_per_second;
+            let level = seg.level(px_per_second, min_px);
             let first_bar = seg.start_bar + ((lo - seg.start_time) / seg.bar_dur).floor() as i64;
             let last_bar = seg.start_bar + ((hi - seg.start_time) / seg.bar_dur).ceil() as i64;
             let in_range = |t: f64| {
                 t >= lo - 1e-9 && t <= hi + 1e-9 && (t < seg_end - 1e-9 || seg_end.is_infinite())
             };
 
-            // Subdivisions per beat (0 = bars only).
-            let subs: u32 = if beat_px / 4.0 >= min_px {
-                4
-            } else if beat_px / 2.0 >= min_px {
-                2
-            } else if beat_px >= min_px {
-                1
-            } else {
-                0
+            // Parts of a beat that get a line (0: bars only).
+            let subs = match level {
+                GridLevel::Parts(parts) => parts,
+                GridLevel::Beats => 1,
+                GridLevel::Bars(_) => 0,
             };
-            if subs == 0 {
-                let mut step: i64 = 1;
-                while bar_px * (step as f64) < min_px && step < 1 << 20 {
-                    step *= 2;
-                }
+            if let GridLevel::Bars(step) = level {
                 let mut bar = first_bar.div_euclid(step) * step;
                 while bar <= last_bar {
                     let t = seg.start_time + (bar - seg.start_bar) as f64 * seg.bar_dur;
@@ -419,8 +441,24 @@ impl TempoMap {
         lines
     }
 
-    /// Snaps `time` to the nearest visible grid line (same level selection as [`grid_lines`]).
+    /// How fine the grid is around `time` at the given zoom (it can differ between tempo
+    /// regions).
+    pub fn grid_level(&self, time: f64, px_per_second: f64, min_px: f64) -> GridLevel {
+        let segs = self.segments();
+        segs.iter()
+            .rev()
+            .find(|s| s.start_time <= time)
+            .unwrap_or(&segs[0])
+            .level(px_per_second, min_px)
+    }
+
+    /// Snaps `time` to the nearest visible grid line (same level selection as [`grid_lines`]),
+    /// and to the nearest bar line where only every few bars have a line: a step coarser
+    /// than a bar would keep the start of most bars out of reach.
     pub fn snap(&self, time: f64, px_per_second: f64, min_px: f64) -> f64 {
+        if let GridLevel::Bars(_) = self.grid_level(time, px_per_second, min_px) {
+            return self.time_of_bar(self.bar_at(time).round());
+        }
         let window = (min_px * 4.0 / px_per_second).max(0.05);
         let mut window = window;
         for _ in 0..12 {
@@ -581,6 +619,17 @@ mod tests {
         let m = TempoMap::new(0.0, 120.0, 4, 4);
         assert!(close(m.snap(0.26, 30.0, 12.0), 0.5)); // beats visible
         assert!(close(m.snap(0.9, 1.0, 12.0), 0.0)); // only every 8th bar visible
+        // What is snapped to follows the zoom: a beat is 0.5 s.
+        assert_eq!(m.grid_level(3.0, 1.0, 12.0), GridLevel::Bars(8));
+        assert_eq!(m.grid_level(3.0, 6.0, 12.0), GridLevel::Bars(1));
+        assert_eq!(m.grid_level(3.0, 30.0, 12.0), GridLevel::Beats);
+        assert_eq!(m.grid_level(3.0, 50.0, 12.0), GridLevel::Parts(2));
+        assert_eq!(m.grid_level(3.0, 200.0, 12.0), GridLevel::Parts(4));
+        assert!(close(m.snap(0.3, 200.0, 12.0), 0.25));
+        // Never coarser than a bar (2 s), however far zoomed out; before bar 1 as well.
+        assert!(close(m.snap(2.9, 1.0, 12.0), 2.0));
+        assert!(close(m.snap(13.2, 0.1, 12.0), 14.0));
+        assert!(close(m.snap(-2.7, 1.0, 12.0), -2.0));
         assert_eq!(m.nearest_bar(3.1), 2);
         assert_eq!(m.nearest_bar(-5.0), 0);
     }

@@ -24,7 +24,7 @@ use stemsep_core::store::{
     Analysis, Check, Chord, DRUM_HAT, DRUM_KICK, DRUM_SNARE, KeyChange, NO_CHORD, Section, Track,
     Word,
 };
-use stemsep_core::tempo::{GridKind, GridLine, Position, TempoMap};
+use stemsep_core::tempo::{GridKind, GridLevel, GridLine, Position, TempoMap};
 use stemsep_separator::models::CATALOG;
 
 use crate::actions::{ActionId, tip};
@@ -109,10 +109,139 @@ const MIN_NOTE_LABEL_PX: f32 = 6.0;
 const MIN_CHORD_LABEL_PX: f32 = 20.0;
 /// Minimum distance between grid lines before the grid switches to a coarser level.
 const MIN_GRID_PX: f64 = 12.0;
+/// How close to the start or end of a section, in pixels, a time is pulled onto it.
+const SECTION_MAGNET_PX: f64 = 6.0;
+
+/// What the mouse is doing with a section or chord block, for how the block is drawn.
+#[derive(Clone, Copy, PartialEq)]
+enum Grab {
+    /// Nothing is being dragged.
+    Free,
+    /// Something else is being dragged.
+    Elsewhere,
+    /// This block is held by one of its ends, to resize it.
+    Edge { start: bool },
+    /// This block is held to move it.
+    Body,
+}
+
+/// The parts of a section or chord block that a drag takes hold of, as `block_drag`
+/// decides: at each end one that resizes it, between them one that moves it. Each shows
+/// as a small ridge (upright in the middle of a resize handle, lying at the bottom for
+/// moving) that is seen only while the pointer is on the handle, and shows by the
+/// pointer's shape what it does; the one that is held stays lit. The block is `xs` to `xe` in the lane and drawn
+/// from `x0` to `x1`; an end that is out of view has no handle. `border` is the width of
+/// the block's left border, which children are placed after. `key` tells the blocks
+/// apart.
+#[allow(clippy::too_many_arguments)]
+fn block_handles(
+    key: &str,
+    xs: f32,
+    xe: f32,
+    x0: f32,
+    x1: f32,
+    border: f32,
+    lit: Hsla,
+    grab: Grab,
+) -> Vec<Stateful<Div>> {
+    // No resizing on a block too narrow for it: all of it moves.
+    let edge = edge_grab_px(xe - xs).unwrap_or(0.0);
+    // The handle is the area that takes the mouse; the ridge in it is what is seen.
+    // While something is dragged, only what is held is lit, wherever the pointer is.
+    let handle = |name: &'static str, held: bool, left: f32, width: f32, ridge: Div| {
+        let group = SharedString::from(format!("{key}-{name}"));
+        div()
+            .id(name)
+            .group(group.clone())
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px(left - x0 - border))
+            .w(px(width))
+            .child(
+                ridge
+                    .absolute()
+                    .rounded_full()
+                    .when(held, |d| d.bg(lit))
+                    .when(grab == Grab::Free, |d| {
+                        d.group_hover(group, |style| style.bg(lit))
+                    }),
+            )
+    };
+    let mut handles = Vec::new();
+    let (from, to) = ((xs + edge).max(x0), (xe - edge).min(x1));
+    if to > from {
+        let held = grab == Grab::Body;
+        // Lying at the bottom, in the middle; none where there is no room for one.
+        let width = (to - from - 8.0).clamp(0.0, MOVE_RIDGE_PX);
+        let ridge = div()
+            .bottom(px(1.5))
+            .left(px((to - from - width) / 2.0))
+            .w(px(width))
+            .h(px(RIDGE_PX));
+        handles.push(
+            handle("move", held, from, to - from, ridge).cursor(if held {
+                CursorStyle::ClosedHand
+            } else {
+                CursorStyle::OpenHand
+            }),
+        );
+    }
+    if edge > 0.0 {
+        let resize = |name, start: bool, left: f32| {
+            // Upright, near the end of the block: the handle reaches further in than
+            // that, so that it is easy to hit.
+            let inset = ridge_inset_px(edge);
+            let middle = if start { inset } else { edge - inset };
+            let ridge = div()
+                .top(px(4.0))
+                .bottom(px(4.0))
+                .left(px(middle - RIDGE_PX / 2.0))
+                .w(px(RIDGE_PX));
+            handle(name, grab == Grab::Edge { start }, left, edge, ridge)
+                .cursor(CursorStyle::ResizeLeftRight)
+        };
+        if xs >= x0 {
+            handles.push(resize("resize-start", true, xs));
+        }
+        if xe <= x1 {
+            handles.push(resize("resize-end", false, xe - edge));
+        }
+    }
+    handles
+}
+
+/// Where the middle of a resize ridge is, from the end of its block, in a handle `edge`
+/// pixels wide.
+fn ridge_inset_px(edge: f32) -> f32 {
+    RIDGE_INSET_PX.min(edge / 2.0)
+}
+
+/// How far in from each end of a section or chord block a drag resizes it, for a block
+/// `width` pixels wide: `EDGE_GRAB_PX`, less on a narrow block so that a third in the
+/// middle is left for moving it, and `None` for one too narrow to tell the two apart,
+/// which is only moved.
+fn edge_grab_px(width: f32) -> Option<f32> {
+    (width > MIN_RESIZABLE_PX).then(|| EDGE_GRAB_PX.min(width / 3.0))
+}
+
+/// The edge nearest to `t` among `edges`, if one is within `reach` seconds.
+fn section_edge_near(edges: impl Iterator<Item = f64>, t: f64, reach: f64) -> Option<f64> {
+    edges
+        .filter(|edge| (edge - t).abs() <= reach)
+        .min_by(|a, b| (a - t).abs().total_cmp(&(b - t).abs()))
+}
 const MIN_LABEL_PX: f64 = 56.0;
 const MIN_GAIN_DB: f32 = -40.0;
 const MAX_GAIN_DB: f32 = 6.0;
-const EDGE_GRAB_PX: f32 = 6.0;
+const EDGE_GRAB_PX: f32 = 45.0;
+/// How far in from the end of a block the middle of a resize ridge is, in pixels.
+const RIDGE_INSET_PX: f32 = 7.5;
+/// How thick the ridge of a handle is, and how long the one for moving, in pixels.
+const RIDGE_PX: f32 = 3.0;
+const MOVE_RIDGE_PX: f32 = 18.0;
+/// A block narrower than this, in pixels, cannot be resized by its ends.
+const MIN_RESIZABLE_PX: f32 = 18.0;
 
 const STEM_COLORS: [u32; 6] = [0xE5484D, 0xF5A524, 0x30A46C, 0x3E8FEF, 0xAB6CF0, 0xE0619E];
 const SECTION_COLORS: [u32; 6] = [0x3E8FEF, 0x30A46C, 0xF5A524, 0xAB6CF0, 0xE5484D, 0x12A594];
@@ -232,6 +361,9 @@ enum Drag {
     Edge {
         marker: Marker,
         start_edge: bool,
+        /// Where the handle was grabbed, in pixels from the edge (negative: left of it).
+        grab_px: f32,
+        anchor_x: f32,
         /// False for a click on the edge that moved nothing: that is no edit.
         moved: bool,
     },
@@ -1651,11 +1783,38 @@ impl DawView {
         self.scroll_s + lane_x as f64 / self.pps
     }
 
-    fn snapped(&self, t: f64, modifiers: &Modifiers) -> f64 {
+    /// What the playhead and everything that is dragged snap to at this zoom, in words:
+    /// the grid lines that are drawn where the view is.
+    fn snap_label(&self) -> String {
+        let t = self.scroll_s + self.lane_width() as f64 / self.pps / 2.0;
+        match self.tempo.grid_level(t, self.pps, MIN_GRID_PX) {
+            // Never coarser than a bar, whatever lines are drawn.
+            GridLevel::Bars(_) => "bar".into(),
+            GridLevel::Beats => "beat".into(),
+            GridLevel::Parts(parts) => {
+                let bar = self.tempo.bar_at(t).floor() as i64;
+                let note = self.tempo.signature_at_bar(bar).denominator * parts;
+                format!("1/{note} note")
+            }
+        }
+    }
+
+    /// `t` moved to where things belong: the start or end of a section if one is within a
+    /// few pixels, else the nearest grid line that is drawn at this zoom (so zooming in
+    /// makes the steps finer), and never coarser than a bar. Holding Shift switches that
+    /// off. `moving` is the marker that is being dragged: a section does not hold on to
+    /// its own edges.
+    fn snapped(&self, t: f64, modifiers: &Modifiers, moving: Option<Marker>) -> f64 {
         let t = if modifiers.shift {
             t
         } else {
-            self.tempo.snap(t, self.pps, MIN_GRID_PX)
+            let edges = self
+                .sections
+                .iter()
+                .filter(|s| moving != Some(Marker::Section(s.id)))
+                .flat_map(|s| [s.start_s, s.end_s]);
+            section_edge_near(edges, t, SECTION_MAGNET_PX / self.pps)
+                .unwrap_or_else(|| self.tempo.snap(t, self.pps, MIN_GRID_PX))
         };
         t.clamp(0.0, self.duration_s.max(0.0))
     }
@@ -2200,6 +2359,21 @@ impl DawView {
         };
         self.select_chord(id, window, cx);
         self.drag = Some(self.block_drag(Marker::Chord(id), start, end, x));
+        cx.notify(); // the block shows that it is held
+    }
+
+    /// What the mouse is doing with the block of `marker` right now.
+    fn grab_of(&self, marker: Marker) -> Grab {
+        match self.drag {
+            None => Grab::Free,
+            Some(Drag::Edge {
+                marker: held,
+                start_edge,
+                ..
+            }) if held == marker => Grab::Edge { start: start_edge },
+            Some(Drag::Move { marker: held, .. }) if held == marker => Grab::Body,
+            Some(_) => Grab::Elsewhere,
+        }
     }
 
     /// What pressing the mouse on a section or chord at lane position `x` starts: resizing at
@@ -2207,11 +2381,17 @@ impl DawView {
     fn block_drag(&self, marker: Marker, start_s: f64, end_s: f64, x: f32) -> Drag {
         let xs = ((start_s - self.scroll_s) * self.pps) as f32;
         let xe = ((end_s - self.scroll_s) * self.pps) as f32;
-        let wide_enough = xe - xs > EDGE_GRAB_PX * 3.0;
-        if wide_enough && ((x - xs).abs() <= EDGE_GRAB_PX || (x - xe).abs() <= EDGE_GRAB_PX) {
+        let grab = edge_grab_px(xe - xs).unwrap_or(-1.0);
+        if (x - xs).abs() <= grab || (x - xe).abs() <= grab {
             Drag::Edge {
                 marker,
-                start_edge: (x - xs).abs() <= EDGE_GRAB_PX,
+                start_edge: (x - xs).abs() <= grab,
+                grab_px: if (x - xs).abs() <= grab {
+                    x - xs
+                } else {
+                    x - xe
+                },
+                anchor_x: x,
                 moved: false,
             }
         } else {
@@ -2382,7 +2562,7 @@ impl DawView {
         let x = self.lane_x(event.position);
         self.drag = Some(Drag::Range {
             anchor_x: x,
-            anchor_s: self.snapped(self.time_at(x), &event.modifiers),
+            anchor_s: self.snapped(self.time_at(x), &event.modifiers, None),
             moved: false,
             new_section,
         });
@@ -2415,6 +2595,7 @@ impl DawView {
             self.backend.transport.seek(start);
         }
         self.drag = Some(drag);
+        cx.notify(); // the block shows that it is held
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -2424,6 +2605,7 @@ impl DawView {
         if event.pressed_button != Some(MouseButton::Left) {
             // The button was released outside the window.
             self.drag = None;
+            cx.notify();
             return;
         }
         let x = self.lane_x(event.position);
@@ -2441,7 +2623,7 @@ impl DawView {
                     return;
                 }
                 *moved = true;
-                let t = self.snapped(raw, &event.modifiers);
+                let t = self.snapped(raw, &event.modifiers, None);
                 let (a, b) = (anchor_s.min(t), anchor_s.max(t));
                 self.selected_section = None;
                 self.selection = Some((a, b));
@@ -2449,16 +2631,24 @@ impl DawView {
             Drag::Edge {
                 marker,
                 start_edge,
+                grab_px,
+                anchor_x,
                 moved,
             } => {
-                let t = self.snapped(raw, &event.modifiers);
+                if !started(*moved, *anchor_x) {
+                    return;
+                }
                 if let Some((start, end)) = self.marker_span(*marker) {
+                    // The edge keeps its distance to the pointer from when it was grabbed,
+                    // so nothing jumps when the drag starts; from there it snaps.
+                    let edge = raw - *grab_px as f64 / self.pps;
+                    let t = self.snapped(edge, &event.modifiers, Some(*marker));
                     let span = if *start_edge {
                         (t.min(end - MIN_MARKER_S), end)
                     } else {
                         (start, t.max(start + MIN_MARKER_S))
                     };
-                    *moved |= span != (start, end);
+                    *moved = true;
                     self.set_marker_span(*marker, span.0, span.1);
                     if matches!(marker, Marker::Section(_)) {
                         self.selection = Some(span);
@@ -2478,7 +2668,7 @@ impl DawView {
                     let len = end - start;
                     // The start of the block snaps; its length stays.
                     let new_start = self
-                        .snapped(raw - *grab_s, &event.modifiers)
+                        .snapped(raw - *grab_s, &event.modifiers, Some(*marker))
                         .min((self.duration_s - len).max(0.0));
                     *moved |= new_start != start;
                     self.set_marker_span(*marker, new_start, new_start + len);
@@ -2547,10 +2737,13 @@ impl DawView {
                     // Click on empty section lane: deselect.
                     self.selected_section = None;
                 } else {
-                    // Plain click: move the playhead, drop the selection.
-                    let t = self
-                        .time_at(self.lane_x(event.position))
-                        .clamp(0.0, self.duration_s);
+                    // Plain click: move the playhead to the grid line nearest to the pointer
+                    // (with Shift, to the pointer itself), drop the selection.
+                    let t = self.snapped(
+                        self.time_at(self.lane_x(event.position)),
+                        &event.modifiers,
+                        None,
+                    );
                     self.selected_section = None;
                     self.selected_chord = None;
                     self.set_selection(None);
@@ -2586,9 +2779,11 @@ impl DawView {
                     // A click on a chord also puts the playhead there, as a click anywhere
                     // else in the lane does.
                     Marker::Chord(_) if !moved => {
-                        let t = self
-                            .time_at(self.lane_x(event.position))
-                            .clamp(0.0, self.duration_s);
+                        let t = self.snapped(
+                            self.time_at(self.lane_x(event.position)),
+                            &event.modifiers,
+                            None,
+                        );
                         self.backend.transport.seek(t);
                     }
                     Marker::Chord(_) => {}
@@ -2894,6 +3089,7 @@ impl DawView {
                 let id = s.id;
                 let color = section_color(s.color);
                 let selected = self.selected_section == Some(id);
+                let grab = self.grab_of(Marker::Section(id));
                 Some(
                     div()
                         .id(("section", id as usize))
@@ -2909,16 +3105,33 @@ impl DawView {
                         .bg(color.opacity(if selected { 0.6 } else { 0.3 }))
                         .text_xs()
                         .text_color(fg)
-                        .px_1p5()
+                        // The name starts after the resize handle.
+                        .px(px(edge_grab_px(paint.x(s.end_s) - paint.x(s.start_s))
+                            .map_or(6.0, |edge| ridge_inset_px(edge) + RIDGE_PX + 2.0)))
                         .h_flex()
-                        .cursor_pointer()
+                        // A drag moves it, or resizes it at its ends.
+                        .cursor(if grab == Grab::Body {
+                            CursorStyle::ClosedHand
+                        } else {
+                            CursorStyle::OpenHand
+                        })
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                                 this.on_section_mouse_down(id, e, window, cx)
                             }),
                         )
-                        .child(div().truncate().child(s.name.clone())),
+                        .child(div().truncate().child(s.name.clone()))
+                        .children(block_handles(
+                            &format!("section-{id}"),
+                            paint.x(s.start_s),
+                            paint.x(s.end_s),
+                            x0,
+                            x1,
+                            2.0,
+                            fg.opacity(0.9),
+                            grab,
+                        )),
                 )
             })
             .collect();
@@ -2983,6 +3196,7 @@ impl DawView {
                 }
                 let id = c.id;
                 let selected = self.selected_chord == Some(id);
+                let grab = self.grab_of(Marker::Chord(id));
                 let block = div()
                     .id(("chord", id as usize))
                     .absolute()
@@ -2998,14 +3212,32 @@ impl DawView {
                     .text_color(fg)
                     .h_flex()
                     .px_1()
-                    .cursor_pointer()
+                    .cursor(if grab == Grab::Body {
+                        CursorStyle::ClosedHand
+                    } else {
+                        CursorStyle::OpenHand
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                             this.on_chord_mouse_down(id, e, window, cx)
                         }),
                     );
-                Some(block.child(c.label.clone()).into_any_element())
+                Some(
+                    block
+                        .child(c.label.clone())
+                        .children(block_handles(
+                            &format!("chord-{id}"),
+                            paint.x(c.start_s),
+                            paint.x(c.end_s),
+                            x0,
+                            x1 - 1.0,
+                            0.0,
+                            fg.opacity(0.9),
+                            grab,
+                        ))
+                        .into_any_element(),
+                )
             })
             .collect();
         let p = paint.clone();
@@ -3895,7 +4127,23 @@ impl DawView {
                     .selected(audio.count_in)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_count_in(cx))),
             )
-            .child(speed_and_pitch);
+            .child(speed_and_pitch)
+            .child(
+                div()
+                    .id("snap")
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(muted_fg)
+                    .child(format!("Snap: {}", self.snap_label()))
+                    .tooltip(|window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(
+                            "The playhead, the selection and what is dragged go to the start or \
+                             end of a section close by, else to the nearest grid line. Zoom in \
+                             for finer steps; hold Shift to place freely.",
+                        )
+                        .build(window, cx)
+                    }),
+            );
 
         if let Some((a, b)) = self.selection {
             bar = bar.child(div().text_xs().text_color(muted_fg).child(format!(
@@ -4240,8 +4488,16 @@ impl Render for DawView {
             timeline = timeline.child(self.render_placeholder(cx));
         }
 
+        // While a block is dragged the pointer keeps the shape of what it holds, wherever
+        // it is: over the handle or, after a snap, next to it.
+        let drag_cursor = match self.drag {
+            Some(Drag::Edge { .. }) => Some(CursorStyle::ResizeLeftRight),
+            Some(Drag::Move { .. }) => Some(CursorStyle::ClosedHand),
+            _ => None,
+        };
         div()
             .id("daw")
+            .relative()
             .v_flex()
             .flex_1()
             .min_w_0()
@@ -4260,6 +4516,7 @@ impl Render for DawView {
                     .child(format!("No audio output: {e}"))
             }))
             .child(timeline)
+            .children(drag_cursor.map(|cursor| div().absolute().inset_0().cursor(cursor)))
     }
 }
 
@@ -4281,5 +4538,27 @@ mod tests {
         // A first beat outside the song (a grid moved by hand) stays inside it.
         assert_eq!(DawView::rewind_target(None, -0.4, 200.0, 50.0), 0.0);
         assert_eq!(DawView::rewind_target(None, 0.0, 200.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn the_resize_areas_leave_room_to_move_a_block() {
+        use super::{EDGE_GRAB_PX, edge_grab_px};
+        assert_eq!(edge_grab_px(200.0), Some(EDGE_GRAB_PX));
+        // A narrow block: a third at each end.
+        assert_eq!(edge_grab_px(30.0), Some(10.0));
+        // The ridge stays near the end of the block, in the middle of a narrow handle.
+        assert_eq!(super::ridge_inset_px(EDGE_GRAB_PX), super::RIDGE_INSET_PX);
+        assert_eq!(super::ridge_inset_px(10.0), 5.0);
+        // Too narrow to tell resizing from moving.
+        assert_eq!(edge_grab_px(12.0), None);
+    }
+
+    #[test]
+    fn a_section_edge_close_by_is_found() {
+        let edges = || [10.0, 31.5, 33.0].into_iter();
+        assert_eq!(super::section_edge_near(edges(), 31.0, 1.0), Some(31.5));
+        assert_eq!(super::section_edge_near(edges(), 32.4, 1.0), Some(33.0));
+        assert_eq!(super::section_edge_near(edges(), 20.0, 1.0), None);
+        assert_eq!(super::section_edge_near(edges(), 31.0, 0.2), None);
     }
 }
