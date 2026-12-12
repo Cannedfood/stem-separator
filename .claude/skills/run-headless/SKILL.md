@@ -97,6 +97,8 @@ than clicking there:
 | `STEMSEP_CONFIG_DIR=<dir>` | Use `<dir>/settings.toml` instead of the user's settings |
 | `STEMSEP_OPEN_TRACK=<id>` | Open that song on start |
 | `STEMSEP_OPEN_STEMS_DIALOG=1` | With `STEMSEP_OPEN_TRACK`: open the analysis dialog |
+| `STEMSEP_EXPORT_TO=<dir>` | "Export…" in the export dialog writes into `<dir>` without asking where: the session has no file dialogs |
+| `STEMSEP_LOG_IDLE=1` | Prints `idle` (see `$H log`) each time nothing is left to wait for: the song is loaded, no task runs and the queue view has gone. Wait for it instead of sleeping |
 | `STEMSEP_OPEN_SETTINGS=1` | Start on the settings screen |
 | `STEMSEP_WIZARD=1` | Show the setup wizard even after setup was completed |
 | `STEMSEP_WIZARD=page=N` | Wizard on page N (0-based) |
