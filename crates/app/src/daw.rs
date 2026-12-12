@@ -1789,7 +1789,7 @@ impl DawView {
                     }),
                 ))
                 .child(div().text_xs().text_color(muted_fg).child(
-                    "Chosen to begin with: the tracks that are not muted. Each is exported at the \
+                    "Chosen to begin with: the tracks that are heard. Each is exported at the \
                  volume it has in the song view. Original is the song as it was before it was \
                  separated.",
                 ));
@@ -2824,7 +2824,8 @@ impl DawView {
     fn is_audible(&self, i: usize) -> bool {
         let any_solo = self.stems.iter().any(|s| s.soloed);
         let s = &self.stems[i];
-        !s.muted && (!any_solo || s.soloed)
+        // As in `effective_gains`: solo overrules mute.
+        if any_solo { s.soloed } else { !s.muted }
     }
 
     // ---- timeline geometry ----------------------------------------------------------------

@@ -734,13 +734,14 @@ impl Transport {
 }
 
 /// Effective linear gains for a set of stems: `(gain_db, muted, soloed)` each.
-/// If any stem is soloed only soloed stems sound; mute always wins.
+/// If any stem is soloed, the soloed stems sound and no others, muted or not; otherwise
+/// all but the muted ones do.
 pub fn effective_gains(stems: &[(f64, bool, bool)]) -> Vec<f32> {
     let any_solo = stems.iter().any(|s| s.2);
     stems
         .iter()
         .map(|&(db, muted, soloed)| {
-            if muted || (any_solo && !soloed) {
+            if if any_solo { !soloed } else { muted } {
                 0.0
             } else {
                 10f64.powf(db / 20.0) as f32
@@ -1168,7 +1169,11 @@ mod tests {
         );
         assert_eq!(
             effective_gains(&[(0.0, true, true), (0.0, false, false)]),
-            vec![0.0, 0.0]
+            vec![1.0, 0.0]
+        );
+        assert_eq!(
+            effective_gains(&[(0.0, true, false), (0.0, false, true), (0.0, false, false)]),
+            vec![0.0, 1.0, 0.0]
         );
         assert!((effective_gains(&[(-6.0, false, false)])[0] - 0.5012).abs() < 1e-3);
 
