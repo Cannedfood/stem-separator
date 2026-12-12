@@ -622,6 +622,12 @@ impl AnalysisPlan {
         body: impl FnOnce(&Store, &Settings, &JobHandle) -> Result<T> + Send + 'static,
     ) -> u64 {
         let (store, settings) = (self.store.clone(), self.settings.clone());
+        // Every step but the beats works on the stems. Those are one group in the queue:
+        // while the stems are being made they all wait, and are one line.
+        let mut path = self.path.clone();
+        if step != "beats" {
+            path.push(Group::new("stems", "Analysis of the stems"));
+        }
         self.jobs.add(
             Task::new(
                 format!("{}{step}", Backend::analysis_key(self.track_id)),
@@ -629,7 +635,7 @@ impl AnalysisPlan {
             )
             .uses(uses::ANALYSIS_STEP)
             .priority(self.priority)
-            .within(self.path.clone())
+            .within(path)
             .batch(self.batch)
             .after(after),
             move |job| body(&store, &settings, job).map(|_| ()),

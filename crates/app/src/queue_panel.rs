@@ -16,7 +16,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use stem_core::jobs::{JobSnapshot, JobStatus, Jobs, Priority, Resources, WaitingFor, format_eta};
 
-use crate::actions::{ActionId, hint};
+use crate::actions::ActionId;
 use crate::backend::Backend;
 
 /// Side of an album's cover in its line.
@@ -829,22 +829,6 @@ impl Render for QueuePanel {
             None => detail = detail.child("Point at a line to read more about it"),
         }
 
-        // The keys as they are set on the shortcuts page.
-        let key = |id| hint(id, cx);
-        let select = match (key(ActionId::QueuePrevious), key(ActionId::QueueNext)) {
-            (Some(up), Some(down)) => Some(format!("{up} and {down} select")),
-            _ => None,
-        };
-        let hints = [
-            select,
-            key(ActionId::QueueToggle).map(|key| format!("{key} opens and closes")),
-            key(ActionId::QueueCancel).map(|key| format!("{key} cancels")),
-            key(ActionId::QueueClose).map(|key| format!("{key} leaves")),
-        ]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" · ");
         div()
             .key_context("Queue")
             .track_focus(&self.focus)
@@ -858,18 +842,6 @@ impl Render for QueuePanel {
             .child(heading)
             .child(list)
             .child(detail)
-            // The keys only matter while the queue has the keyboard.
-            .when(focused, |d| {
-                d.child(
-                    div()
-                        .p_2()
-                        .border_t_1()
-                        .border_color(border)
-                        .text_xs()
-                        .text_color(muted_fg)
-                        .child(hints),
-                )
-            })
             .into_any_element()
     }
 }
