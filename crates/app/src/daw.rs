@@ -2981,12 +2981,7 @@ impl DawView {
     /// The sung words under the vocal track, each at its time.
     fn render_lyrics_lane(&self, paint: &LanePaint, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (border, fg, muted_fg, primary) = (
-            theme.border,
-            theme.foreground,
-            theme.muted_foreground,
-            theme.primary,
-        );
+        let (border, fg, primary) = (theme.border, theme.foreground, theme.primary);
         let width = self.lane_width();
         let playhead = paint.playhead_s;
         // Zoomed out, not every word fits: the first word of each line gets its place first,
@@ -3018,13 +3013,10 @@ impl DawView {
                     .h(px(LYRICS_H - 7.0))
                     .h_flex()
                     .text_xs()
-                    .text_color(if current {
-                        primary
-                    } else if w.line_start {
-                        fg
-                    } else {
-                        muted_fg
-                    })
+                    // One colour for every word: where the transcription starts a new line
+                    // is not something to see, it only decides which words stay when
+                    // zoomed out.
+                    .text_color(if current { primary } else { fg })
                     .child(w.text.clone())
             })
             .collect();
