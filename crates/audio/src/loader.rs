@@ -736,8 +736,8 @@ mod tests {
             match name {
                 "flac" => encode::write_flac(&path, &audio).unwrap(),
                 "wav" => encode::write_wav(&path, &audio).unwrap(),
-                "ogg" => encode::write_ogg(&path, &audio).unwrap(),
-                _ => encode::write_mp3(&path, &audio).unwrap(),
+                "ogg" => encode::write_ogg(&path, &audio, 192).unwrap(),
+                _ => encode::write_mp3(&path, &audio, 192).unwrap(),
             }
             for rate in [44100, 48000] {
                 let expect =

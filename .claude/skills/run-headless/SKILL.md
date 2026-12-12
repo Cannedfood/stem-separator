@@ -104,7 +104,7 @@ than clicking there:
 | `STEMSEP_OPEN_SETTINGS=1` | Start on the settings screen |
 | `STEMSEP_WIZARD=1` | Show the setup wizard even after setup was completed |
 | `STEMSEP_WIZARD=page=N` | Wizard on page N (0-based) |
-| `STEMSEP_WIZARD=all,start` | Wizard: choose "whole library now" and start the unattended run |
+| `STEMSEP_WIZARD=all,start` | Wizard: choose "whole library now" and press Start (the library opens and queues the rest) |
 
 ## How it works, and when it does not
 

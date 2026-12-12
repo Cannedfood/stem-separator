@@ -1628,6 +1628,7 @@ impl DawView {
                 1.0
             },
             format: self.export_format(),
+            kbps: self.backend.settings.borrow().separation.stem_kbps,
             // Filled in once the user has said where to.
             target: Target::Separate(Vec::new()),
         };
@@ -1878,12 +1879,10 @@ impl DawView {
                         })
                     })),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(muted_fg)
-                    .child(format!("{} Stereo, 16 bit.", format.note())),
-            );
+            .child(div().text_xs().text_color(muted_fg).child(format!(
+                "{} Stereo, 16 bit.",
+                format.note(self.backend.settings.borrow().separation.stem_kbps)
+            )));
 
         // ---- what of the song: only asked when there is something to ask ----
         let option =
@@ -2212,6 +2211,7 @@ impl DawView {
         let analyse = self.backend.settings.borrow().analysis.auto;
         let format =
             StemFormat::from_setting(&self.backend.settings.borrow().separation.stem_format);
+        let kbps = self.backend.settings.borrow().separation.stem_kbps;
         let note = |text: String| div().pl_2().text_xs().text_color(muted_fg).child(text);
         div()
             .v_flex()
@@ -2282,37 +2282,24 @@ impl DawView {
                             .into(),
                     )),
             )
-            .child(
-                div()
-                    .v_flex()
-                    .gap_1()
-                    .child(
-                        div()
-                            .h_flex()
-                            .gap_2()
-                            .child(div().text_sm().mr_1().child("Store stems as"))
-                            .children(StemFormat::ALL.into_iter().enumerate().map(|(i, f)| {
-                                let b = Button::new(("split-format", i)).small().label(f.label());
-                                (if f == format {
-                                    filled(b.primary(), true, cx)
-                                } else {
-                                    b
-                                })
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.backend.settings.borrow_mut().separation.stem_format =
-                                            f.id().to_string();
-                                        this.backend.save_settings();
-                                        cx.notify();
-                                    },
-                                ))
-                            })),
-                    )
-                    .child(div().text_xs().text_color(muted_fg).child(format!(
-                        "{} Used for every song separated from now on.",
-                        format.note()
-                    ))),
-            )
+            .child(crate::wizard::stem_format_choice(
+                format,
+                kbps,
+                crate::wizard::stems_per_song(&self.model, format, kbps),
+                cx,
+                |this, format| {
+                    this.backend.settings.borrow_mut().separation.stem_format =
+                        format.id().to_string();
+                    this.backend.save_settings();
+                },
+                |this, kbps| {
+                    this.backend.settings.borrow_mut().separation.stem_kbps = kbps;
+                    this.backend.save_settings();
+                },
+            ))
+            .child(note(
+                "The format and the bit rate are used for every song separated from now on.".into(),
+            ))
     }
 
     /// Separates the open song with `model`, switching the view to that model first.
@@ -2600,7 +2587,7 @@ impl DawView {
             .child(div().text_xs().text_color(muted_fg).child(format!(
                 "{} Used for every song separated from now on; stems that exist stay as they \
                  are until the song is separated again.",
-                format.note()
+                format.note(self.backend.settings.borrow().separation.stem_kbps)
             )));
 
         // ---- analysis ----

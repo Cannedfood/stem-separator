@@ -1,31 +1,43 @@
-//! Setup wizard. Two strictly separated phases: every question is asked up-front
-//! (folders, storage, models, processing, summary); after "Start" the run is unattended.
+//! Setup wizard: every question is asked up-front (folders, storage, models, processing,
+//! summary). "Start" saves the answers and opens the library; what is left to do (the scan,
+//! the models, the separation of the library) are tasks of the queue there.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::progress::Progress;
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use stem_audio::encode::StemFormat;
-use stem_core::jobs::format_eta;
+use stem_audio::encode::{BIT_RATES, StemFormat, bit_rate};
 use stem_core::settings::{LibraryFolder, STEMS_FOLDER, default_models_dir, free_space};
 use stem_core::{Settings, scanner};
-use stem_separation::models::{ANALYSIS_MODELS, ModelManifest, all_models, is_url};
-use stem_separation::setup::{self, Analyzer, RunState, SetupPlan, SetupRun, StepStatus};
+use stem_separation::models::{ANALYSIS_MODELS, CATALOG, ModelManifest, all_models, is_url};
 
-pub struct SetupFinished;
+/// The settings are saved. What the answers leave to do is for the queue of the library
+/// that opens now.
+pub struct SetupFinished {
+    /// The models to download now.
+    pub models: Vec<String>,
+    /// Separate every song of the library once it is scanned.
+    pub separate_library: bool,
+}
 
 const PAGES: [&str; 5] = ["Library", "Storage", "Models", "Processing", "Summary"];
-/// Rough size of the stems of one song (four FLAC files), for the disk-space estimate.
-/// Stems of one song as FLAC; other formats are scaled from this.
-const STEMS_PER_SONG: u64 = 70_000_000;
+/// Rough size of one stem of a song as FLAC, for the disk-space estimate; other formats
+/// are scaled from this.
+const BYTES_PER_STEM: u64 = 17_500_000;
+
+/// Roughly what the stems of one song take: as many as `model` makes, in `format`.
+pub(crate) fn stems_per_song(model: &str, format: StemFormat, kbps: u32) -> u64 {
+    let tracks = CATALOG
+        .iter()
+        .find(|m| m.name == model)
+        .map_or(4, |m| u64::from(m.tracks));
+    ((BYTES_PER_STEM * tracks) as f64 * format.relative_size(kbps)) as u64
+}
 
 pub struct Wizard {
     settings_path: PathBuf,
@@ -41,7 +53,8 @@ pub struct Wizard {
     models_now: BTreeSet<String>,
     source: Entity<InputState>,
     separate_library: bool,
-    run: Option<Arc<SetupRun>>,
+    /// Why the settings could not be saved, if "Start" failed.
+    error: Option<String>,
 }
 
 impl EventEmitter<SetupFinished> for Wizard {}
@@ -91,13 +104,19 @@ pub(crate) const DEVICES: [(&str, &str, &str); 3] = [
     ),
 ];
 
-/// Buttons to choose the format stems are stored in, with a note about the chosen one.
+/// Buttons to choose the format stems are stored in and, for a lossy one, its bit rate,
+/// with a note about the chosen one and roughly what a song takes in it (`per_song`,
+/// bytes).
 pub(crate) fn stem_format_choice<V: 'static>(
     current: StemFormat,
+    kbps: u32,
+    per_song: u64,
     cx: &mut Context<V>,
     set: impl Fn(&mut V, StemFormat) + Copy + 'static,
+    set_kbps: impl Fn(&mut V, u32) + Copy + 'static,
 ) -> Div {
     let muted_fg = cx.theme().muted_foreground;
+    let kbps = bit_rate(kbps);
     div()
         .v_flex()
         .gap_1()
@@ -118,7 +137,32 @@ pub(crate) fn stem_format_choice<V: 'static>(
                     ))
                 })),
         )
-        .child(div().text_xs().text_color(muted_fg).child(current.note()))
+        .when(current.is_lossy(), |d| {
+            d.child(
+                div()
+                    .h_flex()
+                    .gap_2()
+                    .pt_1()
+                    .child(div().text_sm().mr_1().child("Bit rate"))
+                    .children(BIT_RATES.into_iter().enumerate().map(|(i, rate)| {
+                        let b = Button::new(("stem-kbps", i))
+                            .small()
+                            .label(rate.to_string());
+                        (if rate == kbps { b.primary() } else { b }).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                set_kbps(this, rate);
+                                cx.notify();
+                            },
+                        ))
+                    }))
+                    .child(div().text_xs().text_color(muted_fg).child("kbit/s")),
+            )
+        })
+        .child(div().text_xs().text_color(muted_fg).child(format!(
+            "{} Roughly {} per song.",
+            current.note(kbps),
+            format_size(per_song)
+        )))
 }
 
 /// The `DEVICES` entry a stored setting stands for; unknown values mean automatic.
@@ -142,6 +186,11 @@ impl Wizard {
                 .default_value(source_text)
         });
         cx.observe(&source, |_, _, cx| cx.notify()).detach();
+        // A first setup starts from the model with the most tracks.
+        let mut base = base;
+        if !base.setup_completed {
+            base.separation.default_model = "htdemucs_6s".into();
+        }
         let mut models_now = BTreeSet::new();
         models_now.insert(base.separation.default_model.clone());
         // The analysis runs by default, and its model is small.
@@ -166,7 +215,7 @@ impl Wizard {
             models_now,
             source,
             separate_library: false,
-            run: None,
+            error: None,
             page: 0,
             base,
         };
@@ -183,7 +232,7 @@ impl Wizard {
                     _ if part == "all" => this.separate_library = true,
                     _ if part == "start" => {
                         this.page = PAGES.len() - 1;
-                        this.start(window, cx);
+                        cx.defer_in(window, |this, _, cx| this.start(cx));
                     }
                     _ => {}
                 }
@@ -310,9 +359,11 @@ impl Wizard {
         StemFormat::from_setting(&self.base.separation.stem_format)
     }
 
-    /// Roughly what the stems of one song take in the chosen format.
+    /// Roughly what the stems of one song take with the default model, in the chosen
+    /// format.
     fn stems_per_song(&self) -> u64 {
-        (STEMS_PER_SONG as f64 * self.stem_format().relative_size()) as u64
+        let s = &self.base.separation;
+        stems_per_song(&s.default_model, self.stem_format(), s.stem_kbps)
     }
 
     /// Roughly what the stems of all songs take, if the library is separated now.
@@ -405,7 +456,8 @@ impl Wizard {
         out
     }
 
-    fn plan(&self, cx: &App) -> SetupPlan {
+    /// The settings as the answers make them.
+    fn settings(&self, cx: &App) -> Settings {
         let mut settings = self.base.clone();
         settings.library_folders = self.library_folders();
         settings.models_dir = self.models_dir.clone();
@@ -416,46 +468,27 @@ impl Wizard {
         } else {
             "on_demand".into()
         };
-        SetupPlan {
-            settings,
-            settings_path: self.settings_path.clone(),
-            models_now: self.models_now.iter().cloned().collect(),
-            separate_library: self.separate_library,
-            // Songs separated during setup are analysed there too, unless analysis is off.
-            analyze: (self.separate_library && self.base.analysis.auto).then(|| {
-                Analyzer(Arc::new(|store, settings, track_id, job| {
-                    stem_analysis::analyze_track(
-                        store,
-                        settings,
-                        track_id,
-                        stem_analysis::Overwrite::NONE,
-                        job,
-                    )
-                    .map(|report| report.warnings)
-                }))
-            }),
-        }
+        settings.setup_completed = true;
+        settings
     }
 
-    fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.problems(cx).is_empty() || self.run.is_some() {
+    /// "Start": saves the settings and hands over to the library.
+    #[profiling::function]
+    fn start(&mut self, cx: &mut Context<Self>) {
+        if !self.problems(cx).is_empty() {
             return;
         }
-        let run = setup::start(self.plan(cx));
-        self.run = Some(run.clone());
-        // Repaint while the run is going; it needs nothing else from the UI.
-        cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(120))
-                    .await;
-                let running = run.state() == RunState::Running;
-                if this.update(cx, |_, cx| cx.notify()).is_err() || !running {
-                    break;
-                }
-            }
-        })
-        .detach();
+        let settings = self.settings(cx);
+        let saved = std::fs::create_dir_all(settings.models_dir())
+            .map_err(anyhow::Error::from)
+            .and_then(|()| settings.save(&self.settings_path));
+        match saved {
+            Ok(()) => cx.emit(SetupFinished {
+                models: self.models_now.iter().cloned().collect(),
+                separate_library: self.separate_library,
+            }),
+            Err(e) => self.error = Some(format!("{e:#}")),
+        }
         cx.notify();
     }
 
@@ -696,10 +729,6 @@ impl Wizard {
                                 ))
                             }),
                     )
-                    .child(div().text_xs().text_color(muted_fg).child(format!(
-                        "Roughly {} per song.",
-                        format_size(self.stems_per_song())
-                    ))),
             )
             .child(self.path_row(
                 "change-models",
@@ -730,10 +759,13 @@ impl Wizard {
             })
             .child(stem_format_choice(
                 self.stem_format(),
+                self.base.separation.stem_kbps,
+                self.stems_per_song(),
                 cx,
                 |this, format| {
                     this.base.separation.stem_format = format.id().to_string();
                 },
+                |this, kbps| this.base.separation.stem_kbps = kbps,
             ))
     }
 
@@ -803,7 +835,7 @@ impl Wizard {
             .gap_4()
             .child(Self::heading(
                 "Which separation models should be installed now?",
-                "Ticked models are installed during setup. The others are fetched the first time you use them.",
+                "Ticked models are downloaded when the library opens. The others are fetched the first time you use them.",
                 cx,
             ))
             .child(div().v_flex().rounded_md().border_1().border_color(border).children(rows))
@@ -896,7 +928,7 @@ impl Wizard {
                 false,
                 !self.separate_library,
                 "When I open a song",
-                "Nothing is separated during setup. Each song is separated the first time you ask for it.".into(),
+                "Nothing is separated now. Each song is separated when you ask for it.".into(),
                 cx,
             ))
             .child(option(
@@ -905,8 +937,8 @@ impl Wizard {
                 self.separate_library,
                 "The whole library now",
                 format!(
-                    "Setup separates all {songs} songs{} before it finishes. Needs about {} for stems and can take a long time.",
-                    if self.base.analysis.auto { " and analyses them" } else { "" },
+                    "All {songs} songs are put into the queue and separated{} one after another while you use the app; the queue shows them and can cancel them. Needs about {} for stems and can take a long time.",
+                    if self.base.analysis.auto { " and analysed" } else { "" },
                     format_size(songs as u64 * self.stems_per_song())
                 ),
                 cx,
@@ -932,8 +964,7 @@ impl Wizard {
                             }))
                             .child(div().text_xs().text_color(muted_fg).child(
                                 "Detects tempo and bars, key, chords and sections, a few seconds per song. \
-                                 During setup for songs separated now, otherwise when a song is first opened; \
-                                 it can also be started by hand for each song.",
+                                 It follows each separation, and can also be started by hand for each song.",
                             )),
                     ),
             )
@@ -975,7 +1006,15 @@ impl Wizard {
             ),
             (
                 "Stem format".to_string(),
-                self.stem_format().label().to_string(),
+                if self.stem_format().is_lossy() {
+                    format!(
+                        "{}, {} kbit/s",
+                        self.stem_format().label(),
+                        bit_rate(self.base.separation.stem_kbps)
+                    )
+                } else {
+                    self.stem_format().label().to_string()
+                },
             ),
             (
                 "Models now".to_string(),
@@ -993,7 +1032,7 @@ impl Wizard {
                 "Separation".to_string(),
                 if self.separate_library {
                     format!(
-                        "All {} songs during setup (about {} of stems){}",
+                        "All {} songs, in the queue (about {} of stems){}",
                         self.song_count(),
                         format_size(self.stems_bytes()),
                         if self.base.analysis.auto {
@@ -1020,7 +1059,7 @@ impl Wizard {
         div()
             .v_flex()
             .gap_4()
-            .child(Self::heading("Ready to set up", "After you press Start, setup runs to the end on its own. Files that cannot be read are skipped and listed at the end.", cx))
+            .child(Self::heading("Ready to set up", "Start saves this and opens the library. What is left to do runs there, as tasks of the queue.", cx))
             .child(div().v_flex().rounded_md().border_1().border_color(border).children(lines.into_iter().map(|(k, v)| {
                 div()
                     .h_flex()
@@ -1033,168 +1072,12 @@ impl Wizard {
                     .child(div().flex_1().min_w_0().text_sm().child(v))
             })))
             .children(problems.into_iter().map(|p| div().text_sm().text_color(danger).child(p)))
-    }
-
-    // ---- run screen -----------------------------------------------------------------------
-
-    #[profiling::function]
-    fn render_run(&self, run: &Arc<SetupRun>, cx: &mut Context<Self>) -> Div {
-        let theme = cx.theme();
-        let (border, muted_fg, primary, warning, success) = (
-            theme.border,
-            theme.muted_foreground,
-            theme.primary,
-            theme.warning,
-            theme.success,
-        );
-        let state = run.state();
-        let steps = run.steps.lock();
-        let mut warnings: Vec<String> = Vec::new();
-        let mut finished_steps = 0.0f32;
-        let rows: Vec<_> = steps
-            .iter()
-            .map(|step| {
-                warnings.extend(step.warnings.iter().cloned());
-                let job = step.job.snapshot();
-                let item = step.item.as_ref().map(|i| i.snapshot());
-                let (mark, color) = match step.status {
-                    StepStatus::Pending => ("○", muted_fg),
-                    StepStatus::Running => ("●", primary),
-                    StepStatus::Done => ("✓", success),
-                    StepStatus::DoneWithWarnings => ("!", warning),
-                    StepStatus::Skipped => ("–", muted_fg),
-                };
-                let running = step.status == StepStatus::Running;
-                // Progress of the step: its own fraction, refined by the current item.
-                let mut fraction = job.fraction();
-                if let (Some(i), true) = (&item, job.total > 0) {
-                    fraction = Some(
-                        ((job.done as f32 + i.fraction().unwrap_or(0.0)) / job.total as f32)
-                            .min(1.0),
-                    );
-                } else if let (Some(i), None) = (&item, fraction) {
-                    fraction = i.fraction();
-                }
-                match step.status {
-                    StepStatus::Running => finished_steps += fraction.unwrap_or(0.0),
-                    StepStatus::Pending => {}
-                    _ => finished_steps += 1.0,
-                }
-                let mut detail = match step.status {
-                    StepStatus::Pending => "Waiting".to_string(),
-                    StepStatus::Skipped => "Nothing to do".to_string(),
-                    _ => job.message.clone(),
-                };
-                if running {
-                    if let Some(i) = &item
-                        && !i.message.is_empty()
-                    {
-                        detail = format!("{detail} — {}", i.message);
-                    }
-                    if let Some(eta) = job.eta {
-                        detail = format!("{detail} · about {} left", format_eta(eta));
-                    } else if let Some(eta) = item.as_ref().and_then(|i| i.eta) {
-                        detail = format!("{detail} · about {} left for this one", format_eta(eta));
-                    }
-                }
-                if step.status == StepStatus::DoneWithWarnings {
-                    detail = format!("{detail} · {} skipped", step.warnings.len());
-                }
+            .children(self.error.as_ref().map(|e| {
                 div()
-                    .v_flex()
-                    .gap_1p5()
-                    .px_3()
-                    .py_2p5()
-                    .border_b_1()
-                    .border_color(border)
-                    .child(
-                        div()
-                            .h_flex()
-                            .gap_3()
-                            .child(div().w(px(16.0)).text_color(color).child(mark))
-                            .child(
-                                div()
-                                    .w(px(220.0))
-                                    .flex_shrink_0()
-                                    .text_sm()
-                                    .child(step.title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(muted_fg)
-                                    .child(detail),
-                            )
-                            .children((running && fraction.is_some()).then(|| {
-                                div()
-                                    .text_xs()
-                                    .text_color(muted_fg)
-                                    .child(format!("{:.0}%", fraction.unwrap_or(0.0) * 100.0))
-                            })),
-                    )
-                    .children(running.then(|| {
-                        let bar = Progress::new(SharedString::from(step.title.clone()));
-                        match fraction {
-                            Some(f) => bar.value(f * 100.0),
-                            None => bar.loading(true),
-                        }
-                    }))
-            })
-            .collect();
-        let total = steps.len() as f32;
-        drop(steps);
-
-        let (title, text) = match state {
-            RunState::Running => (
-                "Setting up…",
-                "This runs on its own. You do not need to stay here.",
-            ),
-            RunState::Finished if warnings.is_empty() => {
-                ("Setup complete", "Everything went through.")
-            }
-            RunState::Finished => (
-                "Setup complete, with warnings",
-                "Setup finished; the items below were skipped.",
-            ),
-            RunState::Cancelled => (
-                "Setup cancelled",
-                "Nothing was lost: finished downloads and scanned songs are kept.",
-            ),
-        };
-        let mut page = div().v_flex().gap_4().child(Self::heading(title, text, cx));
-        if state == RunState::Running {
-            page = page
-                .child(Progress::new("overall").value((finished_steps / total * 100.0).min(100.0)));
-        }
-        page = page.child(
-            div()
-                .v_flex()
-                .rounded_md()
-                .border_1()
-                .border_color(border)
-                .children(rows),
-        );
-        if !warnings.is_empty() {
-            page = page.child(
-                div()
-                    .id("warnings")
-                    .v_flex()
-                    .gap_1()
-                    .max_h(px(180.0))
-                    .overflow_y_scroll()
-                    .p_3()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(border)
-                    .text_xs()
-                    .text_color(muted_fg)
-                    .children(warnings.into_iter().map(|w| div().child(w))),
-            );
-        }
-        page
+                    .text_sm()
+                    .text_color(danger)
+                    .child(format!("Could not save the settings: {e}"))
+            }))
     }
 }
 
@@ -1210,81 +1093,54 @@ impl Render for Wizard {
             theme.primary,
         );
 
-        let (body, footer) =
-            if let Some(run) = self.run.clone() {
-                let state = run.state();
-                let footer = div().h_flex().gap_2().justify_end().child(match state {
-                    RunState::Running => Button::new("cancel").label("Cancel").on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            if let Some(run) = &this.run {
-                                run.cancel();
-                            }
-                            cx.notify();
-                        }),
-                    ),
-                    RunState::Finished => Button::new("open")
-                        .primary()
-                        .label("Open library")
-                        .on_click(cx.listener(|_, _, _, cx| {
-                            cx.emit(SetupFinished);
-                        })),
-                    RunState::Cancelled => Button::new("back-to-options")
-                        .label("Back to options")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.run = None;
-                            this.page = PAGES.len() - 1;
-                            cx.notify();
-                        })),
-                });
-                (self.render_run(&run, cx), footer)
+        let body = match self.page {
+            0 => self.page_library(cx),
+            1 => self.page_storage(cx),
+            2 => self.page_models(cx),
+            3 => self.page_processing(cx),
+            _ => self.page_summary(cx),
+        };
+        let last = self.page == PAGES.len() - 1;
+        let blocked = last && !self.problems(cx).is_empty();
+        let footer = div()
+            .h_flex()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .h_flex()
+                    .gap_3()
+                    .children(PAGES.iter().enumerate().map(|(i, name)| {
+                        div()
+                            .text_xs()
+                            .text_color(if i == self.page { primary } else { muted_fg })
+                            .child(format!("{}  {name}", i + 1))
+                    })),
+            )
+            .child(
+                Button::new("back")
+                    .label("Back")
+                    .disabled(self.page == 0)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.page = this.page.saturating_sub(1);
+                        cx.notify();
+                    })),
+            )
+            .child(if last {
+                Button::new("start")
+                    .primary()
+                    .label("Start")
+                    .disabled(blocked)
+                    .on_click(cx.listener(|this, _, _, cx| this.start(cx)))
             } else {
-                let body = match self.page {
-                    0 => self.page_library(cx),
-                    1 => self.page_storage(cx),
-                    2 => self.page_models(cx),
-                    3 => self.page_processing(cx),
-                    _ => self.page_summary(cx),
-                };
-                let last = self.page == PAGES.len() - 1;
-                let blocked = last && !self.problems(cx).is_empty();
-                let footer =
-                    div()
-                        .h_flex()
-                        .gap_2()
-                        .child(div().flex_1().h_flex().gap_3().children(
-                            PAGES.iter().enumerate().map(|(i, name)| {
-                                div()
-                                    .text_xs()
-                                    .text_color(if i == self.page { primary } else { muted_fg })
-                                    .child(format!("{}  {name}", i + 1))
-                            }),
-                        ))
-                        .child(
-                            Button::new("back")
-                                .label("Back")
-                                .disabled(self.page == 0)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.page = this.page.saturating_sub(1);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(if last {
-                            Button::new("start")
-                                .primary()
-                                .label("Start")
-                                .disabled(blocked)
-                                .on_click(cx.listener(|this, _, window, cx| this.start(window, cx)))
-                        } else {
-                            Button::new("next")
-                                .primary()
-                                .label("Next")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.page += 1;
-                                    cx.notify();
-                                }))
-                        });
-                (body, footer)
-            };
+                Button::new("next")
+                    .primary()
+                    .label("Next")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.page += 1;
+                        cx.notify();
+                    }))
+            });
 
         div()
             .flex_1()

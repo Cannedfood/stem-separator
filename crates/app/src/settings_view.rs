@@ -19,7 +19,9 @@ use stem_separation::models::{ANALYSIS_MODELS, CATALOG, CatalogEntry, ModelManif
 
 use crate::actions::{ActionId, Step, tip};
 use crate::backend::{Backend, ModelState, model_state};
-use crate::wizard::{DEVICES, can_create_in, device_choice, format_size, stem_format_choice};
+use crate::wizard::{
+    DEVICES, can_create_in, device_choice, format_size, stem_format_choice, stems_per_song,
+};
 
 /// The sections of the screen, in order; also the entries of the table of contents.
 const SECTIONS: [&str; 8] = [
@@ -68,6 +70,7 @@ pub struct SettingsView {
     default_model: String,
     device: String,
     stem_format: StemFormat,
+    stem_kbps: u32,
     /// What "Delete app data" would delete; nothing is ticked at first.
     delete: AppData,
     /// The delete button was clicked once: the next click deletes.
@@ -139,6 +142,7 @@ impl SettingsView {
             default_model: settings.separation.default_model.clone(),
             device: device_choice(&settings.separation.device).0.to_string(),
             stem_format: StemFormat::from_setting(&settings.separation.stem_format),
+            stem_kbps: settings.separation.stem_kbps,
             auto_analysis: settings.analysis.auto,
             clear_done_after: settings.queue.clear_done_after_s,
             arrow_step: Step::from_key(&settings.arrow_step),
@@ -204,6 +208,7 @@ impl SettingsView {
         if StemFormat::from_setting(&s.separation.stem_format) != self.stem_format {
             s.separation.stem_format = self.stem_format.id().to_string();
         }
+        s.separation.stem_kbps = self.stem_kbps;
         let source = self.source_text(cx);
         s.separation.models_base_url = (!source.is_empty()).then_some(source);
         s
@@ -936,9 +941,14 @@ impl Render for SettingsView {
                         "List of songs and covers: {} (a cache; if it is deleted, the next scan of the library folders makes it again)",
                         self.original.db_path().parent().unwrap_or(Path::new("")).display()
                     )))
-                    .child(stem_format_choice(self.stem_format, cx, |this, format| {
-                        this.stem_format = format;
-                    }))
+                    .child(stem_format_choice(
+                        self.stem_format,
+                        self.stem_kbps,
+                        stems_per_song(&self.default_model, self.stem_format, self.stem_kbps),
+                        cx,
+                        |this, format| this.stem_format = format,
+                        |this, kbps| this.stem_kbps = kbps,
+                    ))
                     .child(div().text_xs().text_color(muted_fg).child(
                         "Used for stems made from now on. Existing stems stay as they are until a song is separated again.",
                     ))

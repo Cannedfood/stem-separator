@@ -159,7 +159,7 @@ pub struct CatalogEntry {
 pub const CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
         name: "htdemucs",
-        description: "Drums, bass, vocals, other. Fast; the default.",
+        description: "Drums, bass, vocals, other. Fast.",
         approx_size: 175_000_000,
         tracks: 4,
         focus: "Speed",
@@ -173,7 +173,7 @@ pub const CATALOG: &[CatalogEntry] = &[
     },
     CatalogEntry {
         name: "htdemucs_6s",
-        description: "Adds guitar and piano stems (piano quality is limited).",
+        description: "Adds guitar and piano stems (piano quality is limited). The default.",
         approx_size: 115_000_000,
         tracks: 6,
         focus: "",

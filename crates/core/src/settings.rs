@@ -188,6 +188,8 @@ pub struct SeparationSettings {
     pub models_base_url: Option<String>,
     /// flac | wav | ogg | mp3: the file format new stems are written in.
     pub stem_format: String,
+    /// The bit rate of stems in a lossy format (ogg, mp3), in kbit/s.
+    pub stem_kbps: u32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -261,11 +263,12 @@ impl Default for Settings {
 impl Default for SeparationSettings {
     fn default() -> Self {
         Self {
-            default_model: "htdemucs".into(),
+            default_model: "htdemucs_6s".into(),
             device: "auto".into(),
             download_models: "on_demand".into(),
             models_base_url: Some(DEFAULT_MODELS_URL.into()),
             stem_format: "flac".into(),
+            stem_kbps: 192,
         }
     }
 }
@@ -408,7 +411,7 @@ mod tests {
         let partial = Settings::load(&path).unwrap();
         assert_eq!(partial.library_paths(), vec![PathBuf::from("/music")]);
         assert_eq!(partial.models_dir(), default_models_dir());
-        assert_eq!(partial.separation.default_model, "htdemucs");
+        assert_eq!(partial.separation.default_model, "htdemucs_6s");
         assert_eq!(partial.audio.metronome_db, Some(DEFAULT_METRONOME_DB));
         assert_eq!(partial.audio.count_in_bars, 1);
         // Numbers out of range in the file are brought into it.

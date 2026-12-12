@@ -49,6 +49,8 @@ pub struct Export {
     pub speed: f64,
     pub pitch: f64,
     pub format: StemFormat,
+    /// The bit rate of a lossy format, in kbit/s.
+    pub kbps: u32,
     pub target: Target,
 }
 
@@ -117,7 +119,13 @@ pub fn export(export: &Export, progress: &mut dyn FnMut(f32) -> Result<()>) -> R
                     })?;
                 }
                 progress(from + 0.6 * share)?;
-                write(&files[i], rate, samples, export.format, &mut done)?;
+                write(
+                    &files[i],
+                    rate,
+                    samples,
+                    (export.format, export.kbps),
+                    &mut done,
+                )?;
             }
         }
     }
@@ -128,7 +136,7 @@ pub fn export(export: &Export, progress: &mut dyn FnMut(f32) -> Result<()>) -> R
             })?;
         }
         progress(0.9)?;
-        write(file, rate, mix, export.format, &mut done)?;
+        write(file, rate, mix, (export.format, export.kbps), &mut done)?;
     }
     progress(1.0)?;
     Ok(done)
@@ -139,14 +147,14 @@ fn write(
     path: &Path,
     rate: u32,
     samples: Vec<f32>,
-    format: StemFormat,
+    (format, kbps): (StemFormat, u32),
     done: &mut Exported,
 ) -> Result<()> {
     if samples.is_empty() {
         bail!("there is no audio in that part of the song");
     }
     done.clipped |= samples.iter().any(|s| s.abs() > 1.0);
-    write_stem(path, &AudioBuffer::new(rate, 2, samples), format)
+    write_stem(path, &AudioBuffer::new(rate, 2, samples), format, kbps)
         .with_context(|| format!("writing {}", path.display()))?;
     done.files.push(path.to_path_buf());
     Ok(())
@@ -348,6 +356,7 @@ mod tests {
             speed: 1.0,
             pitch: 1.0,
             format: StemFormat::Wav,
+            kbps: 192,
             target: Target::Mixdown(dir.file("mix.wav")),
         };
         run(&export);
@@ -387,6 +396,7 @@ mod tests {
             speed: 1.0,
             pitch: 1.0,
             format: StemFormat::Wav,
+            kbps: 192,
             target: Target::Separate(separate_files(&dir, &stems, StemFormat::Wav)),
         };
         let separate = run(&export);
@@ -434,6 +444,7 @@ mod tests {
             speed: 1.0,
             pitch: 1.0,
             format: StemFormat::Wav,
+            kbps: 192,
             target: Target::Mixdown(dir.file("part.wav")),
         };
         let mix = read(&run(&export).files[0]);
@@ -456,6 +467,7 @@ mod tests {
             speed: 1.0,
             pitch: 1.0,
             format: StemFormat::Wav,
+            kbps: 192,
             target: Target::Mixdown(dir.file("past.wav")),
         };
         let mix = read(&run(&export).files[0]);
@@ -486,6 +498,7 @@ mod tests {
             speed: 1.0,
             pitch: 1.0,
             format: StemFormat::Wav,
+            kbps: 192,
             target: Target::Mixdown(dir.file("mix.wav")),
         };
         let mix = read(&run(&export).files[0]);
@@ -511,6 +524,7 @@ mod tests {
             speed: 0.5,
             pitch: 2f64.powf(2.0 / 12.0),
             format: StemFormat::Wav,
+            kbps: 192,
             target: Target::Mixdown(dir.file("slow.wav")),
         };
         let mix = read(&run(&export).files[0]);
@@ -540,6 +554,7 @@ mod tests {
                 speed: 1.0,
                 pitch: 1.0,
                 format,
+                kbps: 192,
                 target: Target::Mixdown(file.clone()),
             };
             run(&export);
@@ -565,6 +580,7 @@ mod tests {
             speed: 1.0,
             pitch: 1.0,
             format: StemFormat::Wav,
+            kbps: 192,
             target: Target::Mixdown(dir.file("loud.wav")),
         };
         assert!(run(&export).clipped);
@@ -580,6 +596,7 @@ mod tests {
             speed: 1.0,
             pitch: 1.0,
             format: StemFormat::Wav,
+            kbps: 192,
             target: Target::Mixdown(dir.file("never.wav")),
         };
         let stopped = super::export(&export, &mut |_| Err(anyhow!("cancelled")));

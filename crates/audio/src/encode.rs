@@ -15,6 +15,18 @@ pub enum StemFormat {
     Ogg,
 }
 
+/// The bit rates the lossy formats are offered in, in kbit/s for a stereo file.
+pub const BIT_RATES: [u32; 6] = [96, 128, 160, 192, 256, 320];
+pub const DEFAULT_BIT_RATE: u32 = 192;
+
+/// The offered bit rate nearest to `kbps`, for a setting that names another.
+pub fn bit_rate(kbps: u32) -> u32 {
+    BIT_RATES
+        .into_iter()
+        .min_by_key(|rate| rate.abs_diff(kbps))
+        .unwrap_or(DEFAULT_BIT_RATE)
+}
+
 impl StemFormat {
     /// In the order they are offered.
     pub const ALL: [Self; 4] = [Self::Flac, Self::Wav, Self::Ogg, Self::Mp3];
@@ -47,35 +59,47 @@ impl StemFormat {
         }
     }
 
-    pub fn note(self) -> &'static str {
+    /// Whether the format has a bit rate to choose.
+    pub fn is_lossy(self) -> bool {
+        matches!(self, Self::Mp3 | Self::Ogg)
+    }
+
+    /// What the format is like, with `kbps` as the bit rate of the lossy ones.
+    pub fn note(self, kbps: u32) -> String {
+        let kbps = bit_rate(kbps);
         match self {
-            Self::Flac => "Lossless, about half the size of WAV. Opens in every audio program.",
-            Self::Wav => "Lossless and uncompressed: the largest files, readable by anything.",
-            Self::Mp3 => "Lossy, about 190 kbit/s: small files that play everywhere.",
-            Self::Ogg => {
-                "Lossy, about 190 kbit/s: small files, better quality than MP3 at that size."
+            Self::Flac => {
+                "Lossless, about half the size of WAV. Opens in every audio program.".into()
             }
+            Self::Wav => {
+                "Lossless and uncompressed: the largest files, readable by anything.".into()
+            }
+            Self::Mp3 => format!("Lossy, {kbps} kbit/s: small files that play everywhere."),
+            Self::Ogg => format!(
+                "Lossy, about {kbps} kbit/s: small files, better quality than MP3 at that size."
+            ),
         }
     }
 
     /// Size on disk compared to FLAC, as a rough factor for estimates.
-    pub fn relative_size(self) -> f64 {
+    pub fn relative_size(self, kbps: u32) -> f64 {
         match self {
             Self::Flac => 1.0,
             Self::Wav => 2.0,
-            Self::Mp3 | Self::Ogg => 0.25,
+            // A FLAC stem is somewhere around 770 kbit/s.
+            Self::Mp3 | Self::Ogg => f64::from(bit_rate(kbps)) / 768.0,
         }
     }
 }
 
-/// Writes `audio` to `path` in the given format.
+/// Writes `audio` to `path` in the given format; `kbps` is the bit rate of a lossy one.
 #[profiling::function]
-pub fn write_stem(path: &Path, audio: &AudioBuffer, format: StemFormat) -> Result<()> {
+pub fn write_stem(path: &Path, audio: &AudioBuffer, format: StemFormat, kbps: u32) -> Result<()> {
     match format {
         StemFormat::Flac => write_flac(path, audio),
         StemFormat::Wav => write_wav(path, audio),
-        StemFormat::Mp3 => write_mp3(path, audio),
-        StemFormat::Ogg => write_ogg(path, audio),
+        StemFormat::Mp3 => write_mp3(path, audio, kbps),
+        StemFormat::Ogg => write_ogg(path, audio, kbps),
     }
 }
 
@@ -118,14 +142,23 @@ pub fn write_wav(path: &Path, audio: &AudioBuffer) -> Result<()> {
     save(path, &out)
 }
 
-/// Writes an MP3 file with LAME: variable bit rate, quality 2 (about 190 kbit/s for stereo).
+/// Writes an MP3 file with LAME at a constant bit rate: the offered one nearest to `kbps`.
 ///
 /// The file starts with a LAME tag that states the encoder delay and padding, so a decoder
 /// that honours it (symphonia does) returns exactly the frames that went in, and the stems
 /// stay aligned with each other and with the tempo map.
 #[profiling::function]
-pub fn write_mp3(path: &Path, audio: &AudioBuffer) -> Result<()> {
-    use mp3lame_encoder::{Builder, FlushGap, InterleavedPcm, MonoPcm, Quality, VbrMode};
+pub fn write_mp3(path: &Path, audio: &AudioBuffer, kbps: u32) -> Result<()> {
+    use mp3lame_encoder::{Bitrate, Builder, FlushGap, InterleavedPcm, MonoPcm, Quality, VbrMode};
+
+    let rate = match bit_rate(kbps) {
+        96 => Bitrate::Kbps96,
+        128 => Bitrate::Kbps128,
+        160 => Bitrate::Kbps160,
+        192 => Bitrate::Kbps192,
+        256 => Bitrate::Kbps256,
+        _ => Bitrate::Kbps320,
+    };
 
     if audio.channels > 2 {
         return Err(anyhow!("MP3 holds at most two channels"));
@@ -140,12 +173,14 @@ pub fn write_mp3(path: &Path, audio: &AudioBuffer) -> Result<()> {
     builder
         .set_sample_rate(audio.sample_rate)
         .map_err(err("sample rate"))?;
+    // LAME would lower the sample rate at a low bit rate: the stems keep the one they have.
     builder
-        .set_vbr_mode(VbrMode::Mtrh)
+        .set_output_sample_rate(std::num::NonZeroU32::new(audio.sample_rate))
+        .map_err(err("output sample rate"))?;
+    builder
+        .set_vbr_mode(VbrMode::Off)
         .map_err(err("vbr mode"))?;
-    builder
-        .set_vbr_quality(Quality::NearBest)
-        .map_err(err("vbr quality"))?;
+    builder.set_brate(rate).map_err(err("bit rate"))?;
     builder
         .set_quality(Quality::NearBest)
         .map_err(err("quality"))?;
@@ -186,9 +221,10 @@ pub fn write_mp3(path: &Path, audio: &AudioBuffer) -> Result<()> {
     save(path, &data)
 }
 
-/// Writes an Ogg Vorbis file at quality 6 (about 190 kbit/s for stereo).
+/// Writes an Ogg Vorbis file with a variable bit rate that aims at the offered one nearest
+/// to `kbps`.
 #[profiling::function]
-pub fn write_ogg(path: &Path, audio: &AudioBuffer) -> Result<()> {
+pub fn write_ogg(path: &Path, audio: &AudioBuffer, kbps: u32) -> Result<()> {
     use std::num::{NonZeroU8, NonZeroU32};
     use vorbis_rs::{VorbisBitrateManagementStrategy, VorbisEncoderBuilder};
 
@@ -200,8 +236,10 @@ pub fn write_ogg(path: &Path, audio: &AudioBuffer) -> Result<()> {
         .ok_or_else(|| anyhow!("ogg: unsupported channel count"))?;
     // A fixed serial number: the same audio always gives the same file.
     let mut builder = VorbisEncoderBuilder::new_with_serial(rate, channels, Vec::new(), 1);
-    builder.bitrate_management_strategy(VorbisBitrateManagementStrategy::QualityVbr {
-        target_quality: 0.6,
+    let target =
+        NonZeroU32::new(bit_rate(kbps) * 1000).ok_or_else(|| anyhow!("ogg: no bit rate"))?;
+    builder.bitrate_management_strategy(VorbisBitrateManagementStrategy::Vbr {
+        target_bitrate: target,
     });
     let mut encoder = builder.build().map_err(err)?;
     let mut planar = vec![Vec::with_capacity(4096); audio.channels];
@@ -303,10 +341,14 @@ mod tests {
     }
 
     fn roundtrip(format: StemFormat) -> (AudioBuffer, AudioBuffer, [usize; 2]) {
+        roundtrip_at(format, DEFAULT_BIT_RATE)
+    }
+
+    fn roundtrip_at(format: StemFormat, kbps: u32) -> (AudioBuffer, AudioBuffer, [usize; 2]) {
         let (audio, at) = clicks();
         let path =
             std::env::temp_dir().join(format!("stem-enc-{}.{}", std::process::id(), format.id()));
-        write_stem(&path, &audio, format).unwrap();
+        write_stem(&path, &audio, format, kbps).unwrap();
         let back = crate::decode::decode_file(&path).unwrap();
         std::fs::remove_file(&path).ok();
         assert_eq!((back.sample_rate, back.channels), (44100, 2));
@@ -331,16 +373,59 @@ mod tests {
     #[test]
     fn lossy_formats_keep_length_and_timing() {
         for format in [StemFormat::Mp3, StemFormat::Ogg] {
-            let (audio, back, at) = roundtrip(format);
-            assert_eq!(back.frames(), audio.frames(), "{format:?} length");
-            for click in at {
-                let found = onset(&back, click.saturating_sub(2000));
-                assert!(
-                    found.abs_diff(click) <= 2,
-                    "{format:?}: click at {click} came back at {found}"
-                );
+            for kbps in BIT_RATES {
+                let (audio, back, at) = roundtrip_at(format, kbps);
+                assert_eq!(back.frames(), audio.frames(), "{format:?} {kbps} length");
+                for click in at {
+                    let found = onset(&back, click.saturating_sub(2000));
+                    assert!(
+                        // A lossy codec smears a click over a few samples (pre-echo); a
+                        // delay of the codec would be hundreds.
+                        found.abs_diff(click) <= 8,
+                        "{format:?} {kbps}: click at {click} came back at {found}"
+                    );
+                }
             }
         }
+    }
+
+    /// A higher bit rate makes a larger file, in both lossy formats.
+    #[test]
+    fn bit_rate_sets_the_size() {
+        // Noise: something that cannot be stored in less than it is given.
+        let mut seed = 1u32;
+        let samples: Vec<f32> = (0..44100 * 2 * 4)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 8) as f32 / (1 << 24) as f32 - 0.5
+            })
+            .collect();
+        let audio = AudioBuffer::new(44100, 2, samples);
+        for format in [StemFormat::Mp3, StemFormat::Ogg] {
+            let size = |kbps| {
+                let path = std::env::temp_dir().join(format!(
+                    "stem-rate-{}-{kbps}.{}",
+                    std::process::id(),
+                    format.id()
+                ));
+                write_stem(&path, &audio, format, kbps).unwrap();
+                let size = std::fs::metadata(&path).unwrap().len();
+                std::fs::remove_file(&path).ok();
+                size
+            };
+            let (low, high) = (size(96), size(320));
+            assert!(
+                high > low * 2,
+                "{format:?}: {low} bytes at 96, {high} at 320"
+            );
+            // Four seconds at 96 kbit/s are 48 kB.
+            assert!(
+                (30_000..80_000).contains(&low),
+                "{format:?}: {low} bytes at 96"
+            );
+        }
+        assert_eq!(bit_rate(190), 192);
+        assert_eq!(bit_rate(1000), 320);
     }
 
     #[test]

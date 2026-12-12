@@ -90,7 +90,7 @@ pub fn separate_track(
             job.check_cancelled()?;
             let file = format!("{name}.{}", format.id());
             let path = tmp_dir.join(&file);
-            encode::write_stem(&path, stem, format)?;
+            encode::write_stem(&path, stem, format, settings.separation.stem_kbps)?;
             // Lets the waveform appear at once when the song is opened; optional.
             stem_audio::loader::cache_peaks(&path, stem).ok();
             rows.push((name.clone(), final_dir.join(file)));

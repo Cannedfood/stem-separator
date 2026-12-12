@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,6 +23,9 @@ pub struct Backend {
     pub audio_error: Option<String>,
     engine: Option<Engine>,
     library_watch: RefCell<Option<LibraryWatch>>,
+    /// Setup asked for the whole library to be separated: it is put into the queue once
+    /// the scan that finds its songs is through.
+    separate_after_scan: Cell<bool>,
 }
 
 /// What working through the whole library does to a song.
@@ -117,6 +120,7 @@ impl Backend {
             audio_error,
             engine,
             library_watch: RefCell::new(None),
+            separate_after_scan: Cell::new(false),
         })
     }
 
@@ -169,6 +173,21 @@ impl Backend {
             .set_library_folders(&self.settings.borrow().library_folders);
         self.scan_library();
         self.watch_library();
+    }
+
+    /// Has every song of the library separated once the scan that is running has found
+    /// them (setup, which opens the library before it was ever scanned).
+    pub fn separate_library_after_scan(&self) {
+        self.separate_after_scan.set(true);
+    }
+
+    /// Called regularly: does what waits for the scan, once no scan runs.
+    fn after_scan(&self) {
+        if self.separate_after_scan.get() && !self.jobs.find("scan").is_some_and(|j| j.is_active())
+        {
+            self.separate_after_scan.set(false);
+            self.work_through_library(BulkWork::Separate, None);
+        }
     }
 
     /// Starts watching the library folders as the settings have them now.
@@ -471,6 +490,7 @@ impl Backend {
     #[profiling::function]
     pub fn housekeeping(&self) {
         self.scan_if_library_changed();
+        self.after_scan();
         let seconds = self.settings.borrow().queue.clear_done_after_s;
         if seconds > 0 {
             self.jobs

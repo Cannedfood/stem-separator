@@ -386,11 +386,24 @@ impl Shell {
             }
             Ok(settings) => {
                 let wizard = cx.new(|cx| Wizard::new(path, settings, window, cx));
-                let sub =
-                    cx.subscribe_in(&wizard, window, |this, _, _: &SetupFinished, window, cx| {
+                let sub = cx.subscribe_in(
+                    &wizard,
+                    window,
+                    |this, _, done: &SetupFinished, window, cx| {
                         this.screen = Self::workspace(window, cx);
+                        // What setup left to do: tasks of the queue, like any other.
+                        if let Screen::Workspace(workspace) = &this.screen {
+                            let backend = &workspace.read(cx).backend;
+                            for model in &done.models {
+                                backend.download_model(model);
+                            }
+                            if done.separate_library {
+                                backend.separate_library_after_scan();
+                            }
+                        }
                         cx.notify();
-                    });
+                    },
+                );
                 Self {
                     screen: Screen::Wizard(wizard),
                     _subscription: Some(sub),
