@@ -8,6 +8,7 @@ mod library;
 mod queue_panel;
 mod search_bar;
 mod settings_view;
+mod shortcuts_view;
 mod storage_view;
 mod wizard;
 
@@ -25,6 +26,7 @@ use crate::library::{LibraryPanel, OpenStorage, OpenTrack};
 use crate::queue_panel::{QueueLeft, QueuePanel};
 use crate::search_bar::{SearchBar, SearchEvent};
 use crate::settings_view::{SettingsClosed, SettingsView};
+use crate::shortcuts_view::{ShortcutsClosed, ShortcutsView};
 use crate::storage_view::{StorageChanged, StorageView};
 use crate::wizard::{SetupFinished, Wizard};
 use gpui_kit::component::button::Button;
@@ -183,6 +185,11 @@ impl Workspace {
         });
     }
 
+    /// Gives the keyboard to the song view, where the shortcuts of the main screen work.
+    fn focus_song(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.daw.update(cx, |daw, cx| daw.focus(window, cx));
+    }
+
     fn sidebar_collapsed(&self) -> bool {
         self.backend.settings.borrow().sidebar_collapsed
     }
@@ -287,6 +294,8 @@ enum Screen {
     Workspace(Entity<Workspace>),
     /// Settings shown over a workspace that is kept for "Cancel".
     Settings(Entity<SettingsView>, Entity<Workspace>),
+    /// The shortcuts page, over the workspace it goes back to.
+    Shortcuts(Entity<ShortcutsView>, Entity<Workspace>),
     Failed(String),
 }
 
@@ -373,6 +382,7 @@ impl Shell {
         match (&self.screen, id) {
             (_, ActionId::Quit) => cx.quit(),
             (Screen::Workspace(_), ActionId::OpenSettings) => self.open_settings(window, cx),
+            (Screen::Workspace(_), ActionId::OpenShortcuts) => self.open_shortcuts(window, cx),
             (Screen::Workspace(workspace), _) => {
                 let workspace = workspace.clone();
                 workspace.update(cx, |workspace, cx| workspace.run_action(id, window, cx));
@@ -380,6 +390,10 @@ impl Shell {
                 cx.notify();
             }
             (Screen::Settings(view, _), _) => {
+                let view = view.clone();
+                view.update(cx, |view, cx| view.run_action(id, cx));
+            }
+            (Screen::Shortcuts(view, _), _) => {
                 let view = view.clone();
                 view.update(cx, |view, cx| view.run_action(id, cx));
             }
@@ -404,7 +418,10 @@ impl Shell {
                     return;
                 };
                 this.screen = match event {
-                    SettingsClosed::Cancelled => Screen::Workspace(workspace.clone()),
+                    SettingsClosed::Cancelled => {
+                        workspace.update(cx, |workspace, cx| workspace.focus_song(window, cx));
+                        Screen::Workspace(workspace.clone())
+                    }
                     // Rebuild everything from the saved settings: storage locations may have changed.
                     SettingsClosed::Saved => Self::workspace(window, cx),
                 };
@@ -412,6 +429,31 @@ impl Shell {
             },
         ));
         self.screen = Screen::Settings(view, workspace);
+        cx.notify();
+    }
+
+    fn open_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Screen::Workspace(workspace) = &self.screen else {
+            return;
+        };
+        let workspace = workspace.clone();
+        // Space will not stop it from that page.
+        workspace.read(cx).backend.transport.pause();
+        let backend = workspace.read(cx).backend.clone();
+        let view = cx.new(|cx| ShortcutsView::new(backend, window, cx));
+        self._subscription =
+            Some(
+                cx.subscribe_in(&view, window, |this, _, _: &ShortcutsClosed, window, cx| {
+                    let Screen::Shortcuts(_, workspace) = &this.screen else {
+                        return;
+                    };
+                    let workspace = workspace.clone();
+                    workspace.update(cx, |workspace, cx| workspace.focus_song(window, cx));
+                    this.screen = Screen::Workspace(workspace);
+                    cx.notify();
+                }),
+            );
+        self.screen = Screen::Shortcuts(view, workspace);
         cx.notify();
     }
 
@@ -489,17 +531,32 @@ impl Render for Shell {
                     })
                     .child(div().h_flex().flex_1().min_w_0().justify_end().children(
                         matches!(self.screen, Screen::Workspace(_)).then(|| {
-                            div().pr_2().child(
-                                Button::new("settings")
-                                    .xsmall()
-                                    .label("Settings")
-                                    .when_some(hint(ActionId::OpenSettings, cx), |b, key| {
-                                        b.tooltip(key)
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_settings(window, cx)
-                                    })),
-                            )
+                            div()
+                                .h_flex()
+                                .gap_2()
+                                .pr_2()
+                                .child(
+                                    Button::new("shortcuts")
+                                        .xsmall()
+                                        .label("Shortcuts")
+                                        .when_some(hint(ActionId::OpenShortcuts, cx), |b, key| {
+                                            b.tooltip(key)
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_shortcuts(window, cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new("settings")
+                                        .xsmall()
+                                        .label("Settings")
+                                        .when_some(hint(ActionId::OpenSettings, cx), |b, key| {
+                                            b.tooltip(key)
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_settings(window, cx)
+                                        })),
+                                )
                         }),
                     )),
             )
@@ -507,6 +564,7 @@ impl Render for Shell {
                 Screen::Wizard(w) => w.clone().into_any_element(),
                 Screen::Workspace(w) => w.clone().into_any_element(),
                 Screen::Settings(s, _) => s.clone().into_any_element(),
+                Screen::Shortcuts(s, _) => s.clone().into_any_element(),
                 Screen::Failed(e) => div()
                     .flex_1()
                     .v_flex()
