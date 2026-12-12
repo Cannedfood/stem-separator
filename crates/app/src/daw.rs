@@ -27,7 +27,7 @@ use stemsep_core::store::{
 use stemsep_core::tempo::{GridKind, GridLevel, GridLine, Position, TempoMap};
 use stemsep_separator::models::CATALOG;
 
-use crate::actions::{ActionId, tip};
+use crate::actions::{ActionId, Step, tip};
 use crate::backend::{Backend, format_time};
 
 /// How far Left and Right move the playhead.
@@ -51,6 +51,11 @@ impl DawView {
             }
             ActionId::SeekBack => self.seek_by(-SEEK_STEP_S, cx),
             ActionId::SeekForward => self.seek_by(SEEK_STEP_S, cx),
+            ActionId::PreviousPosition | ActionId::NextPosition => {
+                let step = Step::from_key(&self.backend.settings.borrow().arrow_step);
+                self.jump(step, id == ActionId::NextPosition, cx);
+            }
+            ActionId::Jump(step, forward) => self.jump(step, forward, cx),
             ActionId::ZoomIn => {
                 self.zoom_by(1.5, self.lane_width() / 2.0);
                 cx.notify();
@@ -223,6 +228,16 @@ fn ridge_inset_px(edge: f32) -> f32 {
 /// which is only moved.
 fn edge_grab_px(width: f32) -> Option<f32> {
     (width > MIN_RESIZABLE_PX).then(|| EDGE_GRAB_PX.min(width / 3.0))
+}
+
+/// The place among `places` that comes next after `t`, or before it: the nearest one that
+/// is more than `passed` seconds away in that direction.
+fn neighbour(places: impl Iterator<Item = f64>, t: f64, forward: bool, passed: f64) -> Option<f64> {
+    if forward {
+        places.filter(|p| *p > t + 1e-3).min_by(f64::total_cmp)
+    } else {
+        places.filter(|p| *p < t - passed).max_by(f64::total_cmp)
+    }
 }
 
 /// The edge nearest to `t` among `edges`, if one is within `reach` seconds.
@@ -1934,6 +1949,57 @@ impl DawView {
         }
         let t = &self.backend.transport;
         t.seek((t.position_s() + delta_s).clamp(0.0, self.duration_s));
+        cx.notify();
+    }
+
+    /// Moves the playhead to the next or previous bar line, grid line, section start or
+    /// chord start, and brings it into view. Where there is none in that direction, the
+    /// playhead stays.
+    fn jump(&mut self, step: Step, forward: bool, cx: &mut Context<Self>) {
+        if !matches!(self.state, LoadState::Ready) {
+            return;
+        }
+        let transport = &self.backend.transport;
+        let t = transport.position_s();
+        // While the song plays it has moved on a little from the place it was sent to: a
+        // press on "previous" soon after another goes one further back, not to the same.
+        let passed = if transport.is_playing() { 0.3 } else { 1e-3 };
+        let bars = |from: f64, to: f64| -> Vec<f64> {
+            let first = self.tempo.bar_at(from).floor() as i64;
+            let last = self.tempo.bar_at(to).ceil() as i64;
+            (first..=last)
+                .map(|bar| self.tempo.time_of_bar(bar as f64))
+                .collect()
+        };
+        // A stretch around the playhead that holds the bar lines on both sides of it.
+        let around = (self.tempo.time_of_bar(self.tempo.bar_at(t) + 2.0) - t).abs() + passed;
+        let places: Vec<f64> = match step {
+            Step::Bar => bars(t - around, t + around),
+            Step::Grid => match self.tempo.grid_level(t, self.pps, MIN_GRID_PX) {
+                // Zoomed out, lines are drawn every few bars only; as for snapping, a
+                // step is never more than a bar.
+                GridLevel::Bars(_) => bars(t - around, t + around),
+                _ => self
+                    .tempo
+                    .grid_lines(t - around, t + around, self.pps, MIN_GRID_PX)
+                    .iter()
+                    .map(|line| line.time)
+                    .collect(),
+            },
+            Step::Section => self.sections.iter().map(|s| s.start_s).collect(),
+            Step::Chord => self.chords.iter().map(|c| c.start_s).collect(),
+        };
+        let Some(target) = neighbour(places.into_iter(), t, forward, passed) else {
+            return;
+        };
+        let target = target.clamp(0.0, self.duration_s);
+        transport.seek(target);
+        // Into view, with some of the song on both sides, if it is not.
+        let visible = self.lane_width() as f64 / self.pps;
+        if target < self.scroll_s || target > self.scroll_s + visible {
+            self.scroll_s = target - visible * if forward { 0.2 } else { 0.8 };
+            self.clamp_view();
+        }
         cx.notify();
     }
 
@@ -4551,6 +4617,22 @@ mod tests {
         assert_eq!(super::ridge_inset_px(10.0), 5.0);
         // Too narrow to tell resizing from moving.
         assert_eq!(edge_grab_px(12.0), None);
+    }
+
+    #[test]
+    fn the_next_and_the_previous_place_are_found() {
+        use super::neighbour;
+        let places = || [0.0, 2.0, 4.0, 6.0].into_iter();
+        assert_eq!(neighbour(places(), 2.0, true, 1e-3), Some(4.0));
+        assert_eq!(neighbour(places(), 2.0, false, 1e-3), Some(0.0));
+        assert_eq!(neighbour(places(), 3.1, true, 1e-3), Some(4.0));
+        assert_eq!(neighbour(places(), 3.1, false, 1e-3), Some(2.0));
+        // While playing: just past a place, "previous" goes to the one before it.
+        assert_eq!(neighbour(places(), 4.2, false, 0.3), Some(2.0));
+        assert_eq!(neighbour(places(), 4.5, false, 0.3), Some(4.0));
+        // Nothing further in that direction.
+        assert_eq!(neighbour(places(), 6.0, true, 1e-3), None);
+        assert_eq!(neighbour(places(), 0.0, false, 1e-3), None);
     }
 
     #[test]

@@ -124,8 +124,10 @@ Roughly by value; the first group is what the app feels incomplete without.
    "show the stems of …", "export"); the search finding sections, chords and lyrics of
    the open song.
 10. **Snap settings and keyboard navigation** — a snap that stays off, or a step chosen
-    by hand instead of by the zoom; jump by bar/section, nudge selection, loop
-    next/previous section.
+    by hand instead of by the zoom; nudge selection, loop next/previous section. Jumping
+    by bar, grid position, section and chord is built (the arrow keys do one of them, as
+    set under Keyboard in the settings); not checked: jumps while the song plays, and
+    chords (the test song has none).
 11. **Section names and colours** — presets for naming sections by hand; the detected names
     are guesses.
 12. **More analysis and ways to read it**:

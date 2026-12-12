@@ -26,6 +26,9 @@ pub struct Settings {
     /// How the library is sorted: `title`, `artist`, `album` or `added`
     /// (`store::TrackOrder`).
     pub library_order: String,
+    /// What the Left and Right arrow keys move the playhead by: `bar`, `grid`, `section`
+    /// or `chord`.
+    pub arrow_step: String,
     pub separation: SeparationSettings,
     pub analysis: AnalysisSettings,
     pub audio: AudioSettings,
@@ -98,6 +101,7 @@ impl Default for Settings {
             setup_completed: false,
             sidebar_collapsed: false,
             library_order: "artist".into(),
+            arrow_step: "bar".into(),
             separation: SeparationSettings::default(),
             analysis: AnalysisSettings::default(),
             audio: AudioSettings::default(),

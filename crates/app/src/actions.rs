@@ -15,6 +15,48 @@ use std::sync::LazyLock;
 use gpui_kit::{App, Global, KeyContext, Keystroke};
 use stemsep_core::store::TrackOrder;
 
+/// What a jump along the song goes by.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Step {
+    #[default]
+    Bar,
+    /// The grid lines drawn at the current zoom, which is also what things snap to.
+    Grid,
+    Section,
+    Chord,
+}
+
+impl Step {
+    pub const ALL: [Step; 4] = [Step::Bar, Step::Grid, Step::Section, Step::Chord];
+
+    /// The name in the settings file and in the names of the actions.
+    pub fn key(self) -> &'static str {
+        match self {
+            Step::Bar => "bar",
+            Step::Grid => "grid",
+            Step::Section => "section",
+            Step::Chord => "chord",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|step| step.key() == key)
+            .unwrap_or_default()
+    }
+
+    /// As it reads after "Next" or "Previous".
+    pub fn name(self) -> &'static str {
+        match self {
+            Step::Bar => "bar",
+            Step::Grid => "grid position",
+            Step::Section => "section",
+            Step::Chord => "chord",
+        }
+    }
+}
+
 /// One thing the app can be told to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ActionId {
@@ -23,6 +65,11 @@ pub enum ActionId {
     Rewind,
     SeekBack,
     SeekForward,
+    /// What the arrow keys do: a jump by the step chosen in the settings.
+    PreviousPosition,
+    NextPosition,
+    /// A jump to the next (`true`) or previous one of these.
+    Jump(Step, bool),
     ClearSelection,
     ToggleClick,
     ToggleCountIn,
@@ -143,9 +190,46 @@ pub struct ActionInfo {
     pub key: String,
     /// What the user reads.
     pub name: String,
+    /// What the name alone does not say, in a sentence or two; none where the name says
+    /// it all.
+    pub help: Option<&'static str>,
     pub group: &'static str,
     pub scope: Scope,
     defaults: Vec<&'static str>,
+}
+
+impl ActionInfo {
+    /// Adds the explanation, where the action is put on the list.
+    fn explain(&mut self, help: &'static str) {
+        self.help = Some(help);
+    }
+}
+
+/// The list while it is put together.
+struct List(Vec<ActionInfo>);
+
+impl List {
+    /// Puts an action on the list; `.explain("…")` on the result adds an explanation.
+    fn add(
+        &mut self,
+        id: ActionId,
+        key: &str,
+        name: &str,
+        group: &'static str,
+        scope: Scope,
+        defaults: &[&'static str],
+    ) -> &mut ActionInfo {
+        self.0.push(ActionInfo {
+            id,
+            key: key.to_string(),
+            name: name.to_string(),
+            help: None,
+            group,
+            scope,
+            defaults: defaults.to_vec(),
+        });
+        self.0.last_mut().expect("just pushed")
+    }
 }
 
 /// Every action, in the order the shortcuts page lists them.
@@ -164,37 +248,99 @@ pub fn info(id: ActionId) -> &'static ActionInfo {
 fn build() -> Vec<ActionInfo> {
     use ActionId::*;
     use Scope::*;
-    let mut list = Vec::new();
-    let mut add = |id, key: &str, name: &str, group, scope, defaults: &[&'static str]| {
-        list.push(ActionInfo {
-            id,
-            key: key.to_string(),
-            name: name.to_string(),
-            group,
-            scope,
-            defaults: defaults.to_vec(),
-        });
-    };
+    let mut list = List(Vec::new());
     let g = "Playback";
-    add(TogglePlay, "play", "Play or pause", g, Main, &["space"]);
-    add(
+    list.add(TogglePlay, "play", "Play or pause", g, Main, &["space"]);
+    list.add(
         Rewind,
         "rewind",
         "Back to the first beat",
         g,
         Main,
         &["home"],
-    );
-    add(SeekBack, "seek-back", "Jump back", g, Main, &["left"]);
-    add(
-        SeekForward,
-        "seek-forward",
-        "Jump forward",
+    )
+    .explain("With a selection, to its start. Pressed again at the first beat, to the very start of the recording.");
+    list.add(
+        PreviousPosition,
+        "previous-position",
+        "Previous position",
+        g,
+        Main,
+        &["left"],
+    )
+    .explain("Moves the playhead by a bar, grid position, section or chord: which one is chosen under Keyboard in the settings.");
+    list.add(
+        NextPosition,
+        "next-position",
+        "Next position",
         g,
         Main,
         &["right"],
+    )
+    .explain("Moves the playhead by a bar, grid position, section or chord: which one is chosen under Keyboard in the settings.");
+    for (step, back, forward, before, after) in [
+        (
+            Step::Bar,
+            "primary-left",
+            "primary-right",
+            Some("To the start of the bar the playhead is in, or of the bar before."),
+            None,
+        ),
+        (
+            Step::Grid,
+            "shift-left",
+            "shift-right",
+            Some(
+                "To the line of the grid before the playhead, as the grid is drawn at this zoom; never more than a bar.",
+            ),
+            Some(
+                "To the line of the grid after the playhead, as the grid is drawn at this zoom; never more than a bar.",
+            ),
+        ),
+        (
+            Step::Section,
+            "pageup",
+            "pagedown",
+            Some("To the start of the section the playhead is in, or of the section before."),
+            None,
+        ),
+        (
+            Step::Chord,
+            "primary-shift-left",
+            "primary-shift-right",
+            Some("To the start of the chord the playhead is in, or of the chord before."),
+            None,
+        ),
+    ] {
+        list.add(
+            Jump(step, false),
+            &format!("previous-{}", step.key()),
+            &format!("Previous {}", step.name()),
+            g,
+            Main,
+            &[back],
+        )
+        .help = before;
+        list.add(
+            Jump(step, true),
+            &format!("next-{}", step.key()),
+            &format!("Next {}", step.name()),
+            g,
+            Main,
+            &[forward],
+        )
+        .help = after;
+    }
+    list.add(SeekBack, "seek-back", "Jump back 5 seconds", g, Main, &[]);
+    list.add(
+        SeekForward,
+        "seek-forward",
+        "Jump forward 5 seconds",
+        g,
+        Main,
+        &[],
     );
-    add(
+    list.add(
         ClearSelection,
         "clear-selection",
         "Clear the loop and the selection",
@@ -202,25 +348,29 @@ fn build() -> Vec<ActionInfo> {
         Main,
         &["escape"],
     );
-    add(
+    list.add(
         ToggleClick,
         "metronome",
         "Metronome on or off",
         g,
         Main,
         &["k"],
-    );
-    add(
+    )
+    .explain("Clicks on the beats of the tempo map while the song plays.");
+    list.add(
         ToggleCountIn,
         "count-in",
         "Count-in on or off",
         g,
         Main,
         &["shift-k"],
-    );
-    add(Slower, "slower", "Play slower", g, Main, &[","]);
-    add(Faster, "faster", "Play faster", g, Main, &["."]);
-    add(
+    )
+    .explain("Playback starts after one bar of clicks.");
+    list.add(Slower, "slower", "Play slower", g, Main, &[","])
+        .explain("By 5 percent. The pitch stays the same.");
+    list.add(Faster, "faster", "Play faster", g, Main, &["."])
+        .explain("By 5 percent. The pitch stays the same.");
+    list.add(
         ResetSpeed,
         "reset-speed",
         "Play at the recorded speed",
@@ -228,23 +378,25 @@ fn build() -> Vec<ActionInfo> {
         Main,
         &[],
     );
-    add(
+    list.add(
         PitchDown,
         "pitch-down",
         "Pitch a semitone down",
         g,
         Main,
         &["shift-down"],
-    );
-    add(
+    )
+    .explain("The speed stays the same.");
+    list.add(
         PitchUp,
         "pitch-up",
         "Pitch a semitone up",
         g,
         Main,
         &["shift-up"],
-    );
-    add(
+    )
+    .explain("The speed stays the same.");
+    list.add(
         ResetPitch,
         "reset-pitch",
         "Play at the recorded pitch",
@@ -254,36 +406,41 @@ fn build() -> Vec<ActionInfo> {
     );
 
     let g = "View";
-    add(ZoomIn, "zoom-in", "Zoom in", g, Main, &["=", "+"]);
-    add(ZoomOut, "zoom-out", "Zoom out", g, Main, &["-"]);
-    add(ZoomFit, "zoom-fit", "Show the whole song", g, Main, &["f"]);
-    add(
+    list.add(ZoomIn, "zoom-in", "Zoom in", g, Main, &["=", "+"]);
+    list.add(ZoomOut, "zoom-out", "Zoom out", g, Main, &["-"]);
+    list.add(ZoomFit, "zoom-fit", "Show the whole song", g, Main, &["f"]);
+    list.add(
         ToggleNotes,
         "notes",
         "Show or hide the notes of all tracks",
         g,
         Main,
         &["n"],
-    );
-    add(
+    )
+    .explain("Every track that has detected notes shows them in place of its waveform, or the waveform again.");
+    list.add(
         ToggleLyrics,
         "lyrics",
         "Show or hide the lyrics",
         g,
         Main,
         &["l"],
-    );
-    add(
+    )
+    .explain("Under the vocal track.");
+    list.add(
         ToggleSidebar,
         "sidebar",
         "Show or hide the library",
         g,
         Main,
         &["primary-b"],
+    )
+    .explain(
+        "Hides the library and the queue on the left, which leaves the whole window to the song.",
     );
 
     let g = "Song";
-    add(
+    list.add(
         OpenStems,
         "analysis",
         "Analysis: stems, analysis, notes and lyrics of the song",
@@ -291,17 +448,18 @@ fn build() -> Vec<ActionInfo> {
         Main,
         &["primary-r"],
     );
-    add(
+    list.add(
         ShowStemsFolder,
         "stems-folder",
         "Show the stems folder",
         g,
         Main,
         &["primary-shift-r"],
-    );
+    )
+    .explain("Opens the folder with the stems of this song in the file manager.");
 
     let g = "Markers";
-    add(
+    list.add(
         EditChord,
         "edit-chord",
         "Edit the chord at the playhead",
@@ -309,7 +467,7 @@ fn build() -> Vec<ActionInfo> {
         Main,
         &["c"],
     );
-    add(
+    list.add(
         AddChord,
         "add-chord",
         "Add a chord at the playhead",
@@ -317,7 +475,7 @@ fn build() -> Vec<ActionInfo> {
         Main,
         &["shift-c"],
     );
-    add(
+    list.add(
         EditSection,
         "edit-section",
         "Edit the section at the playhead",
@@ -325,7 +483,7 @@ fn build() -> Vec<ActionInfo> {
         Main,
         &["s"],
     );
-    add(
+    list.add(
         AddSection,
         "add-section",
         "Add a section at the playhead",
@@ -333,7 +491,7 @@ fn build() -> Vec<ActionInfo> {
         Main,
         &["shift-s"],
     );
-    add(
+    list.add(
         EditSignature,
         "edit-tempo",
         "Edit tempo and time signature at the playhead",
@@ -341,7 +499,7 @@ fn build() -> Vec<ActionInfo> {
         Main,
         &["t"],
     );
-    add(
+    list.add(
         AddSignature,
         "add-tempo",
         "Add a tempo or time signature change at the playhead",
@@ -349,47 +507,52 @@ fn build() -> Vec<ActionInfo> {
         Main,
         &["shift-t"],
     );
-    add(
+    list.add(
         BarOneHere,
         "bar-one",
         "Bar 1 starts at the playhead",
         g,
         Main,
         &["b"],
-    );
-    add(
+    )
+    .explain("Moves the grid of bars so that the first bar starts where the playhead is.");
+    list.add(
         NudgeEarlier,
         "nudge-earlier",
         "Move the selected marker earlier",
         g,
         Main,
         &["alt-left"],
-    );
-    add(
+    )
+    .explain("A section or chord moves by one beat, a tempo or time signature change by one bar.");
+    list.add(
         NudgeLater,
         "nudge-later",
         "Move the selected marker later",
         g,
         Main,
         &["alt-right"],
-    );
-    add(
+    )
+    .explain("A section or chord moves by one beat, a tempo or time signature change by one bar.");
+    list.add(
         ShortenMarker,
         "shorten-marker",
         "Shorten the selected marker",
         g,
         Main,
         &["alt-shift-left"],
-    );
-    add(
+    )
+    .explain("The end of the selected section or chord moves one beat earlier.");
+    list.add(
         LengthenMarker,
         "lengthen-marker",
         "Lengthen the selected marker",
         g,
         Main,
         &["alt-shift-right"],
-    );
-    add(
+    )
+    .explain("The end of the selected section or chord moves one beat later.");
+    list.add(
         DeleteMarker,
         "delete-marker",
         "Delete the selected marker",
@@ -404,7 +567,7 @@ fn build() -> Vec<ActionInfo> {
     ];
     for i in 0..9u8 {
         let n = i as usize;
-        add(
+        list.add(
             MuteStem(i),
             &format!("mute-{}", n + 1),
             &format!("Mute track {}", n + 1),
@@ -415,7 +578,7 @@ fn build() -> Vec<ActionInfo> {
     }
     for i in 0..9u8 {
         let n = i as usize;
-        add(
+        list.add(
             SoloStem(i),
             &format!("solo-{}", n + 1),
             &format!("Solo track {}", n + 1),
@@ -426,7 +589,7 @@ fn build() -> Vec<ActionInfo> {
     }
 
     let g = "Library";
-    add(
+    list.add(
         FocusSearch,
         "search",
         "Search songs and actions",
@@ -434,15 +597,16 @@ fn build() -> Vec<ActionInfo> {
         Main,
         &["primary-f"],
     );
-    add(
+    list.add(
         RescanLibrary,
         "rescan",
         "Rescan the library folders",
         g,
         Main,
         &[],
-    );
-    add(
+    )
+    .explain("Finds the songs that were added, changed or removed in the folders of the library.");
+    list.add(
         AddFolder,
         "add-folder",
         "Add a folder to the library…",
@@ -450,7 +614,7 @@ fn build() -> Vec<ActionInfo> {
         Main,
         &[],
     );
-    add(
+    list.add(
         OpenStorage,
         "storage",
         "Storage: disk usage, models, removing stems",
@@ -468,7 +632,7 @@ fn build() -> Vec<ActionInfo> {
             "Sort the library by when songs were added",
         ),
     ] {
-        add(
+        list.add(
             SortLibrary(order),
             &format!("sort-{}", order.key()),
             name,
@@ -479,15 +643,16 @@ fn build() -> Vec<ActionInfo> {
     }
 
     let g = "Queue";
-    add(
+    list.add(
         ToggleQueue,
         "queue",
         "Move the keyboard to the queue and back",
         g,
         Main,
         &["primary-j"],
-    );
-    add(
+    )
+    .explain("In the queue, Up and Down select a task and Delete cancels it.");
+    list.add(
         QueuePrevious,
         "queue-previous",
         "Select the task above",
@@ -495,7 +660,7 @@ fn build() -> Vec<ActionInfo> {
         Queue,
         &["up"],
     );
-    add(
+    list.add(
         QueueNext,
         "queue-next",
         "Select the task below",
@@ -503,7 +668,7 @@ fn build() -> Vec<ActionInfo> {
         Queue,
         &["down"],
     );
-    add(
+    list.add(
         QueueCancel,
         "queue-cancel",
         "Cancel the selected task",
@@ -511,7 +676,7 @@ fn build() -> Vec<ActionInfo> {
         Queue,
         &["delete", "backspace"],
     );
-    add(
+    list.add(
         QueueClose,
         "queue-close",
         "Leave the queue",
@@ -521,7 +686,7 @@ fn build() -> Vec<ActionInfo> {
     );
 
     let g = "App";
-    add(
+    list.add(
         OpenSettings,
         "settings",
         "Settings",
@@ -529,7 +694,7 @@ fn build() -> Vec<ActionInfo> {
         Main,
         &["primary-,"],
     );
-    add(
+    list.add(
         OpenShortcuts,
         "shortcuts",
         "Keyboard and MIDI shortcuts",
@@ -537,8 +702,8 @@ fn build() -> Vec<ActionInfo> {
         Main,
         &["f1"],
     );
-    add(Quit, "quit", "Quit", g, App, &["primary-q"]);
-    add(
+    list.add(Quit, "quit", "Quit", g, App, &["primary-q"]);
+    list.add(
         SettingsSave,
         "settings-save",
         "Save the settings",
@@ -546,7 +711,7 @@ fn build() -> Vec<ActionInfo> {
         Settings,
         &["primary-s"],
     );
-    add(
+    list.add(
         SettingsCancel,
         "settings-cancel",
         "Leave the settings without saving",
@@ -554,7 +719,7 @@ fn build() -> Vec<ActionInfo> {
         Settings,
         &["escape"],
     );
-    add(
+    list.add(
         ShortcutsClose,
         "shortcuts-close",
         "Leave the shortcuts page",
@@ -562,7 +727,7 @@ fn build() -> Vec<ActionInfo> {
         Shortcuts,
         &["escape"],
     );
-    list
+    list.0
 }
 
 /// A key with its modifiers.

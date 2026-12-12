@@ -13,17 +13,18 @@ use stemsep_core::Settings;
 use stemsep_core::settings::free_space;
 use stemsep_separator::models::{ANALYSIS_MODELS, CATALOG, ModelManifest, is_url};
 
-use crate::actions::{ActionId, tip};
+use crate::actions::{ActionId, Step, tip};
 use crate::wizard::{DEVICES, can_create_in, device_choice, format_size, stem_format_choice};
 
 /// The sections of the screen, in order; also the entries of the table of contents.
-const SECTIONS: [&str; 6] = [
+const SECTIONS: [&str; 7] = [
     "Library folders",
     "Storage",
     "Models",
     "Analysis",
     "Performance",
     "Queue",
+    "Keyboard",
 ];
 
 /// What "Clear finished tasks" offers, in seconds; 0 is never.
@@ -62,6 +63,8 @@ pub struct SettingsView {
     auto_analysis: bool,
     /// Seconds; 0 is never.
     clear_done_after: u32,
+    /// What the arrow keys move the playhead by.
+    arrow_step: Step,
     source: Entity<InputState>,
     error: Option<String>,
     focus: FocusHandle,
@@ -104,6 +107,7 @@ impl SettingsView {
             stem_format: StemFormat::from_setting(&settings.separation.stem_format),
             auto_analysis: settings.analysis.auto,
             clear_done_after: settings.queue.clear_done_after_s,
+            arrow_step: Step::from_key(&settings.arrow_step),
             source,
             error: None,
             original: settings,
@@ -128,6 +132,9 @@ impl SettingsView {
         s.separation.default_model = self.default_model.clone();
         s.analysis.auto = self.auto_analysis;
         s.queue.clear_done_after_s = self.clear_done_after;
+        if Step::from_key(&s.arrow_step) != self.arrow_step {
+            s.arrow_step = self.arrow_step.key().into();
+        }
         // Leave an untouched setting as it was written, so "no change" is recognised.
         if device_choice(&s.separation.device).0 != self.device {
             s.separation.device = self.device.clone();
@@ -616,6 +623,29 @@ impl Render for SettingsView {
                                 "Tasks under \"Done\" leave the list this long after they ended. Failed tasks stay until you clear them.",
                             ))
                     })
+            )
+            .child(
+                div()
+                    .v_flex()
+                    .flex_shrink_0()
+                    .gap_3()
+                    .child(Self::section("Keyboard", Some("All shortcuts are listed, and can be changed, on the shortcuts page.".into()), cx))
+                    .child(
+                        div()
+                            .v_flex()
+                            .gap_1()
+                            .child(div().text_sm().child("The Left and Right arrow keys move the playhead by one"))
+                            .child(div().h_flex().flex_wrap().gap_2().children(Step::ALL.into_iter().enumerate().map(|(i, step)| {
+                                let b = Button::new(("arrow-step", i)).small().label(step.name());
+                                (if step == self.arrow_step { b.primary() } else { b }).on_click(cx.listener(move |this, _, _, cx| {
+                                    this.arrow_step = step;
+                                    cx.notify();
+                                }))
+                            })))
+                            .child(div().text_xs().text_color(muted_fg).child(
+                                "A grid position is a line of the grid as it is drawn at the current zoom, never more than a bar. This is what \"Previous position\" and \"Next position\" do; each of the four also has its own shortcuts.",
+                            )),
+                    ),
             )
             // Room below the last section, so every section can be scrolled to the top.
             .child(div().flex_shrink_0().h(bottom_room));
