@@ -41,6 +41,7 @@ const PITCH_RANGE: std::ops::RangeInclusive<i32> = -12..=12;
 
 impl DawView {
     /// Does one of the song view's actions (see `actions.rs`); others are ignored.
+    #[profiling::function]
     pub fn run_action(&mut self, id: ActionId, window: &mut Window, cx: &mut Context<Self>) {
         match id {
             ActionId::TogglePlay => self.toggle_play(cx),
@@ -493,6 +494,7 @@ impl LanePaint {
     }
 
     /// Grid, selection and playhead. `ticks` draws short tick marks (ruler) instead of full lines.
+    #[profiling::function]
     fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window, ticks: bool, grid: bool) {
         let w = f32::from(bounds.size.width);
         let h = bounds.size.height;
@@ -633,6 +635,7 @@ pub struct DawView {
 }
 
 impl DawView {
+    #[profiling::function]
     pub fn new(backend: Rc<Backend>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let bpm_input = cx.new(|cx| InputState::new(window, cx).placeholder("BPM"));
         let signature_input = cx.new(|cx| InputState::new(window, cx).placeholder("4/4"));
@@ -766,6 +769,7 @@ impl DawView {
     }
 
     /// Opens a song with its most recently made stems.
+    #[profiling::function]
     pub fn open_track(&mut self, track_id: i64, window: &mut Window, cx: &mut Context<Self>) {
         self.reload_on_done = false;
         if self.track.as_ref().map(|t| t.id) != Some(track_id) {
@@ -778,6 +782,7 @@ impl DawView {
     }
 
     /// Opens a song showing the stems made with `model` (`None`: the most recent ones).
+    #[profiling::function]
     fn open(
         &mut self,
         track_id: i64,
@@ -944,6 +949,7 @@ impl DawView {
     }
 
     /// Shows a song whose audio is still arriving: mixer, waveforms as far as known, playable.
+    #[profiling::function]
     fn show_loading_song(
         &mut self,
         separation: &stem_core::store::Separation,
@@ -1032,6 +1038,7 @@ impl DawView {
     }
 
     /// Picks up waveforms that grew since the last look (stems without cached peaks).
+    #[profiling::function]
     fn refresh_peaks(&mut self, load: &loader::SongLoad) {
         for (i, stem) in self.stems.iter_mut().enumerate().take(load.stem_count()) {
             let version = load.peaks_version(i);
@@ -1044,6 +1051,7 @@ impl DawView {
 
     /// Reads everything stored about the open song besides its audio: tempo map, sections and
     /// the results of the analysis.
+    #[profiling::function]
     fn load_annotations(&mut self) {
         let Some(track) = &self.track else { return };
         let store = &self.backend.store;
@@ -1163,6 +1171,7 @@ impl DawView {
     }
 
     /// Where the lyrics stand, in a sentence, and whether that is a failure / still going on.
+    #[profiling::function]
     fn lyrics_status(&self) -> (String, bool, bool) {
         let job = self
             .track
@@ -1253,6 +1262,7 @@ impl DawView {
     /// Called when the song folders were found changed from outside (see
     /// `Backend::songs_changed`). A song whose folder, or whose shown stems, were deleted is
     /// shown as what it is now; anything else that changed is read again.
+    #[profiling::function]
     pub fn songs_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(track) = self.track.clone() else {
             return;
@@ -1284,6 +1294,7 @@ impl DawView {
 
     /// Called when a background job finished: picks up a finished separation or analysis of the
     /// open song.
+    #[profiling::function]
     pub fn jobs_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(track) = &self.track else { return };
         // The analysis is several tasks; what each one found is shown as soon as it is done.
@@ -1399,6 +1410,7 @@ impl DawView {
         });
     }
 
+    #[profiling::function]
     fn stems_dialog_body(&self, view: WeakEntity<Self>, cx: &App) -> AnyElement {
         let theme = cx.theme();
         let (border, muted_fg, danger) = (theme.border, theme.muted_foreground, theme.danger);
@@ -1935,6 +1947,7 @@ impl DawView {
 
     /// Pushes the mixer state to the engine; `persist` saves that stem (or all with `usize::MAX`).
     /// Sets a stem's volume from outside the slider (typed value, reset) and saves it.
+    #[profiling::function]
     fn set_gain(&mut self, i: usize, db: f64, window: &mut Window, cx: &mut Context<Self>) {
         let db = db.clamp(MIN_GAIN_DB as f64, MAX_GAIN_DB as f64);
         let Some(stem) = self.stems.get_mut(i) else {
@@ -1949,6 +1962,7 @@ impl DawView {
         cx.notify();
     }
 
+    #[profiling::function]
     fn apply_mix(&mut self, persist: Option<usize>) {
         let states: Vec<(f64, bool, bool)> = self
             .stems
@@ -2045,6 +2059,7 @@ impl DawView {
         self.clamp_view();
     }
 
+    #[profiling::function]
     fn zoom_by(&mut self, factor: f64, anchor_x: f32) {
         let t = self.time_at(anchor_x);
         self.pps *= factor;
@@ -2055,6 +2070,7 @@ impl DawView {
 
     // ---- transport ------------------------------------------------------------------------
 
+    #[profiling::function]
     fn toggle_play(&mut self, cx: &mut Context<Self>) {
         if !matches!(self.state, LoadState::Ready) {
             return;
@@ -2128,6 +2144,7 @@ impl DawView {
     }
 
     /// Moves the playhead to a typed place and brings it into view.
+    #[profiling::function]
     fn seek_to(&mut self, t: f64, cx: &mut Context<Self>) {
         if !matches!(self.state, LoadState::Ready) {
             return;
@@ -2144,6 +2161,7 @@ impl DawView {
 
     /// Puts the current values into the fields for speed, pitch and the playhead, except
     /// into one that is being typed in.
+    #[profiling::function]
     fn sync_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.fill_inputs(false, window, cx);
     }
@@ -2202,6 +2220,7 @@ impl DawView {
     }
 
     /// `all`: also the field that is being typed in, whose text is dropped.
+    #[profiling::function]
     fn fill_inputs(&mut self, all: bool, window: &mut Window, cx: &mut Context<Self>) {
         let fields = [
             self.speed_input.clone(),
@@ -2286,6 +2305,7 @@ impl DawView {
     /// Moves the playhead to the next or previous bar line, grid line, section start or
     /// chord start, and brings it into view. Where there is none in that direction, the
     /// playhead stays.
+    #[profiling::function]
     fn jump(&mut self, step: Step, forward: bool, cx: &mut Context<Self>) {
         if !matches!(self.state, LoadState::Ready) {
             return;
@@ -2335,6 +2355,7 @@ impl DawView {
     }
 
     /// Flips mute (or solo) of stem `i`; does nothing if the song has fewer stems.
+    #[profiling::function]
     fn toggle_stem(&mut self, i: usize, solo: bool, cx: &mut Context<Self>) {
         let Some(stem) = self.stems.get_mut(i) else {
             return;
@@ -2737,6 +2758,7 @@ impl DawView {
         }
     }
 
+    #[profiling::function]
     fn on_chord_mouse_down(
         &mut self,
         id: i64,
@@ -2965,6 +2987,7 @@ impl DawView {
         });
     }
 
+    #[profiling::function]
     fn on_section_mouse_down(
         &mut self,
         id: i64,
@@ -2995,6 +3018,7 @@ impl DawView {
         cx.notify(); // the block shows that it is held
     }
 
+    #[profiling::function]
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.drag.is_none() {
             return;
@@ -3123,6 +3147,7 @@ impl DawView {
         cx.notify();
     }
 
+    #[profiling::function]
     fn on_mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         match self.drag.take() {
             Some(Drag::Range {
@@ -3196,6 +3221,7 @@ impl DawView {
         cx.notify();
     }
 
+    #[profiling::function]
     fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(px(24.0));
         let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
@@ -3212,6 +3238,7 @@ impl DawView {
 
     // ---- rendering ------------------------------------------------------------------------
 
+    #[profiling::function]
     fn lane_paint(&self, cx: &App) -> LanePaint {
         let theme = cx.theme();
         let visible = self.lane_width() as f64 / self.pps;
@@ -3251,6 +3278,7 @@ impl DawView {
             .child(label)
     }
 
+    #[profiling::function]
     fn render_ruler(&self, paint: &LanePaint, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (muted_fg, border) = (theme.muted_foreground, theme.border);
@@ -3315,6 +3343,7 @@ impl DawView {
             )
     }
 
+    #[profiling::function]
     fn render_tempo_lane(&self, paint: &LanePaint, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (border, fg, secondary, primary, primary_fg) = (
@@ -3470,6 +3499,7 @@ impl DawView {
             )
     }
 
+    #[profiling::function]
     fn render_sections_lane(&self, paint: &LanePaint, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (border, fg) = (theme.border, theme.foreground);
@@ -3563,6 +3593,7 @@ impl DawView {
             )
     }
 
+    #[profiling::function]
     fn render_chords_lane(&self, paint: &LanePaint, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (border, fg, muted_fg) = (theme.border, theme.foreground, theme.muted_foreground);
@@ -3696,6 +3727,7 @@ impl DawView {
     }
 
     /// What the analysis found about the open song, as label and value.
+    #[profiling::function]
     fn analysis_facts(&self) -> Vec<(&'static str, String)> {
         let Some(a) = &self.analysis else {
             return Vec::new();
@@ -3736,6 +3768,7 @@ impl DawView {
     }
 
     /// A nearly silent stem, folded up to one thin row.
+    #[profiling::function]
     fn render_folded_track(&self, i: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (border, muted_fg) = (theme.border, theme.muted_foreground);
@@ -3787,6 +3820,7 @@ impl DawView {
     }
 
     /// The sung words under the vocal track, each at its time.
+    #[profiling::function]
     fn render_lyrics_lane(&self, paint: &LanePaint, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (border, fg, primary) = (theme.border, theme.foreground, theme.primary);
@@ -3862,6 +3896,7 @@ impl DawView {
 
     /// The lyrics lane of a song without lyrics: says where they stand and offers to
     /// transcribe them, right where they will show.
+    #[profiling::function]
     fn render_lyrics_prompt(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (border, muted_fg, danger) = (theme.border, theme.muted_foreground, theme.danger);
@@ -3936,6 +3971,7 @@ impl DawView {
             )
     }
 
+    #[profiling::function]
     fn render_track(
         &self,
         i: usize,
@@ -4279,6 +4315,7 @@ impl DawView {
                 canvas(
                     |_, _, _| {},
                     move |bounds, _, window, _| {
+                        profiling::scope!("paint waveform");
                         let w = f32::from(bounds.size.width);
                         let h = f32::from(bounds.size.height);
                         let mid = bounds.origin.y + px(h / 2.0);
@@ -4461,6 +4498,7 @@ impl DawView {
     }
 
     /// The speed and pitch controls of the transport bar.
+    #[profiling::function]
     fn render_speed_and_pitch(&self, cx: &mut Context<Self>) -> Div {
         let muted_fg = cx.theme().muted_foreground;
         let (speed, pitch) = (self.speed_percent, self.pitch_semitones);
@@ -4565,6 +4603,7 @@ impl DawView {
             }))
     }
 
+    #[profiling::function]
     fn render_transport(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let speed_and_pitch = self.render_speed_and_pitch(cx);
         let theme = cx.theme();
@@ -4804,6 +4843,7 @@ impl DawView {
 
     /// The fields and buttons for the selected tempo / time signature marker, section or
     /// chord, shown in the transport bar.
+    #[profiling::function]
     fn render_inspector(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let muted_fg = cx.theme().muted_foreground;
         let label = |text: String| {
@@ -4872,6 +4912,7 @@ impl DawView {
         }
     }
 
+    #[profiling::function]
     fn render_placeholder(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let muted_fg = theme.muted_foreground;
@@ -5009,6 +5050,7 @@ fn capitalize(s: &str) -> String {
 }
 
 impl Render for DawView {
+    #[profiling::function]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_click_track();
         self.sync_inputs(window, cx);

@@ -56,6 +56,7 @@ impl Stft {
 
     /// Forward transform of one channel. Writes `bins * frames` values into `re` / `im`,
     /// laid out `[bin][frame]` (row-major, frequency first).
+    #[profiling::function]
     pub fn forward(&self, x: &[f32], re: &mut [f32], im: &mut [f32]) {
         let (nfft, hop) = (self.nfft, self.hop);
         let frames = self.frames_for(x.len());
@@ -99,6 +100,7 @@ impl Stft {
 
     /// Inverse transform of one channel, `re`/`im` laid out `[bin][frame]`. Adds the result
     /// into `out` (length = signal length) multiplied by `gain`.
+    #[profiling::function]
     pub fn inverse_add(&self, re: &[f32], im: &[f32], out: &mut [f32], gain: f32) {
         let (nfft, hop) = (self.nfft, self.hop);
         let bins = self.bins();

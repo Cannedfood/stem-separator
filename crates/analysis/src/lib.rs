@@ -271,6 +271,7 @@ fn bar_lines(map: &TempoMap, duration_s: f64) -> Vec<f64> {
 }
 
 /// One feature vector per bar: its harmony and how loud each stem is.
+#[profiling::function]
 fn bar_features(
     lines: &[f64],
     duration_s: f64,
@@ -297,6 +298,7 @@ fn bar_features(
 /// The tempo map, the sections and the chords are each only written if the song has none
 /// yet, or if `overwrite` says so: then the detected ones replace all of that kind. See
 /// [`Overwrite`].
+#[profiling::function]
 pub fn analyze_track(
     store: &Store,
     settings: &Settings,

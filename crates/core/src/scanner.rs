@@ -37,6 +37,7 @@ pub fn is_audio_file(path: &Path) -> bool {
 }
 
 /// Lists audio files below `folder` (follows no symlinks, ignores unreadable directories).
+#[profiling::function]
 pub fn find_audio_files(folder: &Path, mut on_found: impl FnMut(usize)) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for entry in WalkDir::new(folder).into_iter().filter_map(|e| e.ok()) {
@@ -49,6 +50,7 @@ pub fn find_audio_files(folder: &Path, mut on_found: impl FnMut(usize)) -> Vec<P
     files
 }
 
+#[profiling::function]
 fn read_track(path: &Path, covers_dir: &Path) -> Result<NewTrack> {
     let md = std::fs::metadata(path)?;
     let mtime = md
@@ -111,6 +113,7 @@ fn read_track(path: &Path, covers_dir: &Path) -> Result<NewTrack> {
 
 /// Scans `folders` into the store. Unchanged files (same size and mtime) are not re-read;
 /// tracks whose files disappeared are marked missing.
+#[profiling::function]
 pub fn scan(store: &Store, folders: &[PathBuf], job: &JobHandle) -> Result<ScanReport> {
     let mut report = ScanReport::default();
     let mut per_folder = Vec::new();

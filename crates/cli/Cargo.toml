@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Performance instrumentation for the Tracy profiler; see `crates/core/src/profiler.rs`.
+profile = ["stem-core/profile"]
+
 [dependencies]
 anyhow = "1.0.105"
 stem-analysis = { version = "0.1.0", path = "../analysis" }

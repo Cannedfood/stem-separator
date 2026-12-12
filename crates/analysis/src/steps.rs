@@ -27,6 +27,7 @@ struct Mix {
     mono: Vec<f32>,
 }
 
+#[profiling::function]
 fn decode_mix(store: &Store, track_id: i64) -> Result<AudioBuffer> {
     let track = store
         .track(track_id)?
@@ -39,6 +40,7 @@ fn decode_mix(store: &Store, track_id: i64) -> Result<AudioBuffer> {
     Ok(mix)
 }
 
+#[profiling::function]
 fn read_mix(store: &Store, track_id: i64) -> Result<Mix> {
     let mix = decode_mix(store, track_id)?;
     Ok(Mix {
@@ -49,6 +51,7 @@ fn read_mix(store: &Store, track_id: i64) -> Result<Mix> {
 
 /// The stems of the song's separation (none if it has not been separated). `seen` gets every
 /// stem as it was decoded. A stem that cannot be read is left out, with a warning.
+#[profiling::function]
 fn read_stems(
     store: &Store,
     track_id: i64,
@@ -100,6 +103,7 @@ struct Harmony {
     chroma: Chroma,
 }
 
+#[profiling::function]
 fn read_harmony(
     store: &Store,
     track_id: i64,
@@ -172,6 +176,7 @@ pub struct BeatsFound {
 ///
 /// The tempo map is only written if the track has none yet, or with `overwrite.tempo`: then
 /// the detected one replaces all of it.
+#[profiling::function]
 pub fn beats(
     store: &Store,
     settings: &Settings,
@@ -237,6 +242,7 @@ pub struct LevelsFound {
 
 /// Measures loudness and peak of the song, finds where each stem plays, and checks the song
 /// and the stems for clipping, silence and bleed.
+#[profiling::function]
 pub fn levels(store: &Store, track_id: i64, job: &JobHandle) -> Result<LevelsFound> {
     let mut warnings = Vec::new();
     job.set_message("Reading the song");
@@ -292,6 +298,7 @@ pub fn levels(store: &Store, track_id: i64, job: &JobHandle) -> Result<LevelsFou
 }
 
 /// Detects the key of the song and how far its tuning is from A = 440 Hz. Returns warnings.
+#[profiling::function]
 pub fn key(store: &Store, track_id: i64, job: &JobHandle) -> Result<Vec<String>> {
     let mut warnings = Vec::new();
     let harmony = read_harmony(store, track_id, job, &mut warnings)?;
@@ -322,6 +329,7 @@ pub struct ChordsFound {
 ///
 /// Chords are only written if the song has none yet, or with `overwrite.chords`: then the
 /// detected ones replace all of them.
+#[profiling::function]
 pub fn chords(
     store: &Store,
     track_id: i64,
@@ -363,6 +371,7 @@ pub fn chords(
 
 /// Finds the stretches of the song in different keys, bar by bar. Without a bar grid there
 /// are none. Returns how many there are (0 if the song stays in one key), and warnings.
+#[profiling::function]
 pub fn key_changes(store: &Store, track_id: i64, job: &JobHandle) -> Result<(usize, Vec<String>)> {
     let mut warnings = Vec::new();
     let harmony = read_harmony(store, track_id, job, &mut warnings)?;
@@ -413,6 +422,7 @@ pub struct SectionsFound {
 ///
 /// Sections are only written if the song has none yet, or with `overwrite.sections`: then
 /// the detected ones replace all of them.
+#[profiling::function]
 pub fn sections(
     store: &Store,
     track_id: i64,
@@ -493,6 +503,7 @@ pub fn sections(
 ///
 /// Bass and vocals are followed as one voice (SwiftF0) and use the tuning the [`key`] step
 /// stored (0 if it did not run); the other pitched stems go through Basic Pitch.
+#[profiling::function]
 pub fn notes(store: &Store, track_id: i64, stem: &str, job: &JobHandle) -> Result<usize> {
     job.set_message("Reading the stem");
     job.set_fraction(0.0);

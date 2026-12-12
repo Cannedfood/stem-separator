@@ -144,6 +144,7 @@ impl Settings {
     }
 
     /// Loads settings, falling back to defaults if the file does not exist.
+    #[profiling::function]
     pub fn load(path: &Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
             Ok(text) => {
@@ -154,6 +155,7 @@ impl Settings {
         }
     }
 
+    #[profiling::function]
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;

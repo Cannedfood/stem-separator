@@ -37,6 +37,7 @@ struct LibraryWatch {
 const LIBRARY_SETTLE: Duration = Duration::from_millis(1500);
 
 impl LibraryWatch {
+    #[profiling::function]
     fn new(folders: &[PathBuf]) -> Option<Self> {
         use notify::{EventKind, RecursiveMode, Watcher};
         let changed: Arc<Mutex<Option<Instant>>> = Arc::default();
@@ -70,6 +71,7 @@ impl LibraryWatch {
 }
 
 impl Backend {
+    #[profiling::function]
     pub fn new() -> Result<Self> {
         let settings_path = Settings::default_path();
         let settings = Settings::load(&settings_path)?;
@@ -107,6 +109,7 @@ impl Backend {
 
     /// Scans the library if its folders changed and have been quiet for a moment since.
     /// Called regularly.
+    #[profiling::function]
     pub fn scan_if_library_changed(&self) {
         let watch = self.library_watch.borrow();
         let Some(watch) = watch.as_ref() else { return };
@@ -145,6 +148,7 @@ impl Backend {
     /// Called when the song folders were found changed from outside. A song whose folder was
     /// deleted is a song that was never opened: what the queue holds for it is dropped,
     /// running or not, so nothing writes to it or reports on it any more.
+    #[profiling::function]
     pub fn songs_changed(&self) {
         let reset = self.store.take_reset_songs().unwrap_or_else(|e| {
             eprintln!("could not tell which songs were reset: {e:#}");
@@ -268,12 +272,14 @@ impl Backend {
     }
 
     /// The analysis steps of a song that were queued last, as one piece of work.
+    #[profiling::function]
     pub fn analysis_summary(&self, track_id: i64) -> Option<Summary> {
         self.jobs.summary(&Self::analysis_key(track_id))
     }
 
     /// The same, with how many of the steps that are done store something that can be
     /// selected in the song view (tempo map, chords, sections).
+    #[profiling::function]
     pub fn analysis_progress(&self, track_id: i64) -> Option<(Summary, usize)> {
         let summary = self.analysis_summary(track_id)?;
         let prefix = Self::analysis_key(track_id);
@@ -367,6 +373,7 @@ impl Backend {
         );
     }
 
+    #[profiling::function]
     pub fn housekeeping(&self) {
         self.scan_if_library_changed();
         let seconds = self.settings.borrow().queue.clear_done_after_s;

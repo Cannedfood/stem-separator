@@ -422,6 +422,7 @@ impl Store {
 
     /// What every song folder takes on disk, the largest first. Reads the whole stems dir:
     /// not for the UI thread.
+    #[profiling::function]
     pub fn disk_usage(&self) -> Result<Vec<SongUsage>> {
         self.rescan_songs();
         let (root, entries): (PathBuf, Vec<(PathBuf, Entry)>) = {
@@ -477,6 +478,7 @@ impl Store {
 
     /// Deletes a song's separation with `model`: its stems and their mix. What is known
     /// about the song stays. Nothing happens if there is none.
+    #[profiling::function]
     pub fn remove_separation(&self, track_id: i64, model: &str) -> Result<()> {
         let Some(track) = self.track_row(track_id)? else {
             return Ok(());
@@ -497,6 +499,7 @@ impl Store {
     }
 
     /// Deletes every separation of a song; what is known about the song stays.
+    #[profiling::function]
     pub fn remove_stems(&self, track_id: i64) -> Result<()> {
         for model in self.separated_models(track_id)? {
             self.remove_separation(track_id, &model)?;
@@ -507,6 +510,7 @@ impl Store {
     /// Deletes a song folder with everything in it: stems, analysis and what was edited by
     /// hand. For the folders of songs that are not in the library any more. Refuses
     /// anything that is not a song folder in the stems dir.
+    #[profiling::function]
     pub fn remove_song_folder(&self, folder: &Path) -> Result<()> {
         let mut songs = self.songs.lock();
         let name = folder
@@ -538,6 +542,7 @@ impl Store {
     /// Looks at the stems dir again: folders that were deleted, added, renamed or edited by
     /// someone else since the last look. Reading the disk happens without holding up other
     /// users of the store. True if anything changed.
+    #[profiling::function]
     pub fn rescan_songs(&self) -> bool {
         let (root, known) = {
             let mut songs = self.songs.lock();
@@ -565,6 +570,7 @@ impl Store {
 
     /// The songs whose folder was found deleted since this was last asked. They are songs
     /// that were never opened now; whoever holds work or state for them drops it.
+    #[profiling::function]
     pub fn take_reset_songs(&self) -> Result<Vec<i64>> {
         let sources = std::mem::take(&mut self.songs.lock().reset);
         let conn = self.conn.lock();
@@ -589,6 +595,7 @@ impl Store {
     ///
     /// The old place of the file is a song that was never opened from then on; if a file
     /// with other content appears there, it is a new song.
+    #[profiling::function]
     pub fn reattach_moved(&self, candidates: &[PathBuf]) -> Result<usize> {
         // Folders whose file is gone, by the size of that file. Reading the disk happens
         // without holding up other users of the store.
@@ -671,6 +678,7 @@ impl Store {
     /// Lets the song folders that do not remember the size and content of their music file
     /// yet (made before that was recorded) take them now, while the file is where they
     /// expect it. Returns how many did.
+    #[profiling::function]
     pub fn fingerprint_songs(&self) -> Result<usize> {
         let (root, entries): (PathBuf, Vec<(PathBuf, String)>) = {
             let songs = self.songs.lock();
@@ -718,6 +726,7 @@ impl Store {
     }
 
     /// The folder of a song; `None` if it has none (any more).
+    #[profiling::function]
     pub fn song_folder(&self, track_id: i64) -> Result<Option<PathBuf>> {
         let Some(track) = self.track_row(track_id)? else {
             return Ok(None);
@@ -731,12 +740,14 @@ impl Store {
 
     /// Makes the folder of a song if it has none, and returns it. Called where work on a
     /// song starts; what the work finds is only stored while the folder is still there.
+    #[profiling::function]
     pub fn create_song_folder(&self, track_id: i64) -> Result<PathBuf> {
         self.write_dir(track_id, Mode::Create, |dir| Ok(dir.to_path_buf()))
     }
 
     /// The folder a separation of the song with `model` is written to: `<song folder>/<model>`.
     /// Makes the song folder if the song has none.
+    #[profiling::function]
     pub fn separation_dir(&self, track_id: i64, model: &str) -> Result<PathBuf> {
         Ok(self.create_song_folder(track_id)?.join(model))
     }
@@ -836,6 +847,7 @@ impl Store {
     /// Records a finished separation, replacing an earlier one with the same model. `stems`
     /// is `(name, path)` in display order; the files are in the folder [`Store::separation_dir`]
     /// gave.
+    #[profiling::function]
     pub fn save_separation(
         &self,
         track_id: i64,
@@ -876,11 +888,13 @@ impl Store {
     }
 
     /// The most recent finished separation of a track.
+    #[profiling::function]
     pub fn separation_for_track(&self, track_id: i64) -> Result<Option<Separation>> {
         self.separation(track_id, None)
     }
 
     /// Models a track has stems of, most recent first.
+    #[profiling::function]
     pub fn separated_models(&self, track_id: i64) -> Result<Vec<String>> {
         let models = self.read_dir(track_id, |dir| {
             Ok(Some(
@@ -892,6 +906,7 @@ impl Store {
 
     /// The separation of a track made with `model`, or the most recent one for `None`. A
     /// separation counts while all of its stem files are there.
+    #[profiling::function]
     pub fn separation(&self, track_id: i64, model: Option<&str>) -> Result<Option<Separation>> {
         self.read_dir(track_id, |dir| {
             Ok(separations(dir)
@@ -921,6 +936,7 @@ impl Store {
     }
 
     /// Saves the mixer state of one stem of a separation.
+    #[profiling::function]
     pub fn update_stem_mix(
         &self,
         track_id: i64,
@@ -936,6 +952,7 @@ impl Store {
     }
 
     /// Saves what a stem's track shows (`wave` or `notes`) and whether its lyrics are visible.
+    #[profiling::function]
     pub fn update_stem_view(
         &self,
         track_id: i64,
@@ -952,12 +969,14 @@ impl Store {
 
     // ---- tempo map ------------------------------------------------------------------------
 
+    #[profiling::function]
     pub fn load_tempo_map(&self, track_id: i64) -> Result<TempoMap> {
         let tempo = self.song(track_id)?.and_then(|s| s.tempo);
         Ok(tempo.map(|t| t.map()).unwrap_or_default())
     }
 
     /// Saves the tempo map the user made or changed.
+    #[profiling::function]
     pub fn save_tempo_map(&self, track_id: i64, map: &TempoMap) -> Result<()> {
         self.edit_song(track_id, Mode::Create, |song| {
             song.tempo = Some(TempoFile::of(map));
@@ -966,6 +985,7 @@ impl Store {
     }
 
     /// Saves the tempo map the analysis found: only while the song's folder is there.
+    #[profiling::function]
     pub fn save_detected_tempo_map(&self, track_id: i64, map: &TempoMap) -> Result<()> {
         self.edit_song(track_id, Mode::Existing, |song| {
             song.tempo = Some(TempoFile::of(map));
@@ -974,12 +994,14 @@ impl Store {
     }
 
     /// True once a tempo map was saved for the track, by the user or by the analysis.
+    #[profiling::function]
     pub fn has_tempo_map(&self, track_id: i64) -> Result<bool> {
         Ok(self.song(track_id)?.is_some_and(|s| s.tempo.is_some()))
     }
 
     // ---- sections -------------------------------------------------------------------------
 
+    #[profiling::function]
     pub fn sections(&self, track_id: i64) -> Result<Vec<Section>> {
         let mut sections = self.song(track_id)?.map(|s| s.sections).unwrap_or_default();
         for s in &mut sections {
@@ -989,6 +1011,7 @@ impl Store {
         Ok(sections)
     }
 
+    #[profiling::function]
     pub fn insert_section(
         &self,
         track_id: i64,
@@ -1012,6 +1035,7 @@ impl Store {
     }
 
     /// Saves an edited section.
+    #[profiling::function]
     pub fn update_section(&self, s: &Section) -> Result<()> {
         self.edit_song(s.track_id, Mode::Existing, |song| {
             if let Some(stored) = song.sections.iter_mut().find(|x| x.id == s.id) {
@@ -1021,6 +1045,7 @@ impl Store {
         })
     }
 
+    #[profiling::function]
     pub fn delete_section(&self, track_id: i64, id: i64) -> Result<()> {
         self.edit_song(track_id, Mode::Existing, |song| {
             song.sections.retain(|s| s.id != id);
@@ -1031,6 +1056,7 @@ impl Store {
     /// Replaces all sections of a track with the given ones. Nothing records where a
     /// section came from: whoever calls this decides that the song's sections may go (the
     /// analysis does so for a song without sections, or when asked to overwrite them).
+    #[profiling::function]
     pub fn replace_sections(&self, track_id: i64, sections: &[AutoSection]) -> Result<()> {
         self.edit_song(track_id, Mode::Existing, |song| {
             song.sections.clear();
@@ -1050,10 +1076,12 @@ impl Store {
 
     // ---- analysis -------------------------------------------------------------------------
 
+    #[profiling::function]
     pub fn analysis(&self, track_id: i64) -> Result<Option<Analysis>> {
         Ok(self.song(track_id)?.and_then(|s| s.analysis))
     }
 
+    #[profiling::function]
     pub fn beats(&self, track_id: i64) -> Result<Vec<Beat>> {
         let file: Option<BeatsFile> = self.file(track_id, BEATS_FILE)?;
         let mut beats = file.map(|f| f.beats).unwrap_or_default();
@@ -1061,6 +1089,7 @@ impl Store {
         Ok(beats)
     }
 
+    #[profiling::function]
     pub fn chords(&self, track_id: i64) -> Result<Vec<Chord>> {
         let mut chords = self.song(track_id)?.map(|s| s.chords).unwrap_or_default();
         chords.sort_by(|a, b| a.start_s.total_cmp(&b.start_s));
@@ -1070,6 +1099,7 @@ impl Store {
     /// Stores a chord the user set: a new one, or with `id` an existing one that was renamed,
     /// moved or resized. Chords never overlap: whatever lies under the chord is cut back,
     /// split or removed. Returns the chord's id.
+    #[profiling::function]
     pub fn put_chord(
         &self,
         track_id: i64,
@@ -1126,6 +1156,7 @@ impl Store {
         })
     }
 
+    #[profiling::function]
     pub fn delete_chord(&self, track_id: i64, id: i64) -> Result<()> {
         self.edit_song(track_id, Mode::Existing, |song| {
             song.chords.retain(|c| c.id != id);
@@ -1134,6 +1165,7 @@ impl Store {
     }
 
     /// All notes of a track, ordered by stem and start.
+    #[profiling::function]
     pub fn notes(&self, track_id: i64) -> Result<Vec<Note>> {
         let file: Option<NotesFile> = self.file(track_id, NOTES_FILE)?;
         let mut notes = Vec::new();
@@ -1149,6 +1181,7 @@ impl Store {
         Ok(notes)
     }
 
+    #[profiling::function]
     pub fn key_changes(&self, track_id: i64) -> Result<Vec<KeyChange>> {
         let mut keys = self
             .song(track_id)?
@@ -1158,10 +1191,12 @@ impl Store {
         Ok(keys)
     }
 
+    #[profiling::function]
     pub fn checks(&self, track_id: i64) -> Result<Vec<Check>> {
         Ok(self.song(track_id)?.map(|s| s.checks).unwrap_or_default())
     }
 
+    #[profiling::function]
     pub fn stem_activity(&self, track_id: i64) -> Result<Vec<StemActivity>> {
         let mut activity = self
             .song(track_id)?
@@ -1174,6 +1209,7 @@ impl Store {
     // ---- lyrics ---------------------------------------------------------------------------
 
     /// Stores the transcribed lyrics of a track, replacing earlier ones.
+    #[profiling::function]
     pub fn save_lyrics(
         &self,
         track_id: i64,
@@ -1192,6 +1228,7 @@ impl Store {
         })
     }
 
+    #[profiling::function]
     pub fn lyrics(&self, track_id: i64) -> Result<Vec<Word>> {
         let file: Option<LyricsFile> = self.file(track_id, LYRICS_FILE)?;
         let mut words = file.map(|f| f.words).unwrap_or_default();
@@ -1200,6 +1237,7 @@ impl Store {
     }
 
     /// `(language, model)` of the stored lyrics; `None` if the song was never transcribed.
+    #[profiling::function]
     pub fn lyrics_info(&self, track_id: i64) -> Result<Option<(String, String)>> {
         let file: Option<LyricsFile> = self.file(track_id, LYRICS_FILE)?;
         Ok(file.map(|f| (f.language, f.model)))

@@ -23,6 +23,7 @@ be wrong, what is not built, and which decisions could have gone another way.
 | Disk usage, removing stems, models | `crates/app/src/storage_view.rs`; moved files: `reattach_moved` in `crates/core/src/store/songs.rs` |
 | Tempo map and grid | `crates/core/src/tempo.rs` |
 | Actions and their shortcuts (keys and MIDI), how a keystroke finds its action | `crates/app/src/actions.rs`; MIDI input: `midi.rs`; the search: `search_bar.rs`; the page: `shortcuts_view.rs` |
+| Performance instrumentation, profiling with Tracy | `crates/core/src/profiler.rs` |
 | Running the app for a check, development variables | `.claude/skills/run-headless/SKILL.md` |
 
 ## Not yet checked

@@ -49,6 +49,7 @@ fn correlation(a: &[f32; 12], b: &[f32; 12], shift: usize) -> f32 {
 }
 
 /// `chroma` is the pitch-class energy summed over the whole song. `None` for silence.
+#[profiling::function]
 pub fn detect_key(chroma: &[f32; 12]) -> Option<Key> {
     if chroma.iter().sum::<f32>() <= 1e-9 {
         return None;
@@ -99,6 +100,7 @@ fn signature(key: &Key) -> usize {
 /// Deliberately slow to report a change: the best path through the keys pays
 /// [`SWITCH_PENALTY`] for every change, a move between a major key and its relative minor
 /// does not count, and short stretches are absorbed.
+#[profiling::function]
 pub fn detect_key_changes(bars: &[[f32; 12]], global: Option<Key>) -> Vec<(usize, Key)> {
     let n = bars.len();
     if n < 2 * MIN_KEY_BARS {

@@ -20,6 +20,7 @@ fn time_label(seconds: f64) -> String {
 }
 
 /// Places where the audio is flat at full scale: `(count, time of the first)`.
+#[profiling::function]
 pub fn clipping(audio: &AudioBuffer) -> Option<(usize, f64)> {
     let ch = audio.channels.max(1);
     let mut places: Vec<f64> = Vec::new();
@@ -79,6 +80,7 @@ fn percentile(db: &[f32], p: f64) -> f32 {
 /// Findings for stems whose quiet passages rise and fall with another stem: a sign that the
 /// other stem leaks in. `stems` are `(name, power envelope)` with one value per `hop_s`.
 /// Only a hint: instruments that play together follow each other too.
+#[profiling::function]
 pub fn bleed_checks(stems: &[(&str, &[f32])], hop_s: f64) -> Vec<Check> {
     let db: Vec<Vec<f32>> = stems
         .iter()

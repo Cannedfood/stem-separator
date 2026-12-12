@@ -140,6 +140,7 @@ pub struct Garbage {
 }
 
 impl Garbage {
+    #[profiling::function]
     pub fn collect(&self) {
         while self.songs.try_recv().is_ok() {}
         while self.clicks.try_recv().is_ok() {}
@@ -213,6 +214,7 @@ impl Mixer {
     }
 
     /// Fills `out` (interleaved, `channels` per frame).
+    #[profiling::function]
     pub fn process(&mut self, out: &mut [f32], channels: usize) {
         while let Ok(cmd) = self.rx.try_recv() {
             match cmd {
@@ -507,6 +509,7 @@ impl Transport {
     }
 
     /// Replaces the loaded song (or unloads with `None`). Playback stops and rewinds.
+    #[profiling::function]
     pub fn load(&self, song: Option<Arc<Song>>) {
         self.shared.playing.store(false, Ordering::Relaxed);
         self.shared.loop_on.store(false, Ordering::Relaxed);
@@ -568,6 +571,7 @@ impl Transport {
 
     /// Tells the metronome where the beats of the loaded song are: `(seconds, first beat of
     /// a bar)`, in order.
+    #[profiling::function]
     pub fn set_click_track(&self, beats: &[(f64, bool)]) {
         let sr = self.sample_rate as f64;
         let clicks: Vec<Click> = beats
@@ -720,6 +724,7 @@ impl Engine {
     }
 
     /// Frees songs the audio thread has let go of. Call occasionally from a non-audio thread.
+    #[profiling::function]
     pub fn collect_garbage(&self) {
         self.trash.collect();
     }

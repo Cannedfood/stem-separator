@@ -70,6 +70,7 @@ fn model_name(manifest: &ModelManifest) -> Option<String> {
 
 /// Loads the installed lyrics model. The device setting of the separation applies here
 /// too; with "auto" the CPU takes over when the graphics card cannot be used.
+#[profiling::function]
 pub fn load_model(models_dir: &Path, device: Device) -> Result<Whisper> {
     let manifest = ModelManifest::load(models_dir, MODEL_NAME)?;
     let name =
@@ -170,6 +171,7 @@ pub fn mark_lines(words: &mut [Word]) {
 
 /// Transcribes the vocal stem of a track and stores the words. `language` is a Whisper
 /// language code; `None` or `auto` lets the model decide from the first sung passage.
+#[profiling::function]
 pub fn transcribe_track(
     store: &Store,
     settings: &Settings,

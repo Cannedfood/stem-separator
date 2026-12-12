@@ -41,6 +41,7 @@ fn chord_tones(index: usize) -> [usize; 3] {
 
 /// One chord per interval between consecutive `boundaries` (beat times), merged into spans.
 /// `bass` is the chroma of the bass stem, if there is one.
+#[profiling::function]
 pub fn detect_chords(
     harmony: &Chroma,
     bass: Option<&Chroma>,

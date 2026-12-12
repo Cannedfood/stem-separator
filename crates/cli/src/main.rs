@@ -124,6 +124,7 @@ fn load_song(store: &Store, track_id: i64, rate: u32) -> Result<Arc<Song>> {
 }
 
 fn main() -> Result<()> {
+    stem_core::profiler::start();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let strs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     match strs.as_slice() {

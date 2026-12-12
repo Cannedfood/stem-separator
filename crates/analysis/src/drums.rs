@@ -86,6 +86,7 @@ fn energy(spec: &Spectrogram, t: usize, lo_hz: f64, hi_hz: f64) -> f32 {
 
 /// Kick, snare and hi-hat hits in the drum stem (mono). Notes carry the General MIDI drum
 /// numbers and are ordered by time.
+#[profiling::function]
 pub fn detect_hits(samples: &[f32], sample_rate: u32, stem: &str) -> Vec<Note> {
     if samples.len() < NFFT * 4 {
         return Vec::new();

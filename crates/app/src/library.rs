@@ -125,6 +125,7 @@ impl EventEmitter<OpenTrack> for LibraryPanel {}
 impl EventEmitter<OpenStorage> for LibraryPanel {}
 
 impl LibraryPanel {
+    #[profiling::function]
     pub fn new(backend: Rc<Backend>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Filter the list"));
         let sub = cx.subscribe_in(
@@ -159,6 +160,7 @@ impl LibraryPanel {
         this
     }
 
+    #[profiling::function]
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let query = self.search.read(cx).value();
         match self.backend.store.search_tracks_by(&query, self.order) {
@@ -264,6 +266,7 @@ impl LibraryPanel {
         .detach();
     }
 
+    #[profiling::function]
     fn render_rows(
         &mut self,
         range: Range<usize>,
@@ -463,6 +466,7 @@ impl LibraryPanel {
 }
 
 impl Render for LibraryPanel {
+    #[profiling::function]
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (border, muted_fg, bg) = (theme.border, theme.muted_foreground, theme.sidebar);

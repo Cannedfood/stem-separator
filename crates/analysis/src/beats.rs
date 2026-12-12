@@ -99,6 +99,7 @@ fn reflect(i: isize, len: usize) -> usize {
 
 /// Log-mel spectrogram of mono audio at [`SAMPLE_RATE`], laid out `[frame][mel]`.
 /// Equals `beat_this.preprocessing.LogMelSpect`.
+#[profiling::function]
 pub fn log_mel(audio: &[f32]) -> Vec<f32> {
     if audio.is_empty() {
         return Vec::new();
@@ -159,6 +160,7 @@ impl BeatTracker {
         ModelManifest::is_installed(models_dir, MODEL_NAME)
     }
 
+    #[profiling::function]
     pub fn load(models_dir: &Path) -> Result<Self> {
         let manifest = ModelManifest::load(models_dir, MODEL_NAME)?;
         if manifest.sample_rate != SAMPLE_RATE || manifest.nfft != NFFT || manifest.hop != HOP {
@@ -177,6 +179,7 @@ impl BeatTracker {
 
     /// Beat and downbeat logits per frame for a spectrogram from [`log_mel`].
     /// `progress` is called after every chunk; returning `false` cancels.
+    #[profiling::function]
     pub fn logits(
         &mut self,
         mel: &[f32],
@@ -233,6 +236,7 @@ impl BeatTracker {
     }
 
     /// Tracks beats in mono audio at [`SAMPLE_RATE`].
+    #[profiling::function]
     pub fn track(&mut self, audio: &[f32], progress: impl FnMut(f32) -> bool) -> Result<Beats> {
         let mel = log_mel(audio);
         let (beat, down) = self.logits(&mel, progress)?;
@@ -277,6 +281,7 @@ fn peaks(logits: &[f32]) -> Vec<f64> {
 }
 
 /// Turns frame logits into beat times; downbeats are moved onto the nearest beat.
+#[profiling::function]
 pub fn pick_beats(beat_logits: &[f32], downbeat_logits: &[f32]) -> Beats {
     let beats: Vec<f64> = peaks(beat_logits).into_iter().map(|f| f / FPS).collect();
     let mut downbeats: Vec<f64> = peaks(downbeat_logits)

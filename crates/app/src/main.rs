@@ -56,6 +56,7 @@ struct Workspace {
 }
 
 impl Workspace {
+    #[profiling::function]
     fn new(backend: Rc<Backend>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let library = cx.new(|cx| LibraryPanel::new(backend.clone(), window, cx));
         let daw = cx.new(|cx| DawView::new(backend.clone(), window, cx));
@@ -158,6 +159,7 @@ impl Workspace {
 
     /// Does one of the main screen's actions (see `actions.rs`). What is not the
     /// workspace's own goes to the song view.
+    #[profiling::function]
     fn run_action(&mut self, id: ActionId, window: &mut Window, cx: &mut Context<Self>) {
         match id {
             ActionId::ToggleSidebar => self.toggle_sidebar(window, cx),
@@ -236,6 +238,7 @@ impl Workspace {
         cx.notify();
     }
 
+    #[profiling::function]
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.backend.housekeeping();
         // Song folders deleted or changed behind the app's back: drop what was queued for
@@ -273,6 +276,7 @@ impl Workspace {
 }
 
 impl Render for Workspace {
+    #[profiling::function]
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
             .h_flex()
@@ -326,6 +330,7 @@ struct Shell {
 }
 
 impl Shell {
+    #[profiling::function]
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         // Every keystroke comes by here once gpui has resolved it.
         let keys =
@@ -385,6 +390,7 @@ impl Shell {
 
     /// The app's shortcuts: a keystroke that no text field, list or dialog had a use for
     /// is looked up among them, for the place the keyboard is in.
+    #[profiling::function]
     fn on_keystroke(
         &mut self,
         event: &KeystrokeEvent,
@@ -415,6 +421,7 @@ impl Shell {
 
     /// A MIDI event: the shortcuts page may be waiting for one to record; else it is a
     /// shortcut like a key, for the place the keyboard is in.
+    #[profiling::function]
     fn on_midi(&mut self, event: MidiTrigger, window: &mut Window, cx: &mut Context<Self>) {
         if let Screen::Shortcuts(view, _) = &self.screen
             && view.update(cx, |view, cx| view.record_midi(event, cx))
@@ -432,6 +439,7 @@ impl Shell {
 
     /// Does an action (see `actions.rs`), whoever asked for it: a key, a MIDI event or
     /// the search. Each screen does its own; the rest belongs to the main screen.
+    #[profiling::function]
     fn run_action(&mut self, id: ActionId, window: &mut Window, cx: &mut Context<Self>) {
         match (&self.screen, id) {
             (_, ActionId::Quit) => cx.quit(),
@@ -551,6 +559,7 @@ impl Shell {
 }
 
 impl Render for Shell {
+    #[profiling::function]
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // GNOME does not draw decorations for Wayland clients, so the app draws its own title
         // bar; the border, shadow and resize handles come from the `Root` that `open_window` adds.
@@ -674,6 +683,7 @@ impl AssetSource for AppAssets {
 }
 
 fn main() {
+    stem_core::profiler::start();
     gpui_kit::application()
         .with_assets(AppAssets)
         .run(move |cx| {

@@ -188,6 +188,7 @@ fn max_error(x: &[f64], y: &[f64], s: usize, e: usize, t_start: f64, beat_s: f64
 }
 
 /// `None` if there are too few beats to say anything.
+#[profiling::function]
 pub fn fit_tempo_map(beats: &[f64], downbeats: &[f64]) -> Option<TempoFit> {
     if beats.len() < 8 {
         return None;

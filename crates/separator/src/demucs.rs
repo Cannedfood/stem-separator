@@ -59,6 +59,7 @@ fn environment() -> ort::Result<&'static ort::environment::Environment> {
         .map_err(|e| ort::Error::new(format!("onnxruntime init: {e}")))
 }
 
+#[profiling::function]
 fn build_session(path: &Path, gpu: bool) -> ort::Result<Session> {
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -86,6 +87,7 @@ pub fn load_session_on(path: &Path, gpu: bool) -> Result<Session> {
 
 /// Opens an inference session on the CPU for a model held in memory: the small analysis
 /// models that are built into the app. A few threads are plenty for them.
+#[profiling::function]
 pub fn load_session_from_memory(bytes: &[u8]) -> Result<Session> {
     let build = || -> ort::Result<Session> {
         Session::builder(environment()?)?
@@ -99,6 +101,7 @@ pub fn load_session_from_memory(bytes: &[u8]) -> Result<Session> {
 impl Demucs {
     /// Loads a model. With `Device::Auto` a GPU that fails to initialise is not an error; check
     /// [`Demucs::device`] for where the model ended up.
+    #[profiling::function]
     pub fn load(models_dir: &Path, name: &str, device: Device) -> Result<Self> {
         let manifest = ModelManifest::load(models_dir, name)?;
         if manifest.channels != 2 {
@@ -144,6 +147,7 @@ impl Demucs {
 
     /// Runs the network on exactly one segment (`segment_samples` stereo frames, planar
     /// `[left..., right...]`). Returns one planar stereo buffer per source.
+    #[profiling::function]
     pub fn run_segment(&mut self, mix: &[f32]) -> Result<Vec<Vec<f32>>> {
         let seg = self.manifest.segment_samples;
         assert_eq!(mix.len(), 2 * seg);
@@ -210,6 +214,7 @@ impl Demucs {
     /// Separates a whole song. `audio` must be stereo at the model's sample rate.
     /// Mirrors `demucs.apply.apply_model(split=True, overlap=0.25, shifts=0)`.
     /// `progress` is called after every segment; returning `false` cancels.
+    #[profiling::function]
     pub fn separate(
         &mut self,
         audio: &AudioBuffer,

@@ -34,6 +34,7 @@ pub struct Decoder {
 }
 
 impl Decoder {
+    #[profiling::function]
     pub fn open(path: &Path) -> Result<Self> {
         let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
         let mss = MediaSourceStream::new(Box::new(file), Default::default());
@@ -75,6 +76,7 @@ impl Decoder {
 
     /// Moves to a packet at or before `frame`: the next chunks start there (see
     /// `chunk_frame`) and lead up to it. Fails for a file that cannot be sought in.
+    #[profiling::function]
     pub fn seek(&mut self, frame: u64) -> Result<()> {
         self.format
             .seek(
@@ -91,6 +93,7 @@ impl Decoder {
 
     /// Appends the next packet's interleaved samples to `out`. `Ok(false)` at the end of the file.
     /// A packet may hold no samples (the first one after a seek in some formats).
+    #[profiling::function]
     pub fn next_chunk(&mut self, out: &mut Vec<f32>) -> Result<bool> {
         loop {
             let packet = match self.format.next_packet() {
@@ -127,6 +130,7 @@ impl Decoder {
 }
 
 /// Decodes a whole audio file into memory.
+#[profiling::function]
 pub fn decode_file(path: &Path) -> Result<AudioBuffer> {
     let mut decoder = Decoder::open(path)?;
     let mut samples = Vec::new();

@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow = "1.0.105"
+profiling.workspace = true
 hex = "0.4.3"
 # When updating ort: `build.rs` works around a bug of ort-sys 2.0.0-rc.15 and warns once
 # the version differs; see its header.

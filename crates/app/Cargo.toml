@@ -9,7 +9,12 @@ license.workspace = true
 name = "stem"
 path = "src/main.rs"
 
+[features]
+# Performance instrumentation for the Tracy profiler; see `crates/core/src/profiler.rs`.
+profile = ["stem-core/profile"]
+
 [dependencies]
+profiling.workspace = true
 gpui-kit = "0.13.0"
 anyhow = "1"
 notify = "9.0.0"

@@ -30,6 +30,7 @@ fn client() -> ureq::Agent {
 
 /// Downloads `<base_url>/<name>.json` and the files it lists into `models_dir`.
 /// Partial downloads are kept as `*.part` and resumed with HTTP range requests.
+#[profiling::function]
 pub fn download_model(
     models_dir: &Path,
     base_url: &str,

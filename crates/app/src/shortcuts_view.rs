@@ -39,6 +39,7 @@ pub struct ShortcutsView {
 impl EventEmitter<ShortcutsClosed> for ShortcutsView {}
 
 impl ShortcutsView {
+    #[profiling::function]
     pub fn new(backend: Rc<Backend>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter the actions"));
         cx.observe(&filter, |_, _, cx| cx.notify()).detach();
@@ -77,6 +78,7 @@ impl ShortcutsView {
     }
 
     /// Does one of this page's actions (see `actions.rs`).
+    #[profiling::function]
     pub fn run_action(&mut self, id: ActionId, cx: &mut Context<Self>) {
         if id == ActionId::ShortcutsClose {
             cx.emit(ShortcutsClosed);
@@ -150,6 +152,7 @@ impl ShortcutsView {
         cx.notify();
     }
 
+    #[profiling::function]
     fn render_action(
         &self,
         index: usize,
@@ -301,6 +304,7 @@ impl ShortcutsView {
 }
 
 impl Render for ShortcutsView {
+    #[profiling::function]
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (bg, fg, border, muted_fg, warning) = (

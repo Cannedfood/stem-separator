@@ -5,6 +5,11 @@ members = ["crates/*"]
 # `--workspace` then also cover only the app and the crates it uses, so pass `--workspace`.
 default-members = ["crates/app"]
 
+[workspace.dependencies]
+# Names stretches of work for a profiler. Without the `profile` feature of the app or the
+# command line tool its macros expand to nothing; see `crates/core/src/profiler.rs`.
+profiling = "1.0.18"
+
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
@@ -15,6 +20,13 @@ license = "GPL-3.0-or-later"
 # (`stem_core::jobs`) instead of taking the app and the song being played with it.
 [profile.release]
 strip = true
+
+# For measuring (`--profile profiling --features profile`): as fast as a release, but with
+# the names and line numbers a profiler shows for what it sampled.
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+strip = false
 
 [profile.dev]
 opt-level = 1

@@ -356,6 +356,7 @@ fn track_from_row(row: &rusqlite::Row) -> rusqlite::Result<Track> {
 
 impl Store {
     /// Opens the library: the database at `path`, and the song folders in `stems_dir`.
+    #[profiling::function]
     pub fn open(path: &Path, stems_dir: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -435,6 +436,7 @@ impl Store {
     // ---- tracks -------------------------------------------------------------------------
 
     /// Inserts a track or refreshes its metadata (matched by path). Returns the track id.
+    #[profiling::function]
     pub fn upsert_track(&self, t: &NewTrack) -> Result<i64> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
@@ -464,6 +466,7 @@ impl Store {
     }
 
     /// `(file_size, mtime)` of a known, non-missing track; used to skip unchanged files when scanning.
+    #[profiling::function]
     pub fn track_fingerprint(&self, path: &Path) -> Result<Option<(u64, i64)>> {
         let conn = self.conn.lock();
         Ok(conn
@@ -475,6 +478,7 @@ impl Store {
             .optional()?)
     }
 
+    #[profiling::function]
     pub fn track(&self, id: i64) -> Result<Option<Track>> {
         let mut track = self.track_row(id)?;
         if let Some(t) = &mut track {
@@ -495,6 +499,7 @@ impl Store {
     }
 
     /// Deletes the covers no track uses any more. Returns how many.
+    #[profiling::function]
     pub fn prune_covers(&self) -> Result<usize> {
         let used: std::collections::HashSet<String> = {
             let conn = self.conn.lock();
@@ -525,6 +530,7 @@ impl Store {
             .ok_or_else(|| anyhow!("track {id} is not in the library"))
     }
 
+    #[profiling::function]
     pub fn track_count(&self) -> Result<u64> {
         Ok(self
             .conn
@@ -536,11 +542,13 @@ impl Store {
 
     /// Lists tracks matching `query` (prefix match on every word over title, artist, album,
     /// album artist and genre); an empty query lists everything.
+    #[profiling::function]
     pub fn search_tracks(&self, query: &str) -> Result<Vec<Track>> {
         self.search_tracks_by(query, TrackOrder::default())
     }
 
     /// `search_tracks` in a chosen order.
+    #[profiling::function]
     pub fn search_tracks_by(&self, query: &str, order: TrackOrder) -> Result<Vec<Track>> {
         let mut rows = self.search_rows(query, order)?;
         let songs = self.songs.lock();
@@ -581,6 +589,7 @@ impl Store {
     }
 
     /// Marks tracks below `folder` that are not in `seen` as missing. Returns how many.
+    #[profiling::function]
     pub fn mark_missing_except(
         &self,
         folder: &Path,
@@ -608,6 +617,7 @@ impl Store {
 
     /// Marks tracks that are not below any of `folders` as missing (a folder was removed
     /// from the library). Returns how many.
+    #[profiling::function]
     pub fn mark_missing_outside(&self, folders: &[PathBuf]) -> Result<usize> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;

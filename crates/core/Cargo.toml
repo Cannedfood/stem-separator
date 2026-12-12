@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Sends what the app does, and how long it takes, to the Tracy profiler; see `src/profiler.rs`.
+profile = ["profiling/profile-with-tracy", "dep:tracy-client"]
+
 [dependencies]
 anyhow = "1.0.105"
 directories = "6.0.0"
@@ -11,6 +15,9 @@ fs4 = "1.1.1"
 hex = "0.4.3"
 lofty = "0.26.0"
 parking_lot = "0.13.0"
+profiling.workspace = true
+# Only with `profile`. Tracy is reached from this machine alone, not from the network.
+tracy-client = { version = "0.18", optional = true, features = ["only-localhost"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 sha2 = "0.11.3"

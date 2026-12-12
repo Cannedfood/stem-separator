@@ -52,6 +52,7 @@ impl BasicPitch {
 
     /// Runs the model over mono audio at [`SAMPLE_RATE`]. `progress` is called after every
     /// window; returning `false` cancels.
+    #[profiling::function]
     pub fn activations(
         &mut self,
         audio: &[f32],
@@ -107,6 +108,7 @@ impl BasicPitch {
     }
 
     /// Notes of mono audio at [`SAMPLE_RATE`].
+    #[profiling::function]
     pub fn notes(
         &mut self,
         audio: &[f32],
@@ -129,6 +131,7 @@ fn frame_time(frame: usize) -> f64 {
 /// Turns activations into notes: a note starts at a peak of the onset activation and lasts
 /// while the note activation holds; what is left over and still strong becomes notes too
 /// (the reference calls this the "melodia trick").
+#[profiling::function]
 pub fn notes_from_activations(act: &Activations, stem: &str) -> Vec<Note> {
     let n = act.frames;
     if n < 3 {

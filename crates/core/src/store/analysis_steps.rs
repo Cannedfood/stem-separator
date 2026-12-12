@@ -12,6 +12,7 @@ use super::{Beat, Check, Chord, KeyChange, Note, StemActivity, Store};
 
 impl Store {
     /// The detected beats and the main tempo (`None` if no tempo could be fitted).
+    #[profiling::function]
     pub fn save_beats(&self, track_id: i64, beats: &[Beat], bpm: Option<f64>) -> Result<()> {
         self.store_results(track_id, |song, dir| {
             let file = BeatsFile {
@@ -25,6 +26,7 @@ impl Store {
     }
 
     /// The detected key of the song (empty if none was found) and its tuning.
+    #[profiling::function]
     pub fn save_key(
         &self,
         track_id: i64,
@@ -43,6 +45,7 @@ impl Store {
 
     /// Loudness and peak of the song, where each stem plays, and what the quality checks
     /// found.
+    #[profiling::function]
     pub fn save_levels(
         &self,
         track_id: i64,
@@ -64,6 +67,7 @@ impl Store {
     /// Replaces all chords of a track with the given ones. Nothing records where a chord
     /// came from: whoever calls this decides that the song's chords may go (the analysis does
     /// so for a song without chords, or when asked to overwrite them).
+    #[profiling::function]
     pub fn save_chords(&self, track_id: i64, chords: &[Chord]) -> Result<()> {
         self.store_results(track_id, |song, _| {
             song.chords.clear();
@@ -78,6 +82,7 @@ impl Store {
     }
 
     /// The stretches of the song in different keys.
+    #[profiling::function]
     pub fn save_key_changes(&self, track_id: i64, key_changes: &[KeyChange]) -> Result<()> {
         self.store_results(track_id, |song, _| {
             song.key_changes = key_changes.to_vec();
@@ -86,6 +91,7 @@ impl Store {
     }
 
     /// The detected notes (or drum hits) of one stem.
+    #[profiling::function]
     pub fn save_stem_notes(&self, track_id: i64, stem: &str, notes: &[Note]) -> Result<()> {
         self.edit_notes(track_id, |file| {
             file.stems.insert(stem.to_string(), notes.to_vec());
@@ -94,6 +100,7 @@ impl Store {
 
     /// Removes the notes of stems the song no longer has (it was separated again with a
     /// model that has other stems).
+    #[profiling::function]
     pub fn delete_notes_except(&self, track_id: i64, stems: &[String]) -> Result<()> {
         self.edit_notes(track_id, |file| {
             file.stems.retain(|stem, _| stems.contains(stem));

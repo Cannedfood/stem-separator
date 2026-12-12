@@ -43,6 +43,7 @@ impl Spectrogram {
 }
 
 /// Hann-windowed STFT magnitudes; the signal is zero-padded at both ends.
+#[profiling::function]
 pub fn spectrogram(x: &[f32], sample_rate: u32, nfft: usize, hop: usize) -> Spectrogram {
     let fft = RealFftPlanner::<f32>::new().plan_fft_forward(nfft);
     let window: Vec<f32> = (0..nfft)
@@ -113,6 +114,7 @@ fn midi(freq: f64) -> f64 {
 }
 
 /// How far the music is tuned away from A = 440 Hz, in cents (−50 … +50).
+#[profiling::function]
 pub fn estimate_tuning(spec: &Spectrogram, fmin: f64, fmax: f64) -> f64 {
     let (mut re, mut im) = (0f64, 0f64);
     let mut found = Vec::new();
@@ -153,6 +155,7 @@ impl Chroma {
 }
 
 /// Chroma from spectral peaks between `fmin` and `fmax`, corrected by `tuning_cents`.
+#[profiling::function]
 pub fn chroma(spec: &Spectrogram, fmin: f64, fmax: f64, tuning_cents: f64) -> Chroma {
     let mut frames = Vec::with_capacity(spec.frames);
     let mut found = Vec::new();

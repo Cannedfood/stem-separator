@@ -117,6 +117,7 @@ impl Resampler {
 }
 
 /// Resamples to `target_rate`. Returns the input unchanged if the rate already matches.
+#[profiling::function]
 pub fn resample(input: AudioBuffer, target_rate: u32) -> AudioBuffer {
     if input.sample_rate == target_rate || input.samples.is_empty() {
         return input;

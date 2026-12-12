@@ -69,6 +69,7 @@ impl StemFormat {
 }
 
 /// Writes `audio` to `path` in the given format.
+#[profiling::function]
 pub fn write_stem(path: &Path, audio: &AudioBuffer, format: StemFormat) -> Result<()> {
     match format {
         StemFormat::Flac => write_flac(path, audio),
@@ -93,6 +94,7 @@ fn to_i16(samples: &[f32]) -> impl Iterator<Item = i16> + '_ {
 }
 
 /// Writes a 16-bit PCM WAV file. Samples are clipped to [-1, 1].
+#[profiling::function]
 pub fn write_wav(path: &Path, audio: &AudioBuffer) -> Result<()> {
     let data_len = audio.samples.len() * 2;
     let riff_len = u32::try_from(36 + data_len).map_err(|_| anyhow!("too long for a WAV file"))?;
@@ -121,6 +123,7 @@ pub fn write_wav(path: &Path, audio: &AudioBuffer) -> Result<()> {
 /// The file starts with a LAME tag that states the encoder delay and padding, so a decoder
 /// that honours it (symphonia does) returns exactly the frames that went in, and the stems
 /// stay aligned with each other and with the tempo map.
+#[profiling::function]
 pub fn write_mp3(path: &Path, audio: &AudioBuffer) -> Result<()> {
     use mp3lame_encoder::{Builder, FlushGap, InterleavedPcm, MonoPcm, Quality, VbrMode};
 
@@ -184,6 +187,7 @@ pub fn write_mp3(path: &Path, audio: &AudioBuffer) -> Result<()> {
 }
 
 /// Writes an Ogg Vorbis file at quality 6 (about 190 kbit/s for stereo).
+#[profiling::function]
 pub fn write_ogg(path: &Path, audio: &AudioBuffer) -> Result<()> {
     use std::num::{NonZeroU8, NonZeroU32};
     use vorbis_rs::{VorbisBitrateManagementStrategy, VorbisEncoderBuilder};
@@ -217,6 +221,7 @@ pub fn write_ogg(path: &Path, audio: &AudioBuffer) -> Result<()> {
 /// The audio is padded with silence to a whole number of FLAC blocks (at most 4095 extra
 /// frames): symphonia, which reads the files back, rejects flacenc streams that end in a
 /// short block.
+#[profiling::function]
 pub fn write_flac(path: &Path, audio: &AudioBuffer) -> Result<()> {
     let mut pcm: Vec<i32> = audio
         .samples

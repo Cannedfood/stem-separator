@@ -32,6 +32,7 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// `features[bar]` are equally long vectors. Returns nothing for songs too short to split.
+#[profiling::function]
 pub fn detect_sections(features: &[Vec<f32>]) -> Vec<SectionSpan> {
     let n = features.len();
     if n < 2 * MIN_SECTION_BARS || features[0].is_empty() {

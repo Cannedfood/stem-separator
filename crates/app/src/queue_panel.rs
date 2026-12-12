@@ -115,6 +115,7 @@ pub struct QueuePanel {
 impl EventEmitter<QueueLeft> for QueuePanel {}
 
 impl QueuePanel {
+    #[profiling::function]
     pub fn new(backend: Rc<Backend>, cx: &mut Context<Self>) -> Self {
         Self {
             backend,
@@ -135,6 +136,7 @@ impl QueuePanel {
     }
 
     /// Does one of the queue's actions (see `actions.rs`).
+    #[profiling::function]
     pub fn run_action(&mut self, id: ActionId, cx: &mut Context<Self>) {
         match id {
             ActionId::QueueClose => cx.emit(QueueLeft),
@@ -228,6 +230,7 @@ impl QueuePanel {
         }
     }
 
+    #[profiling::function]
     fn render_task(
         &self,
         task: &JobSnapshot,
@@ -317,6 +320,7 @@ impl QueuePanel {
 }
 
 impl Render for QueuePanel {
+    #[profiling::function]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let sections = self.sections();
         if sections.is_empty() {

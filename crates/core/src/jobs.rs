@@ -330,6 +330,7 @@ impl JobHandle {
         !self.0.forgotten.load(Ordering::Relaxed)
     }
 
+    #[profiling::function]
     pub fn snapshot(&self) -> JobSnapshot {
         let done = self.0.done.load(Ordering::Relaxed);
         let total = self.0.total.load(Ordering::Relaxed);
@@ -516,6 +517,7 @@ impl Jobs {
     }
 
     /// Queues a task without dependencies.
+    #[profiling::function]
     pub fn submit(
         &self,
         lane: Lane,
@@ -528,6 +530,7 @@ impl Jobs {
 
     /// Queues a task and returns its id. A dependency that is not in the queue counts as
     /// failed.
+    #[profiling::function]
     pub fn add(
         &self,
         task: Task,
@@ -614,6 +617,7 @@ impl Jobs {
     }
 
     fn run(queue: Weak<Inner>, handle: JobHandle, body: JobFn) {
+        profiling::scope!("task", &handle.0.title);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&handle)));
         let job = &handle.0;
         let status = match result {
@@ -648,6 +652,7 @@ impl Jobs {
         self.cancel_many(&[id]);
     }
 
+    #[profiling::function]
     pub fn cancel_many(&self, ids: &[u64]) {
         let mut sched = self.0.sched.lock();
         for j in &sched.jobs {
@@ -662,6 +667,7 @@ impl Jobs {
     }
 
     /// Every task, in submission order.
+    #[profiling::function]
     pub fn snapshot(&self) -> Vec<JobSnapshot> {
         let sched = self.0.sched.lock();
         sched
@@ -673,6 +679,7 @@ impl Jobs {
     }
 
     /// The most recent task with this key, if any.
+    #[profiling::function]
     pub fn find(&self, key: &str) -> Option<JobSnapshot> {
         let sched = self.0.sched.lock();
         sched
@@ -685,6 +692,7 @@ impl Jobs {
 
     /// The tasks whose key starts with `prefix`, of the most recent batch that has any, as
     /// one piece of work.
+    #[profiling::function]
     pub fn summary(&self, prefix: &str) -> Option<Summary> {
         let sched = self.0.sched.lock();
         let batch = sched
@@ -733,6 +741,7 @@ impl Jobs {
         })
     }
 
+    #[profiling::function]
     pub fn has_active(&self) -> bool {
         let sched = self.0.sched.lock();
         sched
@@ -749,6 +758,7 @@ impl Jobs {
     /// those that have not ended are cancelled (with what depends on them), and none of them
     /// is listed, found by key or counted in a summary any more. For work on something that
     /// no longer exists.
+    #[profiling::function]
     pub fn forget(&self, matches: impl Fn(&str) -> bool) {
         let mut sched = self.0.sched.lock();
         let mut any = false;
@@ -782,6 +792,7 @@ impl Jobs {
     /// Hides the tasks that ended without a failure (done, cancelled, or not run because of
     /// another task) at least `age` ago, as [`Jobs::hide`] does. A failed task stays: it
     /// waits for someone to read it.
+    #[profiling::function]
     pub fn hide_done_older_than(&self, age: Duration) {
         let sched = self.0.sched.lock();
         let now = Instant::now();

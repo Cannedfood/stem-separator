@@ -54,6 +54,7 @@ impl PeaksBuilder {
     }
 
     /// The peaks of everything pushed so far.
+    #[profiling::function]
     pub fn snapshot(&self) -> Peaks {
         let mut base = self.base.clone();
         if self.open.2 > 0 {
@@ -83,6 +84,7 @@ pub fn cache_path(audio: &Path) -> PathBuf {
 }
 
 impl Peaks {
+    #[profiling::function]
     pub fn compute(audio: &AudioBuffer) -> Self {
         let mut builder = PeaksBuilder::new(audio.sample_rate, audio.channels);
         builder.push(&audio.samples);
@@ -112,6 +114,7 @@ impl Peaks {
     }
 
     /// Writes the peaks next to `audio` so the waveform can be shown before the audio is decoded.
+    #[profiling::function]
     pub fn save_cache(&self, audio: &Path) -> std::io::Result<()> {
         let (len, mtime) =
             source_stamp(audio).ok_or_else(|| std::io::Error::other("audio file is missing"))?;
@@ -140,6 +143,7 @@ impl Peaks {
 
     /// Reads the cache written by [`Peaks::save_cache`]; `None` if there is none or the audio
     /// file changed since.
+    #[profiling::function]
     pub fn load_cache(audio: &Path) -> Option<Self> {
         let bytes = std::fs::read(cache_path(audio)).ok()?;
         let (magic, rest) = bytes.split_at_checked(8)?;

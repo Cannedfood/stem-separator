@@ -78,6 +78,7 @@ impl PitchTracker {
 
     /// Tracks the pitch of mono audio at [`SAMPLE_RATE`]. `progress` is called after every
     /// window; returning `false` cancels.
+    #[profiling::function]
     pub fn track(
         &mut self,
         audio: &[f32],
@@ -124,6 +125,7 @@ impl PitchTracker {
     /// Like [`Self::track`] for audio at half of [`SAMPLE_RATE`]. To the model everything then
     /// sounds an octave higher, which brings the lowest notes of a bass (below [`FMIN`]) into
     /// its range: the result reaches down to 23 Hz, at the price of 32 ms per frame.
+    #[profiling::function]
     pub fn track_octave_down(
         &mut self,
         audio_half_rate: &[f32],
@@ -157,6 +159,7 @@ fn median(values: &[f32]) -> f32 {
 /// of the voice and goes to the neighbouring note that is closer in pitch; a voiced passage
 /// that is that short as a whole is dropped. `tuning_cents` is the song's deviation from
 /// A = 440 Hz.
+#[profiling::function]
 pub fn notes_from_pitch(track: &PitchTrack, tuning_cents: f64, stem: &str) -> Vec<Note> {
     struct Piece {
         start: usize,

@@ -17,6 +17,7 @@ const FOLDER_COVERS: &[&str] = &["cover", "folder", "front", "album", "albumart"
 const EXTENSIONS: &[&str] = &["jpg", "jpeg", "png"];
 
 /// The picture next to a music file that is the cover of its album, if there is one.
+#[profiling::function]
 pub fn folder_cover(song: &Path) -> Option<PathBuf> {
     let dir = song.parent()?;
     let mut found: Vec<(usize, PathBuf)> = std::fs::read_dir(dir)
@@ -38,6 +39,7 @@ pub fn folder_cover(song: &Path) -> Option<PathBuf> {
 
 /// Stores a picture as a cover in `dir` and returns the cover's file name there. `None`
 /// if the picture cannot be read: a song without a cover, not an error.
+#[profiling::function]
 pub fn store_cover(dir: &Path, picture: &[u8]) -> Option<String> {
     let name = format!("{}.jpg", &hex::encode(Sha256::digest(picture))[..24]);
     let file = dir.join(&name);
@@ -59,6 +61,7 @@ pub fn store_cover(dir: &Path, picture: &[u8]) -> Option<String> {
 }
 
 /// Deletes the covers in `dir` that are not in `used`. Returns how many.
+#[profiling::function]
 pub fn prune(dir: &Path, used: &std::collections::HashSet<String>) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;

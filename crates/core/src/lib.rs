@@ -2,6 +2,7 @@
 
 pub mod covers;
 pub mod jobs;
+pub mod profiler;
 pub mod scanner;
 pub mod settings;
 pub mod stem_layout;

@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow = "1.0.105"
+profiling.workspace = true
 midly = "0.5"
 ort = "2.0.0-rc.15"
 realfft = "3.5.1"

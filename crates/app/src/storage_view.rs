@@ -43,6 +43,7 @@ pub fn format_bytes(bytes: u64) -> String {
 }
 
 impl StorageView {
+    #[profiling::function]
     pub fn new(backend: Rc<Backend>) -> Self {
         Self {
             backend,
@@ -53,6 +54,7 @@ impl StorageView {
     }
 
     /// Measures the song folders again, off the UI thread.
+    #[profiling::function]
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let store = self.backend.store.clone();
         cx.spawn(async move |this, cx| {
@@ -107,6 +109,7 @@ impl StorageView {
                 .is_some_and(|s| s.is_active())
     }
 
+    #[profiling::function]
     fn render_models(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (border, muted_fg, danger) = (theme.border, theme.muted_foreground, theme.danger);
@@ -219,6 +222,7 @@ impl StorageView {
             )
     }
 
+    #[profiling::function]
     fn render_songs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (border, muted_fg, warning) = (theme.border, theme.muted_foreground, theme.warning);
@@ -372,6 +376,7 @@ impl StorageView {
 }
 
 impl Render for StorageView {
+    #[profiling::function]
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let danger = cx.theme().danger;
         div()

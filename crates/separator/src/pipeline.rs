@@ -11,6 +11,7 @@ use crate::download::download_model;
 use crate::models::ModelManifest;
 
 /// Makes sure `model` is installed, downloading it if a download location is configured.
+#[profiling::function]
 pub fn ensure_model(settings: &Settings, model: &str, job: &JobHandle) -> Result<()> {
     let dir = settings.models_dir();
     if ModelManifest::is_installed(&dir, model) {
@@ -36,6 +37,7 @@ pub fn ensure_model(settings: &Settings, model: &str, job: &JobHandle) -> Result
     }
 }
 
+#[profiling::function]
 pub fn separate_track(
     store: &Store,
     settings: &Settings,

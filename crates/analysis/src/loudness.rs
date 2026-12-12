@@ -56,6 +56,7 @@ fn k_weighting(sample_rate: f64) -> [Biquad; 2] {
     [shelf, highpass]
 }
 
+#[profiling::function]
 pub fn measure(audio: &AudioBuffer) -> Loudness {
     let ch = audio.channels.max(1);
     let frames = audio.frames();

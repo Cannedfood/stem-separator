@@ -127,6 +127,7 @@ pub(crate) fn device_choice(setting: &str) -> &'static (&'static str, &'static s
 }
 
 impl Wizard {
+    #[profiling::function]
     pub fn new(
         settings_path: PathBuf,
         base: Settings,
@@ -916,6 +917,7 @@ impl Wizard {
 
     // ---- run screen -----------------------------------------------------------------------
 
+    #[profiling::function]
     fn render_run(&self, run: &Arc<SetupRun>, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme();
         let (border, muted_fg, primary, warning, success) = (
@@ -1077,6 +1079,7 @@ impl Wizard {
 }
 
 impl Render for Wizard {
+    #[profiling::function]
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (bg, fg, border, muted_fg, primary) = (

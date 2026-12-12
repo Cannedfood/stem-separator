@@ -204,6 +204,7 @@ impl StemReader {
     }
 
     /// The frames `[start, start + len)` of the file; fewer where the file ends.
+    #[profiling::function]
     fn read(&mut self, start: usize, len: usize) -> Result<&[f32]> {
         let nothing = self.buffer.is_empty();
         if nothing && self.start != start
@@ -249,6 +250,7 @@ impl StemReader {
 
 /// Fills `out` with the song's frames from `start` on: read from the file, and brought to
 /// the song's rate where the file has another.
+#[profiling::function]
 fn render_chunk(
     reader: &mut StemReader,
     resampler: Option<&Resampler>,
@@ -381,6 +383,7 @@ fn stream_stem(
 }
 
 /// Reads a stem from start to end for its waveform, and caches that next to the file.
+#[profiling::function]
 fn draw_stem(
     song: Weak<Song>,
     path: &Path,
@@ -433,6 +436,7 @@ pub fn start_load(paths: &[PathBuf], sample_rate: u32) -> Result<Arc<SongLoad>> 
 }
 
 /// `start_load` with a chosen amount of memory for the audio of all stems together.
+#[profiling::function]
 pub fn start_load_within(
     paths: &[PathBuf],
     sample_rate: u32,
@@ -537,6 +541,7 @@ pub fn start_load_within(
 }
 
 /// Loads a song into memory as a whole before returning.
+#[profiling::function]
 pub fn load_song(paths: &[PathBuf], sample_rate: u32) -> Result<LoadedSong> {
     let load = start_load_within(paths, sample_rate, usize::MAX)?;
     while !(load.is_done() && load.song.stems.iter().all(|stem| stem.is_complete())) {
@@ -555,6 +560,7 @@ pub fn load_song(paths: &[PathBuf], sample_rate: u32) -> Result<LoadedSong> {
 }
 
 /// Computes and caches the peaks of an audio buffer that was just written to `path`.
+#[profiling::function]
 pub fn cache_peaks(path: &Path, audio: &crate::AudioBuffer) -> std::io::Result<()> {
     Peaks::compute(audio).save_cache(path)
 }

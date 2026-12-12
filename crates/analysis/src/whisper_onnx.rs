@@ -260,6 +260,7 @@ fn err(e: ort::Error) -> anyhow::Error {
 impl Whisper {
     /// Loads the model from its three files (see the top of this file); on the graphics
     /// card with `gpu`.
+    #[profiling::function]
     pub fn load(encoder: &Path, decoder: &Path, tokens: &Path, gpu: bool) -> Result<Self> {
         let encoder = load_session_on(encoder, gpu)?;
         let decoder = load_session_on(decoder, gpu)?;
@@ -369,6 +370,7 @@ impl Whisper {
 
     /// The model's input for one window: `[mel][frame]`, the audio filled up to 30 s with
     /// silence. Equals `whisper.log_mel_spectrogram`.
+    #[profiling::function]
     fn log_mel(&self, samples: &[f32]) -> Vec<f32> {
         let bins = NFFT / 2 + 1;
         let fft = RealFftPlanner::<f32>::new().plan_fft_forward(NFFT);
@@ -430,6 +432,7 @@ impl Whisper {
     }
 
     /// What the decoder needs to know of one window of audio.
+    #[profiling::function]
     fn encode(&mut self, samples: &[f32]) -> Result<Vec<DynValue>> {
         // A window the language was told from is not encoded a second time.
         let key = fingerprint(samples);
@@ -466,6 +469,7 @@ impl Whisper {
     /// other. An empty `cache` starts the texts: then `ids` are all tokens so far. With a
     /// filled cache `ids` is the one new token of each, and text `i` goes on from what
     /// text `sources[i]` was. `audio` is what [`Self::encode`] returned.
+    #[profiling::function]
     fn decode(
         &mut self,
         audio: &[DynValue],
@@ -525,6 +529,7 @@ impl Whisper {
     }
 
     /// How likely each language is for a window, as Whisper's codes.
+    #[profiling::function]
     fn language_odds(&mut self, audio: &[DynValue]) -> Result<Vec<(String, f32)>> {
         let logits = self
             .decode(audio, &[self.special.sot], &[0], &mut Vec::new())?
@@ -546,6 +551,7 @@ impl Whisper {
     /// The language of a song, as Whisper's code for it, from several passages of it (the
     /// first 30 s of each count). One passage alone misleads: where little is sung, the
     /// model guesses, and mostly English.
+    #[profiling::function]
     pub fn detect_language(&mut self, passages: &[&[f32]]) -> Result<String> {
         let mut total: HashMap<String, f32> = HashMap::new();
         for samples in passages {
@@ -620,6 +626,7 @@ impl Whisper {
     /// The most likely text of one window by a beam search: [`BEAMS`] texts are written
     /// side by side, and after every token the most likely [`BEAMS`] continuations of all
     /// of them go on.
+    #[profiling::function]
     fn beam_search(&mut self, audio: &[DynValue], language: i64) -> Result<Attempt> {
         let eot = self.special.eot;
         let prompt = [self.special.sot, language, self.special.transcribe].repeat(BEAMS);
@@ -757,6 +764,7 @@ impl Whisper {
     /// with far fewer tokens than that singing needs is written again as well: on music
     /// the model likes to answer half a minute with one short sentence, often one it made
     /// up, and neither of the other two signs shows that.
+    #[profiling::function]
     fn decode_window(
         &mut self,
         audio: &[DynValue],
@@ -899,6 +907,7 @@ impl Whisper {
     /// or `None` to let the model decide from the first 30 s. Returns the language and the
     /// words. `go_on` is told before every window how much of the audio is done, from 0 to
     /// 1, and stops the transcription by returning false.
+    #[profiling::function]
     pub fn transcribe(
         &mut self,
         samples: &[f32],

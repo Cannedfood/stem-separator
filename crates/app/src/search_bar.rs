@@ -98,6 +98,7 @@ pub fn matching_actions(query: &str) -> Vec<ActionId> {
 }
 
 impl SearchBar {
+    #[profiling::function]
     pub fn new(backend: Rc<Backend>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search songs and actions"));
@@ -128,6 +129,7 @@ impl SearchBar {
     }
 
     /// Looks the typed text up again; the cursor goes back to the first hit.
+    #[profiling::function]
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let query = self.input.read(cx).value().trim().to_string();
         let mut hits = Vec::new();
@@ -174,6 +176,7 @@ impl SearchBar {
 
     /// What is shown under the highlighted hit: the explanation of an action, if it has
     /// one, and what the tags of a song say besides title and artist.
+    #[profiling::function]
     fn render_detail(&self, hit: &Hit, cx: &App) -> Option<Div> {
         let detail = div()
             .pb_1p5()
@@ -194,6 +197,7 @@ impl SearchBar {
 
     /// The cover of the highlighted song, which stands left of its title and details; a
     /// gray box of the same size for a song without one, so every song looks alike.
+    #[profiling::function]
     fn render_cover(&self, hit: &Hit, cx: &App) -> Option<Div> {
         let Hit::Song(track) = hit else {
             return None;
@@ -212,6 +216,7 @@ impl SearchBar {
         })
     }
 
+    #[profiling::function]
     fn render_rows(&self, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
         let theme = cx.theme();
         let (muted, muted_fg, border) = (theme.muted, theme.muted_foreground, theme.border);
@@ -296,6 +301,7 @@ impl SearchBar {
             .collect()
     }
 
+    #[profiling::function]
     fn render_results(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (bg, border, muted_fg) = (theme.popover, theme.border, theme.muted_foreground);
@@ -343,6 +349,7 @@ impl SearchBar {
 }
 
 impl Render for SearchBar {
+    #[profiling::function]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let open = self.input.focus_handle(cx).is_focused(window);
         let placeholder_hint = actions::hint(ActionId::FocusSearch, cx);

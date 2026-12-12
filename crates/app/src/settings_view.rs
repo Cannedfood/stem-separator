@@ -75,6 +75,7 @@ pub struct SettingsView {
 impl EventEmitter<SettingsClosed> for SettingsView {}
 
 impl SettingsView {
+    #[profiling::function]
     pub fn new(
         settings_path: PathBuf,
         settings: Settings,
@@ -199,6 +200,7 @@ impl SettingsView {
     }
 
     /// Does one of this screen's actions (see `actions.rs`).
+    #[profiling::function]
     pub fn run_action(&mut self, id: ActionId, cx: &mut Context<Self>) {
         match id {
             ActionId::SettingsCancel => cx.emit(SettingsClosed::Cancelled),
@@ -280,6 +282,7 @@ impl SettingsView {
 }
 
 impl Render for SettingsView {
+    #[profiling::function]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (bg, fg, border, muted_fg, danger, warning) = (
