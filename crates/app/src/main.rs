@@ -79,8 +79,11 @@ impl Workspace {
             window,
             |this, _, event: &OpenTrack, window, cx| {
                 let id = event.0;
-                this.daw
-                    .update(cx, |daw, cx| daw.open_track(id, window, cx));
+                this.daw.update(cx, |daw, cx| {
+                    daw.open_track(id, window, cx);
+                    // Space plays the song that was just opened, also after a search.
+                    daw.focus(window, cx);
+                });
             },
         );
 

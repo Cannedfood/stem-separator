@@ -552,7 +552,7 @@ the side. Saving rebuilds the workspace. Changing a folder does not move existin
 
 **Keyboard shortcuts** (main window, not while typing in a text field): Space play/pause,
 Home rewind, Left/Right seek 5 s, `+`/`-` zoom, F fit, Esc clear selection, 1–9 mute stem,
-Alt+1–9 solo stem, N notes or waveform on all tracks, L lyrics, Ctrl+R song data dialog, Ctrl+Shift+R stems folder in the file manager, Ctrl+J queue, Ctrl+B hide or show the library and queue, Ctrl+F search, Ctrl+, settings, Ctrl+Q quit.
+Alt+1–9 solo stem, N notes or waveform on all tracks, L lyrics, Ctrl+R song data dialog, Ctrl+Shift+R stems folder in the file manager, Ctrl+J queue, Ctrl+B hide or show the library and queue, Ctrl+F search (then Up and Down pick a result and Enter opens it), Ctrl+, settings, Ctrl+Q quit.
 In the queue: Up/Down select a task, Delete or Backspace cancels it and what waits for it, Esc closes the queue.
 Markers: C puts the cursor in the name field of the selected chord, or else of the chord at
 the playhead (adds one where there is none), Shift+C new chord starting at the playhead; S

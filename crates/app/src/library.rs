@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui_kit::component::button::Button;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, MoveDown, MoveUp};
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -20,6 +20,10 @@ pub struct LibraryPanel {
     search: Entity<InputState>,
     tracks: Rc<Vec<Track>>,
     selected: Option<i64>,
+    /// The song Enter in the search field opens; Up and Down move it. Shown while the
+    /// search field has the keyboard.
+    cursor: Option<i64>,
+    scroll: UniformListScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -29,8 +33,15 @@ impl LibraryPanel {
     pub fn new(backend: Rc<Backend>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search songs"));
         let sub = cx.subscribe_in(&search, window, |this, _, event: &InputEvent, _, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.refresh(cx);
+            match event {
+                InputEvent::Change => {
+                    // A new search starts at its first result.
+                    this.cursor = None;
+                    this.refresh(cx);
+                    this.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                }
+                InputEvent::PressEnter { .. } => this.open_cursor(cx),
+                _ => {}
             }
         });
         let mut this = Self {
@@ -38,6 +49,8 @@ impl LibraryPanel {
             search,
             tracks: Rc::new(Vec::new()),
             selected: None,
+            cursor: None,
+            scroll: UniformListScrollHandle::new(),
             _subscriptions: vec![sub],
         };
         this.refresh(cx);
@@ -50,7 +63,35 @@ impl LibraryPanel {
             Ok(tracks) => self.tracks = Rc::new(tracks),
             Err(e) => eprintln!("library query failed: {e:#}"),
         }
+        // The cursor stays on its song while that is listed, else it is on the first one.
+        if !self.tracks.iter().any(|t| Some(t.id) == self.cursor) {
+            self.cursor = self.tracks.first().map(|t| t.id);
+        }
         cx.notify();
+    }
+
+    /// Moves the cursor up or down the list, stopping at its ends.
+    fn move_cursor(&mut self, step: isize, cx: &mut Context<Self>) {
+        if self.tracks.is_empty() {
+            return;
+        }
+        let at = self.tracks.iter().position(|t| Some(t.id) == self.cursor);
+        let next = match at {
+            Some(i) => (i as isize + step).clamp(0, self.tracks.len() as isize - 1) as usize,
+            None => 0,
+        };
+        self.cursor = Some(self.tracks[next].id);
+        self.scroll.scroll_to_item(next, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    /// Opens the song the cursor is on.
+    fn open_cursor(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.cursor {
+            self.selected = Some(id);
+            cx.emit(OpenTrack(id));
+            cx.notify();
+        }
     }
 
     fn add_folder(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -84,9 +125,13 @@ impl LibraryPanel {
     fn render_rows(
         &mut self,
         range: Range<usize>,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<Stateful<Div>> {
+        // The cursor only means something while Enter would act on it.
+        let cursor = self
+            .cursor
+            .filter(|_| self.search.focus_handle(cx).is_focused(window));
         let theme = cx.theme();
         let (hover, active, muted_fg, primary) = (
             theme.list_hover,
@@ -133,10 +178,14 @@ impl LibraryPanel {
                     .v_flex()
                     .justify_center()
                     .cursor_pointer()
+                    .border_l_2()
+                    .border_color(gpui_kit::transparent_black())
                     .when(self.selected == Some(id), |d| d.bg(active))
+                    .when(cursor == Some(id), |d| d.bg(hover).border_color(primary))
                     .hover(|s| s.bg(hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.selected = Some(id);
+                        this.cursor = Some(id);
                         cx.emit(OpenTrack(id));
                         cx.notify();
                     }))
@@ -210,7 +259,20 @@ impl Render for LibraryPanel {
             .bg(bg)
             .border_r_1()
             .border_color(border)
-            .child(div().p_2().child(Input::new(&self.search).cleanable(true)))
+            .child(
+                div()
+                    .p_2()
+                    // Up and Down do nothing in a one-line field: they move through the results.
+                    .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+                        this.move_cursor(-1, cx);
+                        cx.stop_propagation();
+                    }))
+                    .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
+                        this.move_cursor(1, cx);
+                        cx.stop_propagation();
+                    }))
+                    .child(Input::new(&self.search).cleanable(true)),
+            )
             .child(if count == 0 {
                 div()
                     .flex_1()
@@ -232,7 +294,9 @@ impl Render for LibraryPanel {
                     .flex_1()
                     .min_h_0()
                     .child(
-                        uniform_list("tracks", count, cx.processor(Self::render_rows)).size_full(),
+                        uniform_list("tracks", count, cx.processor(Self::render_rows))
+                            .track_scroll(&self.scroll)
+                            .size_full(),
                     )
                     .into_any_element()
             })
