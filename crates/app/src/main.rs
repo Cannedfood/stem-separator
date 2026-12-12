@@ -174,6 +174,9 @@ impl Workspace {
                 .library
                 .update(cx, |library, cx| library.add_folder(cx)),
             ActionId::OpenStorage => self.open_storage(window, cx),
+            ActionId::SortLibrary(order) => self
+                .library
+                .update(cx, |library, cx| library.set_order(order, cx)),
             _ => self
                 .daw
                 .update(cx, |daw, cx| daw.run_action(id, window, cx)),

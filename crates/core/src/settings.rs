@@ -23,6 +23,9 @@ pub struct Settings {
     pub setup_completed: bool,
     /// The library and queue on the left are hidden, leaving the whole window to the song.
     pub sidebar_collapsed: bool,
+    /// How the library is sorted: `title`, `artist`, `album` or `added`
+    /// (`store::TrackOrder`).
+    pub library_order: String,
     pub separation: SeparationSettings,
     pub analysis: AnalysisSettings,
     pub audio: AudioSettings,
@@ -94,6 +97,7 @@ impl Default for Settings {
             library_folders: Vec::new(),
             setup_completed: false,
             sidebar_collapsed: false,
+            library_order: "artist".into(),
             separation: SeparationSettings::default(),
             analysis: AnalysisSettings::default(),
             audio: AudioSettings::default(),

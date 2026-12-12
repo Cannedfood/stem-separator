@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
 
 use gpui_kit::{App, Global, KeyContext, Keystroke};
+use stemsep_core::store::TrackOrder;
 
 /// One thing the app can be told to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -62,6 +63,7 @@ pub enum ActionId {
     RescanLibrary,
     AddFolder,
     OpenStorage,
+    SortLibrary(TrackOrder),
     // Queue
     ToggleQueue,
     QueueClose,
@@ -449,6 +451,25 @@ fn build() -> Vec<ActionInfo> {
         Main,
         &[],
     );
+
+    for (order, name) in [
+        (TrackOrder::Title, "Sort the library by title"),
+        (TrackOrder::Artist, "Sort the library by artist"),
+        (TrackOrder::Album, "Sort the library by album"),
+        (
+            TrackOrder::Added,
+            "Sort the library by when songs were added",
+        ),
+    ] {
+        add(
+            SortLibrary(order),
+            &format!("sort-{}", order.key()),
+            name,
+            g,
+            Main,
+            &[],
+        );
+    }
 
     let g = "Queue";
     add(
