@@ -39,21 +39,47 @@ export STEMSEP_HEADLESS_DIR=$work/headless
 trap '$H stop >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
 
 echo "building the app and the demo library"
-cargo build --quiet -p stem-app
-song=$(cargo run --quiet -p stem-cli --example demo_library -- "$work/library")
-
+cargo build --quiet -p stem-app -p stem-cli --bin stem --example demo_library
 $H start 1280x800 $SCALE >/dev/null
-app() { $H run STEMSEP_CONFIG_DIR="$work/library/config" STEMSEP_OPEN_TRACK="$song" "$@" >/dev/null; }
-key() { $H key "$@"; sleep 0.3; }
+song=$(target/debug/examples/demo_library "$work/library")
 
-# Cuts X Y W H (in window positions) out of a screenshot and puts it in place of the
-# picture NAME, unless that already shows the same.
+# Nothing below waits a fixed time. The app says when it has nothing left to load
+# (STEMSEP_LOG_IDLE), and a picture is taken once the screen has stopped changing.
+idle() {
+  for _ in $(seq 600); do
+    grep -qx idle "$STEMSEP_HEADLESS_DIR/app.log" 2>/dev/null && return
+    sleep 0.05
+  done
+  echo "the app did not finish loading; its output: $($H log | tail -n 3)" >&2
+  exit 1
+}
+# Leaves in $work/shot.png a screenshot that three in a row agreed on.
+settle() {
+  local same=0
+  $H shot "$work/shot.png"
+  for _ in $(seq 200); do
+    sleep 0.15
+    $H shot "$work/next.png"
+    if cmp -s "$work/shot.png" "$work/next.png"; then
+      ((++same < 2)) || return 0
+    else
+      same=0
+      mv "$work/next.png" "$work/shot.png"
+    fi
+  done
+  echo "the screen keeps changing" >&2
+  exit 1
+}
+
+# Cuts X Y W H (in window positions) out of a screenshot of the settled screen and puts it
+# in place of the picture NAME, unless that already shows the same.
 changed=0
 picture() {
   local name=$1 x=$2 y=$3 w=$4 h=$5 shot=$work/shot.png new=$work/$1
-  $H shot "$shot"
+  settle
+  # Barely compressed: this file is only compared, and packed well if it is kept.
   magick "$shot" -crop "$((w * SCALE))x$((h * SCALE))+$((x * SCALE))+$((y * SCALE))" +repage \
-    -strip -define png:exclude-chunks=date,time -define png:compression-level=9 "$new"
+    -define png:compression-level=1 "$new"
   # A window that did not come up is one colour, or two.
   if (($(magick identify -format %k "$new") < 16)); then
     echo "  $name: the picture is blank; the app's output: $($H log | tail -n 3)" >&2
@@ -67,37 +93,35 @@ picture() {
   if [[ $check ]]; then
     echo "  $name: would change"
   else
-    cp "$new" "$assets/$name"
+    magick "$new" -strip -define png:exclude-chunks=date,time -define png:compression-level=9 \
+      "$assets/$name"
     echo "  $name: replaced"
   fi
 }
 
 echo "taking the pictures"
 
-# The analysis dialog. First, because the app does not start again in a session in which
-# keys were pressed (see the run-headless skill).
-app STEMSEP_OPEN_STEMS_DIALOG=1
-sleep 6
+# The app is started once: with the analysis dialog open, which is closed for the other
+# pictures.
 $H move 1200 790        # off anything that reacts to the pointer
-sleep 2                 # the waveform task leaves the queue view
+$H run STEMSEP_CONFIG_DIR="$work/library/config" STEMSEP_OPEN_TRACK="$song" \
+  STEMSEP_OPEN_STEMS_DIALOG=1 STEMSEP_LOG_IDLE=1 >/dev/null
+idle                    # the window, the stems, their waveforms; the queue view has gone
 picture song-data.png 280 16 720 768
 
 # The main window: the whole song, the first chorus looped, the playhead a few bars in.
-app
-sleep 6                 # the window, the stems, their waveforms
-key f                   # show the whole song
-key l                   # no lyrics lane: four tracks fill the window
+$H key -k Escape        # closes the dialog
+settle                  # a click or key meant for the window would still go to the dialog
+$H key f                # show the whole song
+$H key l                # no lyrics lane: four tracks fill the window
 $H click 730 143        # the first chorus: selects and loops it
-sleep 0.3
-key -k Home             # to the start of the loop
-for _ in 1 2 3 4 5; do key -k Right; done
+$H key -k Home          # to the start of the loop
+$H key -k Right -k Right -k Right -k Right -k Right
 $H move 900 740
-sleep 2
 picture app.png 0 0 1280 800
 
 # A close-up of the timeline with the chord lane: the same, zoomed in.
-for _ in 1 2 3 4 5; do key =; done
-sleep 0.5
+$H key =====
 picture chords.png 300 80 980 410
 
 if [[ $check && $changed == 1 ]]; then

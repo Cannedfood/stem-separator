@@ -52,6 +52,8 @@ struct Workspace {
     /// `Store::songs_generation` as of the last tick.
     last_songs: u64,
     was_active: bool,
+    /// With `STEMSEP_LOG_IDLE`: whether the last tick found nothing left to wait for.
+    was_idle: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -153,6 +155,7 @@ impl Workspace {
             storage,
             last_generation: 0,
             was_active: false,
+            was_idle: false,
             _subscriptions: vec![sub, queue_sub, open_storage_sub, storage_sub, search_sub],
         }
     }
@@ -272,6 +275,13 @@ impl Workspace {
             self.daw.update(cx, |daw, cx| daw.focus(window, cx));
         }
         self.was_active = active;
+        // For taking pictures without a person watching (tools/screenshots.sh): says when
+        // the song is loaded, no task runs and the queue view has gone.
+        let idle = !active && !self.queue.read(cx).shown() && !self.daw.read(cx).is_loading();
+        if idle && !self.was_idle && std::env::var_os("STEMSEP_LOG_IDLE").is_some() {
+            eprintln!("idle");
+        }
+        self.was_idle = idle;
     }
 }
 

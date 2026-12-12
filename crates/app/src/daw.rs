@@ -781,6 +781,11 @@ impl DawView {
         self.open(track_id, None, window, cx);
     }
 
+    /// Whether the audio of the open song is still being read.
+    pub fn is_loading(&self) -> bool {
+        self.loading.is_some()
+    }
+
     /// Opens a song showing the stems made with `model` (`None`: the most recent ones).
     #[profiling::function]
     fn open(

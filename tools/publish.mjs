@@ -17,6 +17,10 @@
 //
 // Needs Node.js 18 or later and nothing else, so it runs on Linux, macOS and Windows.
 //
+// A run that finds nothing changed is meant to take seconds: the website's packages are
+// installed only when website/package-lock.json changed, and the build converts only the
+// pictures that changed (website/.cache keeps the others).
+//
 // The app is built as every build of this checkout is: with the project's own ONNX Runtime
 // (onnxruntime/lib, which tools/onnxruntime/build.sh makes), unless that was turned
 // off in .cargo/config.toml. With it, the archive holds the executable alone.
@@ -64,6 +68,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -178,6 +183,18 @@ function takeScreenshots() {
   else if (result.status !== 0) process.exit(result.status ?? 1);
 }
 
+// Installs what the website is built with, unless that is there already: `npm ci` deletes
+// node_modules and puts it back, so it is only run when package-lock.json is not the one
+// node_modules was installed from.
+function installPackages() {
+  const website = join(repo, 'website');
+  const stamp = join(website, 'node_modules/.installed-from');
+  const lock = createHash('sha256').update(readFileSync(join(website, 'package-lock.json'))).digest('hex');
+  if (existsSync(stamp) && readFileSync(stamp, 'utf8') === lock) return;
+  run('npm ci', website);
+  writeFileSync(stamp, lock);
+}
+
 // Puts dist/site together: the website, download/<archive> with the app, and models/.
 function bundleSite() {
   const os = { linux: 'linux', darwin: 'macos', win32: 'windows' }[process.platform];
@@ -239,7 +256,7 @@ if (!skipBuild) {
     run('cargo build --release -p stem-app');
   }
   takeScreenshots();
-  run('npm ci', join(repo, 'website'));
+  installPackages();
   run('npm run build', join(repo, 'website'));
   if (bundle) bundleSite();
 }
