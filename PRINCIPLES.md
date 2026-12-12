@@ -25,7 +25,8 @@ Some of the goals described later are not yet met:
   is research-only, and on Meta's own data), and that the 6-stem model is likely
   non-commercial (CC BY-NC). The app does not yet say this where a model is picked.
 * The models are credited on the website, but nowhere in the app.
-* The song files (JSON in each song's folder) are described in `PLAN.md` §3, but there is no
+* The song files (JSON in each song's folder) are described in
+  `crates/core/src/store/song_files.rs`, but there is no
   schema file for other programs to check against, and no promise yet about how the format
   changes between versions.
 
