@@ -1,5 +1,6 @@
 - `PRINCIPLES.md` states the goal of the project and the principles to decide by; read it before designing a feature.
 - Ocassionally run `cargo clippy --fix --allow-dirty --allow-staged --all` and `cargo fmt` to make sure the coding style is consistent.
+- All development happens on `main`: commit there directly, without a branch or a pull request, unless asked for one. Push only when asked.
 - Performance instrumentation is behind the `profile` feature of the app and the CLI (`crates/core/src/profiler.rs`). Put `#[profiling::function]` on new functions that run on the UI thread per frame or per input (render, paint, event handlers, database calls) and on the steps of long background work, not on small helpers called in a loop.
 - This app should be cross-platform (MacOS, Windows, Linux) and compatible with most hardware.
 - Never start the app on the user's screen. To run, screenshot or click through it, follow `.claude/skills/run-headless/SKILL.md` (headless Wayland session).
