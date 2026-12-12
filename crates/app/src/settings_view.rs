@@ -1,19 +1,23 @@
 //! Settings screen: everything the setup wizard asked, editable later.
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::progress::Progress;
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use stem_audio::encode::StemFormat;
 use stem_core::Settings;
 use stem_core::settings::free_space;
-use stem_separation::models::{ANALYSIS_MODELS, CATALOG, ModelManifest, is_url};
+use stem_separation::models::{ANALYSIS_MODELS, CATALOG, CatalogEntry, ModelManifest, is_url};
 
 use crate::actions::{ActionId, Step, tip};
+use crate::backend::{Backend, ModelState, model_state};
 use crate::wizard::{DEVICES, can_create_in, device_choice, format_size, stem_format_choice};
 
 /// The sections of the screen, in order; also the entries of the table of contents.
@@ -52,6 +56,8 @@ pub enum SettingsClosed {
 }
 
 pub struct SettingsView {
+    /// For the downloads of models: they are tasks of the queue, like everywhere else.
+    backend: Rc<Backend>,
     settings_path: PathBuf,
     original: Settings,
     folders: Vec<PathBuf>,
@@ -76,12 +82,9 @@ impl EventEmitter<SettingsClosed> for SettingsView {}
 
 impl SettingsView {
     #[profiling::function]
-    pub fn new(
-        settings_path: PathBuf,
-        settings: Settings,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(backend: Rc<Backend>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let settings_path = backend.settings_path.clone();
+        let settings = backend.settings.borrow().clone();
         let source_text = settings
             .separation
             .models_base_url
@@ -96,7 +99,30 @@ impl SettingsView {
         // The screen's shortcuts need the focus inside it.
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        // Keeps the progress of a download moving; nothing is drawn anew while none runs
+        // or ends.
+        cx.spawn(async move |this, cx| {
+            let mut last = None;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let alive = this.update(cx, |this, cx| {
+                    let jobs = &this.backend.jobs;
+                    let now = (jobs.generation(), jobs.has_active());
+                    if now.1 || last != Some(now) {
+                        last = Some(now);
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         Self {
+            backend,
             focus,
             scroll: ScrollHandle::new(),
             settings_path,
@@ -222,6 +248,130 @@ impl SettingsView {
         }
     }
 
+    /// True if the folder the models are in or the place they come from was changed and
+    /// not saved: a download would go by the saved settings, not by what the screen shows.
+    fn model_settings_unsaved(&self, cx: &App) -> bool {
+        let saved = &self.original;
+        let source = self.source_text(cx);
+        self.data_dir != saved.data_dir
+            || source
+                != saved
+                    .separation
+                    .models_base_url
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+    }
+
+    /// The right-hand side of a model's row: whether it is installed, and if not, the way
+    /// to fetch it now, how far that is and the way to stop it, or why it failed.
+    #[profiling::function]
+    fn model_status(
+        &self,
+        index: usize,
+        m: &'static CatalogEntry,
+        unsaved: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = cx.theme();
+        let (muted_fg, danger) = (theme.muted_foreground, theme.danger);
+        let name = m.name;
+        let installed = ModelManifest::is_installed(&self.data_dir.join("models"), name);
+        let job = self.backend.jobs.find(&Backend::model_key(name));
+        let state = model_state(installed, job.as_ref());
+        let text = |t: String| div().text_xs().text_color(muted_fg).child(t);
+        let download = |label: &'static str, cx: &mut Context<Self>| {
+            Button::new(("model-download", index))
+                .small()
+                .label(label)
+                .disabled(unsaved)
+                .tooltip(if unsaved {
+                    "Save the settings first: the data folder or the model source was changed"
+                } else {
+                    "Fetch the model now instead of when it is first used"
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.backend.download_model(name);
+                    cx.notify();
+                }))
+        };
+        let cancel = |stopping: bool, cx: &mut Context<Self>| {
+            let id = job.as_ref().map(|j| j.id);
+            Button::new(("model-cancel", index))
+                .small()
+                .label(if stopping { "Stopping…" } else { "Cancel" })
+                .disabled(stopping)
+                .tooltip("Stop the download; the next one goes on from what was fetched")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(id) = id {
+                        this.backend.jobs.cancel(id);
+                    }
+                    cx.notify();
+                }))
+        };
+        let row = div().h_flex().flex_shrink_0().gap_3();
+        match state {
+            ModelState::Installed => row.child(text("Installed".into())),
+            ModelState::Missing => row
+                .child(text(format!(
+                    "Fetched when first used · about {}",
+                    format_size(m.approx_size)
+                )))
+                .child(download("Download", cx)),
+            ModelState::Waiting => row
+                .child(text(format!(
+                    "Waiting to download · about {}",
+                    format_size(m.approx_size)
+                )))
+                .child(cancel(false, cx)),
+            ModelState::Downloading {
+                done,
+                total,
+                message,
+                stopping,
+            } => {
+                let fraction = if total > 0 {
+                    (done as f32 / total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                // The file is checked once it is all there, which takes a moment.
+                let label = if total == 0 || done >= total {
+                    if message.is_empty() {
+                        "Starting…".to_string()
+                    } else {
+                        format!("{message}…")
+                    }
+                } else {
+                    format!(
+                        "Downloading · {} of {} · {:.0}%",
+                        format_size(done),
+                        format_size(total),
+                        fraction * 100.0
+                    )
+                };
+                row.child(
+                    div()
+                        .v_flex()
+                        .gap_1()
+                        .w(px(230.0))
+                        .child(text(label))
+                        .child(Progress::new(("model-progress", index)).value(fraction * 100.0)),
+                )
+                .child(cancel(stopping, cx))
+            }
+            ModelState::Failed(why) => row
+                .child(
+                    div()
+                        .max_w(px(260.0))
+                        .text_xs()
+                        .text_color(danger)
+                        .child(format!("Download failed: {why}")),
+                )
+                .child(download("Try again", cx)),
+        }
+    }
+
     fn section(title: &'static str, text: Option<String>, cx: &App) -> Div {
         div()
             .v_flex()
@@ -304,7 +454,7 @@ impl Render for SettingsView {
             || self.stems_dir() != self.original.stems_dir();
         let problems = self.problems(cx);
         let blocked = !problems.is_empty();
-        let models_dir = self.data_dir.join("models");
+        let unsaved = self.model_settings_unsaved(cx);
 
         let folder_rows: Vec<_> = self
             .folders
@@ -345,7 +495,7 @@ impl Render for SettingsView {
             .map(|(i, m)| {
                 let name = m.name;
                 let selected = self.default_model == name;
-                let installed = ModelManifest::is_installed(&models_dir, name);
+                let status = self.model_status(i, m, unsaved, cx);
                 let b = Button::new(("default-model", i))
                     .small()
                     .label(if selected {
@@ -368,14 +518,7 @@ impl Render for SettingsView {
                             .child(div().text_sm().child(name))
                             .child(div().text_xs().text_color(muted_fg).child(m.description)),
                     )
-                    .child(div().text_xs().text_color(muted_fg).child(if installed {
-                        "Installed".to_string()
-                    } else {
-                        format!(
-                            "Fetched when first used · about {}",
-                            format_size(m.approx_size)
-                        )
-                    }))
+                    .child(status)
                     .child(
                         (if selected { b.primary() } else { b }).on_click(cx.listener(
                             move |this, _, _, cx| {
@@ -384,6 +527,30 @@ impl Render for SettingsView {
                             },
                         )),
                     )
+            })
+            .collect();
+
+        let analysis_rows: Vec<_> = ANALYSIS_MODELS
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                div()
+                    .h_flex()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(border)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .v_flex()
+                            .child(div().text_sm().child(m.name))
+                            .child(div().text_xs().text_color(muted_fg).child(m.description)),
+                    )
+                    .child(self.model_status(CATALOG.len() + i, m, unsaved, cx))
             })
             .collect();
 
@@ -558,30 +725,7 @@ impl Render for SettingsView {
                                 "When off, use \"Analyse\" in a song's data dialog. A tempo map you made yourself is never replaced automatically.",
                             )),
                     )
-                    .children(ANALYSIS_MODELS.iter().map(|m| {
-                        let installed = ModelManifest::is_installed(&models_dir, m.name);
-                        div()
-                            .h_flex()
-                            .gap_3()
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(border)
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .v_flex()
-                                    .child(div().text_sm().child(m.name))
-                                    .child(div().text_xs().text_color(muted_fg).child(m.description)),
-                            )
-                            .child(div().text_xs().text_color(muted_fg).child(if installed {
-                                "Installed".to_string()
-                            } else {
-                                format!("Fetched when first used · about {}", format_size(m.approx_size))
-                            }))
-                    })),
+                    .children(analysis_rows),
             )
             .child(
                 div()

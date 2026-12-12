@@ -9,11 +9,10 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use stem_core::jobs::JobStatus;
 use stem_core::store::SongUsage;
 use stem_separation::models::{ANALYSIS_MODELS, CATALOG, installed_size, remove_model};
 
-use crate::backend::Backend;
+use crate::backend::{Backend, ModelState, model_state};
 
 /// Stems or a song folder were removed: whoever shows songs looks at them again.
 pub struct StorageChanged;
@@ -126,18 +125,19 @@ impl StorageView {
                 let size = installed_size(&models_dir, name);
                 total += size;
                 let job = self.backend.jobs.find(&Backend::model_key(name));
-                let (status, bad) = match &job {
-                    Some(j) if j.status == JobStatus::Queued => ("Waiting".to_string(), false),
-                    Some(j) if j.status == JobStatus::Running => (
-                        format!("Downloading… {:.0}%", j.fraction().unwrap_or(0.0) * 100.0),
-                        false,
-                    ),
-                    Some(j) if j.status == JobStatus::Failed && size == 0 => (
-                        format!("Download failed: {}", j.error.clone().unwrap_or_default()),
-                        true,
-                    ),
-                    _ if size > 0 => (format!("Installed · {}", format_bytes(size)), false),
-                    _ => (
+                let (status, bad) = match model_state(size > 0, job.as_ref()) {
+                    ModelState::Waiting => ("Waiting".to_string(), false),
+                    ModelState::Downloading { done, total, .. } => {
+                        let percent = if total > 0 {
+                            done as f32 / total as f32 * 100.0
+                        } else {
+                            0.0
+                        };
+                        (format!("Downloading… {percent:.0}%"), false)
+                    }
+                    ModelState::Failed(why) => (format!("Download failed: {why}"), true),
+                    ModelState::Installed => (format!("Installed · {}", format_bytes(size)), false),
+                    ModelState::Missing => (
                         format!("Not installed · about {}", format_bytes(m.approx_size)),
                         false,
                     ),

@@ -479,9 +479,8 @@ impl Shell {
         };
         let workspace = workspace.clone();
         workspace.read(cx).backend.transport.pause();
-        let path = workspace.read(cx).backend.settings_path.clone();
-        let settings = workspace.read(cx).backend.settings.borrow().clone();
-        let view = cx.new(|cx| SettingsView::new(path, settings, window, cx));
+        let backend = workspace.read(cx).backend.clone();
+        let view = cx.new(|cx| SettingsView::new(backend, window, cx));
         self._subscription = Some(cx.subscribe_in(
             &view,
             window,
@@ -495,7 +494,20 @@ impl Shell {
                         Screen::Workspace(workspace.clone())
                     }
                     // Rebuild everything from the saved settings: storage locations may have changed.
-                    SettingsClosed::Saved => Self::workspace(window, cx),
+                    SettingsClosed::Saved => {
+                        // The queue goes with the old workspace, and what runs in it is
+                        // stopped. A model download is taken along: it goes on from what
+                        // was fetched, by the settings as they are now.
+                        let downloading = workspace.read(cx).backend.models_downloading();
+                        let screen = Self::workspace(window, cx);
+                        if let Screen::Workspace(new) = &screen {
+                            let backend = new.read(cx).backend.clone();
+                            for model in &downloading {
+                                backend.download_model(model);
+                            }
+                        }
+                        screen
+                    }
                 };
                 cx.notify();
             },

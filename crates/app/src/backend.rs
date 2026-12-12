@@ -7,7 +7,7 @@ use anyhow::Result;
 use stem_analysis::{Overwrite, steps};
 use stem_audio::engine::{Engine, Transport};
 use stem_audio::export::{Export, Exported};
-use stem_core::jobs::{JobHandle, JobStatus, Jobs, Lane, Summary, Task};
+use stem_core::jobs::{JobHandle, JobSnapshot, JobStatus, Jobs, Lane, Summary, Task};
 use stem_core::{Settings, Store, scanner};
 use stem_separation::models::ModelManifest;
 use stem_separation::pipeline;
@@ -172,31 +172,30 @@ impl Backend {
         format!("model:{model}")
     }
 
-    /// Queues the download of a model that is not installed.
+    /// Queues the download of a model that is not installed. Does nothing if it is already
+    /// waiting or running, whoever asked for it.
+    #[profiling::function]
     pub fn download_model(&self, model: &str) {
         self.model_task(model, self.jobs.new_batch());
+    }
+
+    /// The models whose download is waiting or running.
+    pub fn models_downloading(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .jobs
+            .snapshot()
+            .iter()
+            .filter(|j| j.is_active())
+            .filter_map(|j| j.key.strip_prefix("model:").map(str::to_string))
+            .collect();
+        names.dedup();
+        names
     }
 
     /// The task that fetches `model`, if it is not installed: the one already in the queue,
     /// or a new one.
     fn model_task(&self, model: &str, batch: u64) -> Option<u64> {
-        let settings = self.settings.borrow().clone();
-        if ModelManifest::is_installed(&settings.models_dir(), model) {
-            return None;
-        }
-        let key = Self::model_key(model);
-        if let Some(job) = self.jobs.find(&key).filter(|j| j.is_active()) {
-            return Some(job.id);
-        }
-        let name = model.to_string();
-        Some(
-            self.jobs.add(
-                Task::new(Lane::Io, key, format!("Download {model}"))
-                    .group("Models")
-                    .batch(batch),
-                move |job| pipeline::ensure_model(&settings, &name, job),
-            ),
-        )
+        queue_model(&self.jobs, self.settings.borrow().clone(), model, batch)
     }
 
     /// Queues the separation of a song: the model download if it is needed, then the
@@ -592,6 +591,69 @@ pub fn format_duration(seconds: f64) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
+/// What a list of models shows for one model.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ModelState {
+    /// Not on disk, and nothing is fetching it.
+    Missing,
+    /// Its download is in the queue behind others.
+    Waiting,
+    /// `total` is 0 until the size is known; `stopping` once it was asked to stop.
+    Downloading {
+        done: u64,
+        total: u64,
+        message: String,
+        stopping: bool,
+    },
+    Installed,
+    /// The last download ended with this error.
+    Failed(String),
+}
+
+/// The state of a model, from whether it is on disk and the most recent task that fetches
+/// it (`Jobs::find` with [`Backend::model_key`]). A download that was cancelled leaves the
+/// model missing: what it fetched is kept on disk, and the next one goes on from there.
+pub fn model_state(installed: bool, job: Option<&JobSnapshot>) -> ModelState {
+    match job {
+        Some(j) if j.status == JobStatus::Queued => ModelState::Waiting,
+        Some(j) if j.status == JobStatus::Running => ModelState::Downloading {
+            done: j.done,
+            total: j.total,
+            message: j.message.clone(),
+            stopping: j.cancelling,
+        },
+        _ if installed => ModelState::Installed,
+        Some(j) if j.status == JobStatus::Failed => {
+            ModelState::Failed(j.error.clone().unwrap_or_default())
+        }
+        _ => ModelState::Missing,
+    }
+}
+
+/// The task that fetches `model` into the models folder of `settings`, if it is not
+/// installed: the one already waiting or running in `jobs`, or a new one. Every download
+/// goes through here (the button of a list of models, a separation, an analysis, the
+/// lyrics), so a model is never fetched twice at the same time, and what needs it waits for
+/// the one task.
+fn queue_model(jobs: &Jobs, settings: Settings, model: &str, batch: u64) -> Option<u64> {
+    if ModelManifest::is_installed(&settings.models_dir(), model) {
+        return None;
+    }
+    let key = Backend::model_key(model);
+    if let Some(job) = jobs.find(&key).filter(|j| j.is_active()) {
+        return Some(job.id);
+    }
+    let name = model.to_string();
+    Some(
+        jobs.add(
+            Task::new(Lane::Io, key, format!("Download {model}"))
+                .group("Models")
+                .batch(batch),
+            move |job| pipeline::ensure_model(&settings, &name, job),
+        ),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -678,5 +740,169 @@ mod tests {
             JobStatus::Failed
         );
         release.store(true, Ordering::Relaxed);
+    }
+
+    /// A queue that runs one I/O task at a time, and settings whose data folder is a new,
+    /// empty folder of the test `name` and that name no model source.
+    fn model_sandbox(name: &str) -> (Jobs, Settings, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("stem-models-{}-{name}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut settings = Settings {
+            data_dir: dir.join("data"),
+            ..Default::default()
+        };
+        settings.separation.models_base_url = None;
+        let capacity = stem_core::jobs::Capacity {
+            io: 1,
+            ..Default::default()
+        };
+        (Jobs::with_capacity(capacity), settings, dir)
+    }
+
+    /// Takes the only place for I/O tasks until `release` is set.
+    fn hold_io(jobs: &Jobs, key: &str, release: &Arc<AtomicBool>) -> u64 {
+        let release = release.clone();
+        jobs.submit(Lane::Io, key, "Hold", move |job| {
+            job.set_total(760);
+            job.set_done(190);
+            job.set_message("Downloading file");
+            while !release.load(Ordering::Relaxed) && !job.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            job.check_cancelled()
+        })
+    }
+
+    fn wait_idle(jobs: &Jobs) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while jobs.has_active() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!jobs.has_active());
+    }
+
+    fn wait_running(jobs: &Jobs, key: &str) -> JobSnapshot {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let job = jobs.find(key).unwrap();
+            if job.status == JobStatus::Running && job.total > 0 && !job.message.is_empty() {
+                return job;
+            }
+            assert!(Instant::now() < deadline, "{key} did not start");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// A model is fetched by one task, whoever asks and how often; when that task failed,
+    /// the row says why and the next request starts a new one.
+    #[test]
+    fn a_model_is_downloaded_by_one_task_at_a_time() {
+        let (jobs, settings, dir) = model_sandbox("once");
+        let key = Backend::model_key("beat_this");
+        assert_eq!(
+            model_state(false, jobs.find(&key).as_ref()),
+            ModelState::Missing
+        );
+
+        let release = Arc::new(AtomicBool::new(false));
+        hold_io(&jobs, "other", &release);
+        // The button, then a separation and an analysis that need the model.
+        let first = queue_model(&jobs, settings.clone(), "beat_this", jobs.new_batch()).unwrap();
+        for _ in 0..2 {
+            let again = queue_model(&jobs, settings.clone(), "beat_this", jobs.new_batch());
+            assert_eq!(again, Some(first));
+        }
+        let downloads = |jobs: &Jobs| jobs.snapshot().iter().filter(|j| j.key == key).count();
+        assert_eq!(downloads(&jobs), 1);
+        assert_eq!(
+            model_state(false, jobs.find(&key).as_ref()),
+            ModelState::Waiting
+        );
+        // Another model gets a task of its own.
+        let other = queue_model(&jobs, settings.clone(), "htdemucs", jobs.new_batch()).unwrap();
+        assert_ne!(other, first);
+
+        // No model source is set, so the download fails once it gets its turn.
+        release.store(true, Ordering::Relaxed);
+        wait_idle(&jobs);
+        match model_state(false, jobs.find(&key).as_ref()) {
+            ModelState::Failed(why) => assert!(why.contains("no model source"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        let retry = queue_model(&jobs, settings, "beat_this", jobs.new_batch()).unwrap();
+        assert_ne!(retry, first);
+        assert_eq!(downloads(&jobs), 2);
+        wait_idle(&jobs);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A running download shows how far it is; cancelled, it leaves the model missing, to
+    /// be started again.
+    #[test]
+    fn a_running_download_shows_progress_and_can_be_cancelled() {
+        let (jobs, _, dir) = model_sandbox("progress");
+        let key = Backend::model_key("whisper-2");
+        let release = Arc::new(AtomicBool::new(false));
+        let id = hold_io(&jobs, &key, &release);
+        let job = wait_running(&jobs, &key);
+        let downloading = |stopping| ModelState::Downloading {
+            done: 190,
+            total: 760,
+            message: "Downloading file".into(),
+            stopping,
+        };
+        assert_eq!(model_state(false, Some(&job)), downloading(false));
+
+        jobs.cancel(id);
+        let job = jobs.find(&key).unwrap();
+        if job.status == JobStatus::Running {
+            assert_eq!(model_state(false, Some(&job)), downloading(true));
+        }
+        wait_idle(&jobs);
+        let job = jobs.find(&key).unwrap();
+        assert_eq!(job.status, JobStatus::Cancelled);
+        assert_eq!(model_state(false, Some(&job)), ModelState::Missing);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Once the model is on disk it is installed, whatever happened to earlier downloads,
+    /// and nothing is queued for it any more.
+    #[test]
+    fn an_installed_model_needs_no_download() {
+        let (jobs, mut settings, dir) = model_sandbox("installed");
+        let source = dir.join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("tiny.onnx"), b"model").unwrap();
+        let sha = stem_separation::models::sha256_file(&source.join("tiny.onnx")).unwrap();
+        let manifest = format!(
+            r#"{{"name":"tiny","sources":[],"sample_rate":44100,"channels":2,
+                "segment_samples":1,"nfft":1,"hop":1,
+                "files":[{{"file":"tiny.onnx","sha256":"{sha}","size":5,"weights":[]}}]}}"#
+        );
+        std::fs::write(source.join("tiny.json"), manifest).unwrap();
+        let key = Backend::model_key("tiny");
+
+        // A first try without a source fails; with the folder as the source it installs.
+        queue_model(&jobs, settings.clone(), "tiny", 0).unwrap();
+        wait_idle(&jobs);
+        settings.separation.models_base_url = Some(source.display().to_string());
+        queue_model(&jobs, settings.clone(), "tiny", 0).unwrap();
+        wait_idle(&jobs);
+        let installed = ModelManifest::is_installed(&settings.models_dir(), "tiny");
+        assert!(installed);
+        assert_eq!(
+            model_state(installed, jobs.find(&key).as_ref()),
+            ModelState::Installed
+        );
+        assert_eq!(queue_model(&jobs, settings.clone(), "tiny", 0), None);
+
+        // Deleted again (the Storage dialog), a failure from before does not come back.
+        stem_separation::models::remove_model(&settings.models_dir(), "tiny").unwrap();
+        assert_eq!(
+            model_state(false, jobs.find(&key).as_ref()),
+            ModelState::Missing
+        );
+        std::fs::remove_dir_all(dir).ok();
     }
 }

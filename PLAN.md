@@ -97,6 +97,12 @@ or by operating the app in the headless session.
   song without vocals.
 * **Setup wizard**: the buttons and pickers of the question pages.
 * **Settings screen**: Cancel, the folder pickers, "Remove", the table of contents, Ctrl+S.
+  Downloading a model from its row was tried with `beat_this` (to the end), `whisper-2`
+  (started, cancelled, resumed, carried over "Save") and a model source that refuses the
+  connection. Not seen: a download that waits behind two others, the button greyed out
+  while the data folder or the model source is changed and not saved, a checksum that
+  does not match, and a separation or transcription started while the model it needs is
+  being fetched from here (that both end up on the one task is covered by a unit test).
 * **Analysis dialog**: its Show / Separate / Analyse buttons.
 * **"Stems folder"**: a real file manager opening (a stand-in for `xdg-open` was used).
 * **Song folders**: a stems dir on a disk that is disconnected, the app and the CLI writing
