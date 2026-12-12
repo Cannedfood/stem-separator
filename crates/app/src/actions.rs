@@ -599,10 +599,7 @@ impl KeyCombo {
             key: String::new(),
         };
         let mut rest = text;
-        loop {
-            let Some((modifier, after)) = rest.split_once('-') else {
-                break;
-            };
+        while let Some((modifier, after)) = rest.split_once('-') {
             // "-" itself is a key: "ctrl--".
             if after.is_empty() {
                 break;

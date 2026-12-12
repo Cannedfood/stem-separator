@@ -3,6 +3,7 @@
 //! the defaults. A change applies at once and is written to the settings file.
 
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape, Input, InputState};
@@ -12,6 +13,7 @@ use gpui_kit::*;
 
 use crate::actions::{self, ActionId, KeyCombo, MidiTrigger, Shortcuts, Trigger, hint};
 use crate::backend::Backend;
+use crate::midi::MidiDevices;
 
 /// The page was left.
 pub struct ShortcutsClosed;
@@ -51,6 +53,16 @@ impl ShortcutsView {
                 cx.stop_propagation();
             }
         });
+        // The list of MIDI devices is shown as it is now.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         // The page's own shortcuts need the focus inside it.
         let focus = cx.focus_handle();
         focus.focus(window, cx);
@@ -300,6 +312,16 @@ impl Render for ShortcutsView {
             })
             .collect();
 
+        let devices = cx
+            .try_global::<MidiDevices>()
+            .map(|devices| devices.names())
+            .unwrap_or_default();
+        let midi_line = if devices.is_empty() {
+            "No MIDI device is connected. One that is plugged in is found within a few seconds."
+                .to_string()
+        } else {
+            format!("Listening to MIDI from: {}.", devices.join(", "))
+        };
         let mut list = div()
             .id("shortcuts-list")
             .v_flex()
@@ -389,6 +411,7 @@ impl Render for ShortcutsView {
                          channel). A shortcut belongs to one action: giving it to another takes \
                          it from the first. Changes apply at once.",
                     ))
+                    .child(div().text_xs().text_color(muted_fg).child(midi_line))
                     .child(
                         div()
                             // Esc in the field gives the keyboard back to the page, where

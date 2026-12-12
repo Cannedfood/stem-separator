@@ -5,6 +5,7 @@ mod actions;
 mod backend;
 mod daw;
 mod library;
+mod midi;
 mod queue_panel;
 mod search_bar;
 mod settings_view;
@@ -19,7 +20,9 @@ use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::actions::{ActionId, KeyCombo, Shortcuts, Trigger, hint, scopes_of, typing};
+use crate::actions::{
+    ActionId, KeyCombo, MidiTrigger, Shortcuts, Trigger, hint, scopes_of, typing,
+};
 use crate::backend::Backend;
 use crate::daw::DawView;
 use crate::library::{LibraryPanel, OpenStorage, OpenTrack};
@@ -311,6 +314,21 @@ impl Shell {
         // Every keystroke comes by here once gpui has resolved it.
         let keys =
             cx.observe_keystrokes(|shell, event, window, cx| shell.on_keystroke(event, window, cx));
+        // MIDI events come by here too.
+        let (mut midi, devices) = midi::listen();
+        cx.set_global(devices);
+        cx.spawn_in(window, async move |this, cx| {
+            use futures::StreamExt as _;
+            while let Some(event) = midi.next().await {
+                if this
+                    .update_in(cx, |this, window, cx| this.on_midi(event, window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
         let path = Settings::default_path();
         let force_wizard = std::env::var_os("STEMSEP_WIZARD").is_some();
         match Settings::load(&path) {
@@ -371,6 +389,23 @@ impl Shell {
             // Plain keys belong to the text field the keyboard is in.
             .filter(|combo| !typing || combo.works_while_typing())
             .find_map(|combo| shortcuts.find(&Trigger::Key(combo), &scopes));
+        if let Some(id) = id {
+            self.run_action(id, window, cx);
+        }
+    }
+
+    /// A MIDI event: the shortcuts page may be waiting for one to record; else it is a
+    /// shortcut like a key, for the place the keyboard is in.
+    fn on_midi(&mut self, event: MidiTrigger, window: &mut Window, cx: &mut Context<Self>) {
+        if let Screen::Shortcuts(view, _) = &self.screen
+            && view.update(cx, |view, cx| view.record_midi(event, cx))
+        {
+            return;
+        }
+        let scopes = scopes_of(&window.context_stack());
+        let id = cx
+            .try_global::<Shortcuts>()
+            .and_then(|shortcuts| shortcuts.find(&Trigger::Midi(event), &scopes));
         if let Some(id) = id {
             self.run_action(id, window, cx);
         }

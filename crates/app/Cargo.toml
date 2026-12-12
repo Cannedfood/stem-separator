@@ -12,3 +12,5 @@ stemsep-core = { path = "../core" }
 stemsep-analysis = { path = "../analysis" }
 stemsep-audio = { path = "../audio" }
 stemsep-separator = { path = "../separator" }
+midir = "0.11.2"
+futures = "0.3.34"
