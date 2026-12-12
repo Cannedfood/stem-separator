@@ -1,5 +1,6 @@
 //! Stem separation: model management and Demucs inference through ONNX Runtime.
 
+pub mod app_data;
 pub mod demucs;
 pub mod download;
 pub mod models;

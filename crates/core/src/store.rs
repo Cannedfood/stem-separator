@@ -398,6 +398,14 @@ impl Store {
 
     /// A library that is gone when the store is dropped: the database in memory, the song
     /// folders in a temporary folder.
+    /// Lets go of the library database's file, so that it can be deleted (on Windows an
+    /// open file cannot be). Nothing of the library can be read after this: it is for the
+    /// moment before the app closes.
+    pub fn close_database(&self) -> Result<()> {
+        *self.conn.lock() = Connection::open_in_memory()?;
+        Ok(())
+    }
+
     pub fn open_in_memory() -> Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let covers = std::env::temp_dir().join(format!(

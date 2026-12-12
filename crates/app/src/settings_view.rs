@@ -14,6 +14,7 @@ use gpui_kit::*;
 use stem_audio::encode::StemFormat;
 use stem_core::Settings;
 use stem_core::settings::{LibraryFolder, STEMS_FOLDER, default_models_dir, free_space};
+use stem_separation::app_data::{self, AppData};
 use stem_separation::models::{ANALYSIS_MODELS, CATALOG, CatalogEntry, ModelManifest, is_url};
 
 use crate::actions::{ActionId, Step, tip};
@@ -21,7 +22,7 @@ use crate::backend::{Backend, ModelState, model_state};
 use crate::wizard::{DEVICES, can_create_in, device_choice, format_size, stem_format_choice};
 
 /// The sections of the screen, in order; also the entries of the table of contents.
-const SECTIONS: [&str; 7] = [
+const SECTIONS: [&str; 8] = [
     "Library folders",
     "Storage",
     "Models",
@@ -29,6 +30,7 @@ const SECTIONS: [&str; 7] = [
     "Performance",
     "Queue",
     "Keyboard",
+    "Delete app data",
 ];
 
 /// What "Clear finished tasks" offers, in seconds; 0 is never.
@@ -66,6 +68,12 @@ pub struct SettingsView {
     default_model: String,
     device: String,
     stem_format: StemFormat,
+    /// What "Delete app data" would delete; nothing is ticked at first.
+    delete: AppData,
+    /// The delete button was clicked once: the next click deletes.
+    delete_armed: bool,
+    /// What the last deletion did, and whether it failed.
+    delete_status: Option<(String, bool)>,
     auto_analysis: bool,
     /// Seconds; 0 is never.
     clear_done_after: u32,
@@ -135,6 +143,9 @@ impl SettingsView {
             clear_done_after: settings.queue.clear_done_after_s,
             arrow_step: Step::from_key(&settings.arrow_step),
             source,
+            delete: AppData::default(),
+            delete_armed: false,
+            delete_status: None,
             error: None,
             original: settings,
         }
@@ -394,6 +405,193 @@ impl SettingsView {
                 )
                 .child(download("Try again", cx)),
         }
+    }
+
+    /// "Delete" under "Delete app data": armed by the first click, done by the second.
+    /// Works on the settings as they are saved, not as they are being edited here. The
+    /// app closes when the library database or the settings went: it runs on both.
+    #[profiling::function]
+    fn delete_app_data(&mut self, cx: &mut Context<Self>) {
+        if !self.delete_armed {
+            self.delete_armed = true;
+            cx.notify();
+            return;
+        }
+        self.delete_armed = false;
+        let what = self.delete;
+        let quits = what.cache || what.settings;
+        let done = (|| {
+            if what.cache {
+                self.backend.store.close_database()?;
+            }
+            let settings = self.backend.settings.borrow().clone();
+            app_data::delete(&settings, &self.settings_path, what)
+        })();
+        match done {
+            Ok(()) if quits => cx.quit(),
+            Ok(()) => {
+                // The songs are without stems from now, the models not there.
+                self.backend.store.rescan_songs();
+                self.delete = AppData::default();
+                self.delete_status = Some(("Deleted.".into(), false));
+            }
+            Err(e) => self.delete_status = Some((format!("Could not delete: {e:#}"), true)),
+        }
+        cx.notify();
+    }
+
+    /// The section "Delete app data": a box per kind of data, and the button.
+    #[profiling::function]
+    fn delete_section(&self, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme();
+        let (muted_fg, danger, hover) = (theme.muted_foreground, theme.danger, theme.list_hover);
+        let settings = self.backend.settings.borrow();
+        let list = |paths: Vec<PathBuf>| {
+            paths
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let stems: Vec<PathBuf> = settings
+            .library_folders
+            .iter()
+            .map(|f| f.stems_dir())
+            .collect();
+        type Flag = fn(&mut AppData) -> &mut bool;
+        let kinds: [(&str, &str, String, bool, Flag); 4] = [
+            (
+                "delete-songs",
+                "Song data",
+                format!(
+                    "The stems, the analysis, the lyrics and everything you changed by hand, \
+                     for every song. Cannot be made again without separating anew. In: {}",
+                    if stems.is_empty() {
+                        "no library folder yet".to_string()
+                    } else {
+                        list(stems)
+                    }
+                ),
+                self.delete.songs,
+                |d| &mut d.songs,
+            ),
+            (
+                "delete-models",
+                "Models",
+                format!(
+                    "The downloaded models. They are downloaded again when they are needed. \
+                     In: {}",
+                    settings.models_dir().display()
+                ),
+                self.delete.models,
+                |d| &mut d.models,
+            ),
+            (
+                "delete-cache",
+                "Library database and covers",
+                format!(
+                    "The list of your music files. The next start scans the library folders \
+                     and makes it again. In: {}",
+                    list(
+                        settings
+                            .db_path()
+                            .parent()
+                            .map(Path::to_path_buf)
+                            .into_iter()
+                            .collect()
+                    )
+                ),
+                self.delete.cache,
+                |d| &mut d.cache,
+            ),
+            (
+                "delete-settings",
+                "Settings",
+                format!(
+                    "Everything on this page, the library folders and the shortcuts you \
+                     changed. The next start begins with the setup. In: {}",
+                    self.settings_path.display()
+                ),
+                self.delete.settings,
+                |d| &mut d.settings,
+            ),
+        ];
+        let busy = self.backend.jobs.has_active();
+        let quits = self.delete.cache || self.delete.settings;
+        let button = Button::new("delete-app-data")
+            .label(if self.delete_armed {
+                "Really delete?"
+            } else {
+                "Delete…"
+            })
+            .disabled(busy || !self.delete.any())
+            .on_click(cx.listener(|this, _, _, cx| this.delete_app_data(cx)));
+        div()
+            .v_flex()
+            .flex_shrink_0()
+            .gap_3()
+            .child(Self::section(
+                "Delete app data",
+                Some(
+                    "Deletes what the app has stored, of the kinds you tick. Your music files \
+                     are never touched. This cannot be undone."
+                        .into(),
+                ),
+                cx,
+            ))
+            .child(div().v_flex().gap_1().children(kinds.map(
+                |(id, label, note, checked, flag)| {
+                    div()
+                        .v_flex()
+                        .child(
+                            Checkbox::new(id)
+                                .label(label)
+                                .checked(checked)
+                                .px_2()
+                                .py_1()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover))
+                                .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                                    *flag(&mut this.delete) = *on;
+                                    // Another choice is asked about anew.
+                                    this.delete_armed = false;
+                                    this.delete_status = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(div().pl_8().text_xs().text_color(muted_fg).child(note))
+                },
+            )))
+            .child(
+                div()
+                    .h_flex()
+                    .gap_3()
+                    .child(if self.delete_armed {
+                        button.danger()
+                    } else {
+                        button
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .child(if busy {
+                                "Tasks are running or waiting: cancel them in the queue first."
+                            } else if quits {
+                                "The app closes after this."
+                            } else {
+                                ""
+                            }),
+                    ),
+            )
+            .children(self.delete_status.as_ref().map(|(text, failed)| {
+                div()
+                    .text_xs()
+                    .text_color(if *failed { danger } else { muted_fg })
+                    .child(text.clone())
+            }))
     }
 
     fn section(title: &'static str, text: Option<String>, cx: &App) -> Div {
@@ -896,6 +1094,7 @@ impl Render for SettingsView {
                             )),
                     ),
             )
+            .child(self.delete_section(cx))
             // Room below the last section, so every section can be scrolled to the top.
             .child(div().flex_shrink_0().h(bottom_room));
 
