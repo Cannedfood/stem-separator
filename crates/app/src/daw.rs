@@ -117,7 +117,7 @@ const HEADER_W: f32 = 200.0;
 const RULER_H: f32 = 26.0;
 const TEMPO_H: f32 = 24.0;
 const SECTION_H: f32 = 28.0;
-/// Height of the lanes that only show what the analysis found.
+/// Height of the lane of the drum beats.
 const ANALYSIS_H: f32 = 24.0;
 const CHORD_H: f32 = 24.0;
 /// Height of the row under the chords that names the progressions known by a name; only
@@ -5232,51 +5232,6 @@ impl DawView {
             )
     }
 
-    /// Everything else the analysis found, in one line: what holds for the whole song, and
-    /// what is played where the playhead is.
-    #[profiling::function]
-    fn render_analysis_lane(&self, paint: &LanePaint, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let (border, muted_fg) = (theme.border, theme.muted_foreground);
-        let now = paint.playhead_s;
-        let mut parts: Vec<String> = Vec::new();
-        if let Some(chord) = self
-            .chords
-            .iter()
-            .find(|c| c.start_s <= now && now < c.end_s && c.label != NO_CHORD)
-        {
-            parts.push(format!("Chord {}", self.sounding_chord(chord)));
-        }
-        if let Some(beat) = self
-            .drum_beats
-            .iter()
-            .find(|b| b.start_s <= now && now < b.end_s)
-        {
-            parts.push(format!("Beat {}", beat.name));
-        }
-        parts.extend(
-            self.analysis_facts()
-                .into_iter()
-                .map(|(label, value)| format!("{label} {value}")),
-        );
-        div()
-            .h_flex()
-            .child(self.header_cell("Analysis", ANALYSIS_H, cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(ANALYSIS_H))
-                    .px_2()
-                    .h_flex()
-                    .border_b_1()
-                    .border_color(border)
-                    .text_size(px(11.0))
-                    .text_color(muted_fg)
-                    .child(div().truncate().child(parts.join("  ·  "))),
-            )
-    }
-
     /// A nearly silent stem, folded up to one thin row.
     #[profiling::function]
     fn render_folded_track(&self, i: usize, cx: &mut Context<Self>) -> impl IntoElement {
@@ -6815,9 +6770,6 @@ impl Render for DawView {
             timeline = timeline.child(self.render_chords_lane(&paint, cx));
             if !self.drum_beats.is_empty() {
                 timeline = timeline.child(self.render_drum_beats_lane(&paint, cx));
-            }
-            if self.analysis.is_some() {
-                timeline = timeline.child(self.render_analysis_lane(&paint, cx));
             }
         }
         if self.track.is_some()
