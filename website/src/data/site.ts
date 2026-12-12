@@ -13,25 +13,32 @@ export const site = {
 /** The folder the site is served from, with a slash at both ends (`base` in astro.config.mjs). */
 export const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
 
-// The files `tools/publish.mjs --bundle` puts into `download/` next to the page. A file without `href`
-// has not been built yet: it is shown as such.
-const release = `${base}download`;
+// The files `tools/publish.mjs --bundle` puts into `download/` next to the page, one per system
+// and processor: `stem-separator-<os>-<arch>.<format>`, each built on a machine of that kind.
+// Only the ones listed in `published` are there; the others are shown as not built yet.
+const published = ['stem-separator-linux-x86_64.tar.gz'];
+
+/** One download button: `label` names the processor it is for. */
+function file(label: string, os: string, arch: string, format: string) {
+  const name = `stem-separator-${os}-${arch}.${format}`;
+  return { label, format, href: published.includes(name) ? `${base}download/${name}` : undefined };
+}
 
 export const downloads = [
   {
     os: 'Linux',
-    needs: 'x86-64, any recent distribution',
-    files: [{ label: 'App (.tar.gz)', href: `${release}/stem-separator-linux-x86_64.tar.gz` }],
+    needs: 'Any recent distribution',
+    files: [file('x64', 'linux', 'x86_64', 'tar.gz'), file('ARM', 'linux', 'arm64', 'tar.gz')],
   },
   {
     os: 'Windows',
-    needs: 'Windows 10 or 11, 64-bit',
-    files: [{ label: 'App (.zip)', href: undefined as string | undefined }],
+    needs: 'Windows 10 or 11',
+    files: [file('x64', 'windows', 'x86_64', 'zip'), file('ARM', 'windows', 'arm64', 'zip')],
   },
   {
     os: 'macOS',
-    needs: 'Apple Silicon, macOS 13 or later',
-    files: [{ label: 'App (.tar.gz)', href: undefined as string | undefined }],
+    needs: 'macOS 13 or later',
+    files: [file('Apple Silicon', 'macos', 'arm64', 'tar.gz')],
   },
 ];
 

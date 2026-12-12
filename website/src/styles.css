@@ -33,6 +33,7 @@ body {
 h1,
 h2,
 h3,
+h4,
 p,
 ul {
   margin: 0;
@@ -270,10 +271,16 @@ nav a:hover {
   font-size: 0.95rem;
 }
 
+/* The heading of a part of a section, centred like the section's own. */
+.sub {
+  margin-top: clamp(40px, 6vw, 72px);
+  font-size: 1.5rem;
+}
+
 /* Building from source: text and command lines, left-aligned under the downloads. */
 .build {
   max-width: 46rem;
-  margin: 2.5rem auto 0;
+  margin: 1.5rem auto 0;
   padding: 1.5rem;
   border: 1px solid var(--line);
   border-radius: 12px;
@@ -281,12 +288,8 @@ nav a:hover {
   text-align: left;
 }
 
-.build h3 {
+.build h4 {
   font-size: 1.3rem;
-}
-
-.build h3::before {
-  content: none;
 }
 
 .build p {

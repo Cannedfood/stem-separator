@@ -137,10 +137,10 @@ const principles = [
           <li>
             <h3>{os}</h3>
             <p>{needs}</p>
-            {files.map(({ label, href }, i) => (
+            {files.map(({ label, format, href }) => (
               href ? (
-                <a class:list={['btn', { ghost: i > 0 }]} href={href} download>
-                  {label}
+                <a class="btn" href={href} download>
+                  {label} (.{format})
                 </a>
               ) : (
                 <span class="btn ghost off">{label}: not built yet</span>
@@ -151,8 +151,9 @@ const principles = [
       }
     </ul>
 
+    <h3 class="sub" id="source">Install from source</h3>
     <div class="build" id="arch">
-      <h3>Arch Linux: build it with paru</h3>
+      <h4>Arch Linux: build it with paru</h4>
       <p>
         <a href="https://github.com/Morganamilo/paru">paru</a> can build and install the app
         from its source, and keeps it up to date with the rest of your system. Tell it where
