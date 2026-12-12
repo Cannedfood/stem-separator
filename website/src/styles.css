@@ -270,6 +270,40 @@ nav a:hover {
   font-size: 0.95rem;
 }
 
+/* Building from source: text and command lines, left-aligned under the downloads. */
+.build {
+  max-width: 46rem;
+  margin: 2.5rem auto 0;
+  padding: 1.5rem;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  text-align: left;
+}
+
+.build h3 {
+  font-size: 1.3rem;
+}
+
+.build h3::before {
+  content: none;
+}
+
+.build p {
+  margin-top: 0.8rem;
+  color: var(--dim);
+}
+
+.build pre {
+  margin: 0.8rem 0 0;
+  padding: 0.8rem 1rem;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  font: 0.9rem/1.5 ui-monospace, 'Cascadia Mono', Menlo, Consolas, monospace;
+}
+
 footer {
   margin-top: clamp(72px, 11vw, 140px);
   padding-block: 28px;

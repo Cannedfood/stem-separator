@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Stem Separator
+Comment=Split songs into drums, bass, vocals and more
+Exec=stem
+Icon=stem-separator
+Terminal=false
+Categories=AudioVideo;Audio;Music;
+Keywords=stems;demucs;karaoke;practice;

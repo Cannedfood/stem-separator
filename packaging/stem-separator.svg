@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <!-- The logo of the website (logoSvg in website/src/data/site.ts): four stems as bars. -->
+  <rect x="2" y="2.5" width="20" height="4" rx="2" fill="#e5484d"/>
+  <rect x="2" y="7.5" width="12" height="4" rx="2" fill="#f5a524"/>
+  <rect x="2" y="12.5" width="16" height="4" rx="2" fill="#30a46c"/>
+  <rect x="2" y="17.5" width="8" height="4" rx="2" fill="#3b8eed"/>
+</svg>

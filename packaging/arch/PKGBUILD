@@ -1,0 +1,67 @@
+# Builds Stem Separator from the source on GitHub, for Arch Linux and its relatives.
+#
+# With paru, straight from this repository: add to ~/.config/paru/paru.conf
+#
+#   [stem-separator]
+#   Url = https://github.com/Cannedfood/stem-separator
+#
+# then `paru -Sya` and `paru -S stem-separator-git`; `paru -Syu` updates it from then on.
+# Without paru: `makepkg -si` in this folder.
+#
+# The build downloads ONNX Runtime (the `ort` crate fetches the library it links). The
+# models are not part of the package: the app fetches them on first start.
+
+pkgname=stem-separator-git
+pkgver=0.1.0.r0.g0000000
+pkgrel=1
+pkgdesc="Split songs into drums, bass, vocals and more, to sample, learn a part or play along"
+arch=('x86_64')
+url="https://github.com/Cannedfood/stem-separator"
+license=('GPL-3.0-or-later')
+# What the executable links, and what it loads when it runs (Wayland, fonts).
+depends=('gcc-libs' 'glibc' 'alsa-lib' 'vulkan-icd-loader' 'libxcb' 'libxkbcommon'
+         'libxkbcommon-x11' 'wayland' 'fontconfig')
+# cmake and clang build whisper.cpp; vulkan-headers and shaderc (glslc) its GPU support.
+makedepends=('git' 'cargo' 'cmake' 'clang' 'pkgconf' 'vulkan-headers' 'shaderc')
+optdepends=('vulkan-driver: separation and lyrics on the graphics card')
+provides=('stem-separator')
+conflicts=('stem-separator')
+# Link-time optimisation as makepkg sets it up breaks the C and C++ parts.
+options=('!lto' '!debug')
+source=("$pkgname::git+$url.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$pkgname"
+  local version
+  version=$(sed -n '/^\[workspace.package\]/,/^$/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+  printf '%s.r%s.g%s' "$version" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+  cd "$pkgname"
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname"
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release -p stem-app
+}
+
+package() {
+  cd "$pkgname"
+  # The executable looks for its libraries next to itself, so both go into one folder,
+  # and `stem` on the path is a link to it.
+  install -Dm755 target/release/stem "$pkgdir/usr/lib/stem-separator/stem"
+  local library
+  for library in target/release/*.so target/release/*.so.*; do
+    [[ -e $library ]] && install -Dm755 "$library" "$pkgdir/usr/lib/stem-separator/${library##*/}"
+  done
+  install -d "$pkgdir/usr/bin"
+  ln -s /usr/lib/stem-separator/stem "$pkgdir/usr/bin/stem"
+  install -Dm644 packaging/stem-separator.desktop \
+    "$pkgdir/usr/share/applications/stem-separator.desktop"
+  install -Dm644 packaging/stem-separator.svg \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/stem-separator.svg"
+}

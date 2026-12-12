@@ -150,5 +150,23 @@ const principles = [
         ))
       }
     </ul>
+
+    <div class="build" id="arch">
+      <h3>Arch Linux: build it with paru</h3>
+      <p>
+        <a href="https://github.com/Morganamilo/paru">paru</a> can build and install the app
+        from its source, and keeps it up to date with the rest of your system. Tell it where
+        the source is by adding this to <code>~/.config/paru/paru.conf</code>:
+      </p>
+      <pre><code>[stem-separator]
+Url = {site.source}</code></pre>
+      <p>Then fetch the list of packages and install:</p>
+      <pre><code>paru -Sya
+paru -S stem-separator-git</code></pre>
+      <p>
+        The build takes a few minutes and downloads ONNX Runtime. Start the app with
+        <code>stem</code> or from your menu.
+      </p>
+    </div>
   </section>
 </Base>

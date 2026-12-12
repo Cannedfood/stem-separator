@@ -7360,6 +7360,7 @@ dependencies = [
  "midly",
  "ort",
  "realfft",
+ "serde_json",
  "stem-audio",
  "stem-core",
  "stem-separation",
