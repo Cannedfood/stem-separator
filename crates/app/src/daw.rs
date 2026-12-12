@@ -495,7 +495,7 @@ pub struct DawView {
     separated_models: Vec<String>,
     /// A re-separation was started from this view: reload when it finishes.
     reload_on_done: bool,
-    /// Choice in the song data dialog: what analysing again may replace. Back to nothing
+    /// Choice in the analysis dialog: what analysing again may replace. Back to nothing
     /// once an analysis was started with it, and when another song is opened.
     overwrite: Overwrite,
     /// Set while the stems of the open song are still being decoded.
@@ -1076,7 +1076,7 @@ impl DawView {
     /// or replaces derived data for a song belongs here rather than in the transport bar.
     pub fn open_stems_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(track) = &self.track else { return };
-        let title = format!("Song data · {}", track.title);
+        let title = format!("Analysis · {}", track.title);
         let view = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _, cx| {
             let body = view
@@ -3153,7 +3153,7 @@ impl DawView {
                     .tooltip(if has_notes {
                         "Show the detected notes (N switches all tracks)"
                     } else {
-                        "No notes detected yet: analyse the song in Song data"
+                        "No notes detected yet: analyse the song in Analysis"
                     })
                     .disabled(!has_notes)
                     .selected(view_notes);
@@ -3182,7 +3182,7 @@ impl DawView {
                 .tooltip(if has_lyrics {
                     "Show or hide the lyrics under this track (L)"
                 } else {
-                    "No lyrics yet: transcribe them in Song data"
+                    "No lyrics yet: transcribe them in Analysis"
                 })
                 .selected(has_lyrics && stem.show_lyrics)
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -3539,7 +3539,7 @@ impl DawView {
                 }
             })
             .unwrap_or_default();
-        // The detected key rides along with the title; the rest is in the song data dialog
+        // The detected key rides along with the title; the rest is in the analysis dialog
         // (the tempo is in the tempo lane, where it can differ from the detected one).
         // In a song that changes key, this is the key at the playhead.
         let title = match self.key_at(pos) {
@@ -3697,7 +3697,7 @@ impl DawView {
             bar = bar.child(
                 Button::new("stems-dialog")
                     .small()
-                    .label("Song data")
+                    .label("Analysis")
                     .tooltip(format!(
                         "Stems and analysis: switch model, separate, analyse ({})",
                         crate::shortcut("R")
@@ -3858,7 +3858,7 @@ impl DawView {
                                 .child(format!("Separation failed: {e}"))
                         }))
                         .child(text)
-                        // Everything the "Song data" dialog offers, in place: which model to
+                        // Everything the "Analysis" dialog offers, in place: which model to
                         // separate with, and the analysis, notes and lyrics that follow from it.
                         .child(
                             div()

@@ -28,7 +28,7 @@ M0–M7 are implemented; M8 (polish, packaging) is not started.
 | Lyrics (§8) | built | unit tests for the pieces around the model; CLI `lyrics` on one real song (German, 4:14: 419 words in about a minute on the CPU, text largely right, some wrong words); in the headless session: "Transcribe" in the dialog run to the end, the words seen under the vocal track. Word times were not checked by ear; other languages, the language field and a song without vocals were not tried |
 | M7 setup wizard | built | unattended run tested end to end in a sandbox (scan, model install from a folder, whole-library separation and analysis, warnings report); question pages by screenshot, their buttons and pickers not clicked |
 | Settings screen | built | screenshot only; Save, Cancel, folder pickers, Remove, the table of contents, Esc and Ctrl+S not tried |
-| Song data dialog (models, "Separate again", analysis) | built | all three models exported and separated through the CLI; the dialog opens with Ctrl+R and closes with Esc; its Show / Separate / Analyse buttons not clicked |
+| Analysis dialog (models, "Separate again", analysis) | built | all three models exported and separated through the CLI; the dialog opens with Ctrl+R and closes with Esc; its Show / Separate / Analyse buttons not clicked |
 | GPU separation (WebGPU) | done | parity with PyTorch and a benchmark through the CLI |
 | Incremental stem loading + peaks cache | built | loader tested against one-shot decoding (unit test); growing waveform, cached waveform with a veil over the unloaded part and playback during loading seen in screenshots |
 | Typed stem volume, double-click reset | built | typed a value and reset by double-click in the headless session |
@@ -421,7 +421,7 @@ a waiting task waits for, progress and time left, or its error, with "Cancel" pe
 "Cancel all" on "Running" and "Pending", and "Clear" on "Failed" and "Done". A task under
 "Done" leaves the list by itself 10 minutes after it ended (settings, "Queue": never, or
 after 1 minute, 10 minutes, 1 hour or 1 day); a failed one stays until it is cleared. The
-screen of a song without stems shows everything the "Song data" dialog offers, in place:
+screen of a song without stems shows everything the "Analysis" dialog offers, in place:
 every separation model, the analysis with its options, notes and lyrics.
 
 ---
@@ -539,7 +539,7 @@ independent of song length. The peaks are cached next to each stem as `<name>.pe
 (written by the separation, or by the first load of older stems) and shown before any audio
 is decoded.
 
-**Song data dialog** (one button in the transport bar, Ctrl+R). Stems: the separations of
+**Analysis dialog** (one button in the transport bar, Ctrl+R). Stems: the separations of
 this song per model, "Show" to switch between them, "Separate (again)". Analysis: the
 detected values, "Analyse (again)", and whether a new run may replace the tempo map. Notes:
 how many per stem, "Export MIDI…". Lyrics: state, language, "Transcribe (again)". Checks:
@@ -552,7 +552,7 @@ the side. Saving rebuilds the workspace. Changing a folder does not move existin
 
 **Keyboard shortcuts** (main window, not while typing in a text field): Space play/pause,
 Home rewind, Left/Right seek 5 s, `+`/`-` zoom, F fit, Esc clear selection, 1–9 mute stem,
-Alt+1–9 solo stem, N notes or waveform on all tracks, L lyrics, Ctrl+R song data dialog, Ctrl+Shift+R stems folder in the file manager, Ctrl+J queue, Ctrl+B hide or show the library and queue, Ctrl+F search (then Up and Down pick a result and Enter opens it), Ctrl+, settings, Ctrl+Q quit.
+Alt+1–9 solo stem, N notes or waveform on all tracks, L lyrics, Ctrl+R analysis dialog, Ctrl+Shift+R stems folder in the file manager, Ctrl+J queue, Ctrl+B hide or show the library and queue, Ctrl+F search (then Up and Down pick a result and Enter opens it), Ctrl+, settings, Ctrl+Q quit.
 In the queue: Up/Down select a task, Delete or Backspace cancels it and what waits for it, Esc closes the queue.
 Markers: C puts the cursor in the name field of the selected chord, or else of the chord at
 the playhead (adds one where there is none), Shift+C new chord starting at the playhead; S
@@ -658,7 +658,7 @@ then a hand-written `settings.toml` is enough for development.
 | Notes of bass and vocals | **SwiftF0** (Lars Nieradzik, MIT) through ONNX Runtime, then pitch curve to notes; the bass an octave up, because its lowest notes are under the model's range | Notes view of the track |
 | Notes of the other pitched stems | **Basic Pitch** (Spotify, Apache-2.0) through ONNX Runtime; note building as in the reference, without pitch bends | Notes view of the track |
 | Drum hits | no model: onsets in the drum stem, sorted into kick, snare and hi-hat by where in the spectrum they rise | Hits view of the drum track |
-| Quality checks | clipping (runs of full-scale samples) in the song and each stem, nearly silent stems, bleed (a stem's quiet passages follow another stem's level) | song data dialog, track header, silent stems folded |
+| Quality checks | clipping (runs of full-scale samples) in the song and each stem, nearly silent stems, bleed (a stem's quiet passages follow another stem's level) | analysis dialog, track header, silent stems folded |
 | Lyrics with word times | **Whisper** (OpenAI, MIT) on the vocal stem through whisper.cpp (`whisper-rs`); only the passages in which the vocals play | lane under the vocal track |
 
 Beat tracking, the notes and the lyrics use models; the rest is signal processing. SwiftF0
@@ -679,7 +679,7 @@ runs on the mix (chords are then worse, there is no stem activity).
 * Three kinds of data can be edited by hand: the tempo map (bar 1, tempo and time signature
   markers), the sections and the chords. An analysis writes each of them if the song has none
   of that kind. Analysing again leaves a kind the song has exactly as it is, unless its box
-  is ticked in the song data dialog ("Replace tempo and bars", "Replace sections", "Replace
+  is ticked in the analysis dialog ("Replace tempo and bars", "Replace sections", "Replace
   chords"; all off, and off again after each run and for each song); then the whole kind is
   replaced by what was detected. Nothing records whether a section or chord was detected or
   made by the user. CLI: `--overwrite=tempo,sections,chords` (any of them); `--overwrite`
@@ -687,7 +687,7 @@ runs on the mix (chords are then worse, there is no stem activity).
 * Everything else an analysis finds cannot be edited and is replaced by every run: beats,
   key and key changes, tuning, loudness, where stems play, notes, drum hits, checks. Lyrics
   are a separate run with its own button.
-* UI: the transport bar has one "Song data" button (Ctrl+R) that opens a dialog with the
+* UI: the transport bar has one "Analysis" button (Ctrl+R) that opens a dialog with the
   stems (models, separate) and the analysis (results, analyse); new detection or separation
   features get a section there. The bar itself only shows the detected key after the title
   and one status note (loading / separating / analysing). Chords are a lane under the
@@ -703,7 +703,7 @@ runs on the mix (chords are then worse, there is no stem activity).
 * The Whisper file is fetched with `cd tools/export && uv run fetch_whisper.py` (it is
   whisper.cpp's own format, published by that project; nothing is converted) and installed
   with `install-model models whisper`.
-* MIDI export ("Export MIDI…" in the song data dialog): one file with a track per stem, the
+* MIDI export ("Export MIDI…" in the analysis dialog): one file with a track per stem, the
   drums on the General MIDI drum channel, tempo map and time signatures in front. Tick 0 is
   the start of the audio.
 * CLI: `stemsep-cli analyze <track_id> [--overwrite[=tempo,sections,chords]]`, `midi <track_id> <file.mid>`,
@@ -792,7 +792,7 @@ Not built. Roughly by value; the first group is what the app feels incomplete wi
       Roman-numeral analysis per section, naming progressions that are known by name
       (I–V–vi–IV, ii–V–I, 12-bar blues, Andalusian cadence, circle of fifths), cadences,
       borrowed chords and modulations, the scale or mode a melody uses. Shown on the chords
-      lane and as a summary in the song data dialog. Needs sevenths and other chord types
+      lane and as a summary in the analysis dialog. Needs sevenths and other chord types
       first; triads alone hide most of what makes a progression recognisable.
     * Editing notes, lyrics and key markers by hand; a manual edit survives a new run.
     * Better drum hits, word times and the rest of "Candidates for further analysis" in §8.
