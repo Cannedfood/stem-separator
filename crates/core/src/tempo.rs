@@ -317,6 +317,30 @@ impl TempoMap {
         self.time_of(pos)
     }
 
+    /// The beats in `[t0, t1)` in order: `(seconds, whether it is the first beat of its bar)`.
+    pub fn beats(&self, t0: f64, t1: f64) -> Vec<(f64, bool)> {
+        let mut pos = self.position_at(t0);
+        pos.beat = pos.beat.floor();
+        let mut beats = Vec::new();
+        loop {
+            let time = self.time_of(pos);
+            if time >= t1 {
+                break;
+            }
+            if time >= t0 {
+                beats.push((time, pos.beat == 0.0));
+            }
+            pos.beat += 1.0;
+            if pos.beat >= self.signature_at_bar(pos.bar).numerator as f64 {
+                pos = Position {
+                    bar: pos.bar + 1,
+                    beat: 0.0,
+                };
+            }
+        }
+        beats
+    }
+
     /// Grid lines in `[t0, t1]`, at the finest level whose spacing is at least `min_px`
     /// pixels at the given zoom. The level is chosen per tempo region.
     pub fn grid_lines(&self, t0: f64, t1: f64, px_per_second: f64, min_px: f64) -> Vec<GridLine> {
@@ -437,6 +461,26 @@ mod tests {
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn beats_in_a_range_with_their_downbeats() {
+        // Bar 1 starts at 1 s; 120 BPM in 3/4, from bar 3 on 60 BPM in 4/4.
+        let mut m = TempoMap::new(1.0, 120.0, 3, 4);
+        m.set_tempo(2, 60.0);
+        m.set_signature(2, 4, 4);
+        let beats = m.beats(0.0, 6.5);
+        let times: Vec<f64> = beats.iter().map(|b| b.0).collect();
+        // The grid runs on before bar 1; then two bars of three, then beats a second apart.
+        assert_eq!(
+            times,
+            [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0]
+        );
+        let downbeats: Vec<f64> = beats.iter().filter(|b| b.1).map(|b| b.0).collect();
+        assert_eq!(downbeats, [1.0, 2.5, 4.0]);
+        // The start is included, the end is not, and a range between beats starts after it.
+        assert_eq!(m.beats(1.0, 1.5), [(1.0, true)]);
+        assert_eq!(m.beats(1.1, 2.1), [(1.5, false), (2.0, false)]);
     }
 
     #[test]

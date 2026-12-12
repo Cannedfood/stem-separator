@@ -76,6 +76,10 @@ pub struct SeparationSettings {
 #[serde(default)]
 pub struct AudioSettings {
     pub output_device: String,
+    /// The metronome clicks on the beats of the tempo map while a song plays.
+    pub metronome: bool,
+    /// Playback starts after one bar of clicks.
+    pub count_in: bool,
 }
 
 impl Default for Settings {
@@ -110,6 +114,8 @@ impl Default for AudioSettings {
     fn default() -> Self {
         Self {
             output_device: "default".into(),
+            metronome: false,
+            count_in: false,
         }
     }
 }

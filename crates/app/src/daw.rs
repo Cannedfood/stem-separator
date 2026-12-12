@@ -44,6 +44,8 @@ actions!(
         ShowStemsFolder,
         ToggleNotes,
         ToggleLyrics,
+        ToggleClick,
+        ToggleCountIn,
         EditChord,
         AddChord,
         EditSection,
@@ -96,6 +98,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new(primary!("shift-r"), ShowStemsFolder, ctx),
         KeyBinding::new("n", ToggleNotes, ctx),
         KeyBinding::new("l", ToggleLyrics, ctx),
+        KeyBinding::new("k", ToggleClick, ctx),
+        KeyBinding::new("shift-k", ToggleCountIn, ctx),
         KeyBinding::new("c", EditChord, ctx),
         KeyBinding::new("shift-c", AddChord, ctx),
         KeyBinding::new("s", EditSection, ctx),
@@ -173,6 +177,8 @@ pub fn bind_shortcuts(mut el: Div, daw: &Entity<DawView>) -> Div {
     el = on::<ShowStemsFolder>(el, daw, |d, _, cx| d.show_stems_folder(cx));
     el = on::<ToggleNotes>(el, daw, |d, _, cx| d.toggle_all_notes(cx));
     el = on::<ToggleLyrics>(el, daw, |d, _, cx| d.toggle_lyrics(cx));
+    el = on::<ToggleClick>(el, daw, |d, _, cx| d.toggle_click(cx));
+    el = on::<ToggleCountIn>(el, daw, |d, _, cx| d.toggle_count_in(cx));
     el = on::<EditChord>(el, daw, |d, w, cx| d.chord_at_playhead(false, w, cx));
     el = on::<AddChord>(el, daw, |d, w, cx| d.chord_at_playhead(true, w, cx));
     el = on::<EditSection>(el, daw, |d, w, cx| d.section_at_playhead(false, w, cx));
@@ -498,6 +504,8 @@ pub struct DawView {
     reload_on_done: bool,
     /// The model whose "Delete" in the analysis dialog was clicked once.
     confirm_delete: Option<String>,
+    /// The tempo map and song length the metronome was last given the beats of.
+    click_synced: Option<(TempoMap, f64)>,
     /// Choice in the analysis dialog: what analysing again may replace. Back to nothing
     /// once an analysis was started with it, and when another song is opened.
     overwrite: Overwrite,
@@ -577,6 +585,7 @@ impl DawView {
             separated_models: Vec::new(),
             reload_on_done: false,
             confirm_delete: None,
+            click_synced: None,
             overwrite: Overwrite::NONE,
             loading: None,
             load_generation: 0,
@@ -806,6 +815,7 @@ impl DawView {
         self.analyze_if_new();
         self.apply_mix(None);
         self.backend.transport.load(Some(load.song.clone()));
+        self.click_synced = None;
         self.loading = Some(load.clone());
         self.state = LoadState::Ready;
         self.fit_pending = true;
@@ -1747,10 +1757,53 @@ impl DawView {
         let t = &self.backend.transport;
         if t.is_playing() {
             t.pause()
+        } else if self.backend.settings.borrow().audio.count_in {
+            // One bar of clicks, in the tempo and time signature where playback starts.
+            let start = match self.selection {
+                Some((a, b)) if t.position_s() < a || t.position_s() >= b => a,
+                _ => t.position_s(),
+            };
+            let bar = self.tempo.position_at(start).bar;
+            let signature = self.tempo.signature_at_bar(bar);
+            let beat_s = 60.0 / self.tempo.tempo_at_bar(bar) * 4.0 / signature.denominator as f64;
+            t.play_with_count_in(signature.numerator, beat_s);
         } else {
             t.play()
         }
         cx.notify();
+    }
+
+    /// Metronome on or off (K). The choice is kept for all songs.
+    fn toggle_click(&mut self, cx: &mut Context<Self>) {
+        let on = {
+            let mut settings = self.backend.settings.borrow_mut();
+            settings.audio.metronome = !settings.audio.metronome;
+            settings.audio.metronome
+        };
+        self.backend.save_settings();
+        self.backend.transport.set_click(on);
+        cx.notify();
+    }
+
+    /// Count-in before playback on or off (Shift+K). The choice is kept for all songs.
+    fn toggle_count_in(&mut self, cx: &mut Context<Self>) {
+        {
+            let mut settings = self.backend.settings.borrow_mut();
+            settings.audio.count_in = !settings.audio.count_in;
+        }
+        self.backend.save_settings();
+        cx.notify();
+    }
+
+    /// Tells the metronome where the beats are, whenever the tempo map or the song changed.
+    fn sync_click_track(&mut self) {
+        let now = (self.tempo.clone(), self.duration_s);
+        if self.click_synced.as_ref() == Some(&now) {
+            return;
+        }
+        let beats = self.tempo.beats(0.0, self.duration_s);
+        self.backend.transport.set_click_track(&beats);
+        self.click_synced = Some(now);
     }
 
     fn seek_by(&mut self, delta_s: f64, cx: &mut Context<Self>) {
@@ -3689,6 +3742,7 @@ impl DawView {
             None => title,
         };
 
+        let audio = self.backend.settings.borrow().audio.clone();
         let mut bar = div()
             .h_flex()
             .h(px(46.0))
@@ -3760,6 +3814,22 @@ impl DawView {
                         this.zoom_fit();
                         cx.notify();
                     })),
+            )
+            .child(
+                Button::new("click")
+                    .small()
+                    .label("Click")
+                    .tooltip("Metronome: a click on every beat of the tempo map (K)")
+                    .selected(audio.metronome)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_click(cx))),
+            )
+            .child(
+                Button::new("count-in")
+                    .small()
+                    .label("Count-in")
+                    .tooltip("One bar of clicks before playback starts (Shift+K)")
+                    .selected(audio.count_in)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_count_in(cx))),
             );
 
         if let Some((a, b)) = self.selection {
@@ -4045,6 +4115,7 @@ fn capitalize(s: &str) -> String {
 
 impl Render for DawView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_click_track();
         let playing = self.backend.transport.is_playing();
         if self.fit_pending && self.lane_bounds.get().size.width > px(1.0) {
             self.fit_pending = false;

@@ -86,6 +86,7 @@ impl Backend {
                 (None, t, Some(format!("{e:#}")))
             }
         };
+        transport.set_click(settings.audio.metronome);
         Ok(Self {
             settings_path,
             settings: RefCell::new(settings),

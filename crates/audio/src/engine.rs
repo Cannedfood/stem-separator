@@ -2,6 +2,9 @@
 //!
 //! The UI thread and the audio thread share only atomics plus a small command channel, so the
 //! callback never blocks on a lock.
+//!
+//! The metronome is mixed in here too: a short tone at each beat the caller names (it knows
+//! the tempo map), and, if asked for when playback starts, a count-in before the song moves.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -17,6 +20,37 @@ const NO_SEEK: u64 = u64::MAX;
 const FADE_S: f64 = 0.004;
 /// Time constant of gain smoothing.
 const GAIN_SMOOTH_S: f64 = 0.010;
+/// How long a click of the metronome sounds, and how fast it dies away.
+const CLICK_S: f64 = 0.06;
+const CLICK_DECAY_S: f64 = 0.012;
+
+/// A beat the metronome clicks on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Click {
+    /// Where in the song, in frames at the engine's sample rate.
+    pub frame: u64,
+    /// The first beat of a bar: a higher tone.
+    pub accent: bool,
+}
+
+/// A click that is sounding.
+#[derive(Clone, Copy)]
+struct Voice {
+    /// Frames since it started.
+    n: u32,
+    accent: bool,
+}
+
+/// The clicks before the song starts to move.
+#[derive(Clone, Copy)]
+struct CountIn {
+    /// Frames until the song starts.
+    left: u64,
+    /// Frames until the next click.
+    until_click: u64,
+    interval: u64,
+    first: bool,
+}
 
 /// Samples that a loader may still be filling in while the audio thread already reads them.
 /// Each sample is the bit pattern of an `f32` in an atomic, so both sides stay lock-free and
@@ -80,10 +114,28 @@ struct Shared {
     loop_end: AtomicU64,
     gains: [AtomicU32; MAX_STEMS],
     frames: AtomicU64,
+    click_on: AtomicBool,
+    /// Set by `play_with_count_in`, taken by the mixer: beats to count, and their length.
+    count_in_beats: AtomicU32,
+    count_in_interval: AtomicU64,
 }
 
 enum Command {
     Load(Option<Arc<Song>>),
+    Clicks(Arc<[Click]>),
+}
+
+/// What the audio thread has let go of, to be freed on another thread.
+pub struct Garbage {
+    songs: Receiver<Arc<Song>>,
+    clicks: Receiver<Arc<[Click]>>,
+}
+
+impl Garbage {
+    pub fn collect(&self) {
+        while self.songs.try_recv().is_ok() {}
+        while self.clicks.try_recv().is_ok() {}
+    }
 }
 
 /// The part that runs inside the audio callback. Usable without an audio device (tests, export).
@@ -92,24 +144,61 @@ pub struct Mixer {
     rx: Receiver<Command>,
     /// Old songs are sent back so they are freed off the audio thread.
     trash: Sender<Arc<Song>>,
+    click_trash: Sender<Arc<[Click]>>,
     song: Option<Arc<Song>>,
     sample_rate: u32,
     pos: u64,
     gains: [f32; MAX_STEMS],
     master: f32,
+    /// The beats of the loaded song, by frame.
+    clicks: Arc<[Click]>,
+    /// The first click at or after the position the mixer expects to play next.
+    next_click: usize,
+    /// That position: anything else means a seek or a loop wrap happened.
+    click_expect: u64,
+    voice: Option<Voice>,
+    count_in: Option<CountIn>,
 }
 
 impl Mixer {
+    /// The next sample of the click that is sounding, if one is.
+    fn click_sample(&mut self) -> f32 {
+        let Some(voice) = &mut self.voice else {
+            return 0.0;
+        };
+        let sr = self.sample_rate as f32;
+        let t = voice.n as f32 / sr;
+        let (freq, level) = if voice.accent {
+            (1760.0, 0.5)
+        } else {
+            (1320.0, 0.35)
+        };
+        let sample =
+            level * (-t / CLICK_DECAY_S as f32).exp() * (std::f32::consts::TAU * freq * t).sin();
+        voice.n += 1;
+        if t >= CLICK_S as f32 {
+            self.voice = None;
+        }
+        sample
+    }
+
     /// Fills `out` (interleaved, `channels` per frame).
     pub fn process(&mut self, out: &mut [f32], channels: usize) {
         while let Ok(cmd) = self.rx.try_recv() {
             match cmd {
+                Command::Clicks(clicks) => {
+                    let old = std::mem::replace(&mut self.clicks, clicks);
+                    let _ = self.click_trash.try_send(old);
+                    // Look the next click up again.
+                    self.click_expect = u64::MAX;
+                }
                 Command::Load(song) => {
                     if let Some(old) = std::mem::replace(&mut self.song, song) {
                         let _ = self.trash.try_send(old);
                     }
                     self.pos = 0;
                     self.master = 0.0;
+                    self.count_in = None;
                     for (i, g) in self.gains.iter_mut().enumerate() {
                         *g = f32::from_bits(self.shared.gains[i].load(Ordering::Relaxed));
                     }
@@ -126,6 +215,17 @@ impl Mixer {
             out.fill(0.0);
             return;
         };
+        let beats = self.shared.count_in_beats.swap(0, Ordering::AcqRel);
+        if beats > 0 {
+            let interval = self.shared.count_in_interval.load(Ordering::Relaxed).max(1);
+            self.count_in = Some(CountIn {
+                left: beats as u64 * interval,
+                until_click: 0,
+                interval,
+                first: true,
+            });
+        }
+        let click_on = self.shared.click_on.load(Ordering::Relaxed);
         let frames = song.frames as u64;
         let n_stems = song.stems.len().min(MAX_STEMS);
         let fade = (FADE_S * self.sample_rate as f64).max(1.0) as f32;
@@ -148,8 +248,40 @@ impl Mixer {
             } else if self.master > target {
                 self.master = (self.master - master_step).max(0.0);
             }
+            if !playing && self.count_in.take().is_some() {
+                // Paused while counting in: the song has not started, so nothing fades out.
+                self.master = 0.0;
+                self.voice = None;
+            }
             if !playing && self.master == 0.0 {
                 frame.fill(0.0);
+                continue;
+            }
+            if let Some(count) = &mut self.count_in {
+                // The song waits; only the clicks sound.
+                if count.until_click == 0 {
+                    self.voice = Some(Voice {
+                        n: 0,
+                        accent: count.first,
+                    });
+                    count.first = false;
+                    count.until_click = count.interval;
+                }
+                count.until_click -= 1;
+                count.left -= 1;
+                if count.left == 0 {
+                    self.count_in = None;
+                }
+                let click = self.click_sample() * self.master;
+                match frame.len() {
+                    0 => {}
+                    1 => frame[0] = click,
+                    _ => {
+                        frame[0] = click;
+                        frame[1] = click;
+                        frame[2..].fill(0.0);
+                    }
+                }
                 continue;
             }
             if looping && self.pos >= loop_end {
@@ -181,6 +313,27 @@ impl Mixer {
             let m = self.master * edge;
             l *= m;
             r *= m;
+            if click_on {
+                if self.pos != self.click_expect {
+                    self.next_click = self.clicks.partition_point(|c| c.frame < self.pos);
+                }
+                if self
+                    .clicks
+                    .get(self.next_click)
+                    .is_some_and(|c| c.frame == self.pos)
+                {
+                    self.voice = Some(Voice {
+                        n: 0,
+                        accent: self.clicks[self.next_click].accent,
+                    });
+                    self.next_click += 1;
+                }
+                self.click_expect = self.pos + 1;
+            }
+            // Not faded at the loop boundaries: the beat on a loop's start is heard in full.
+            let click = self.click_sample() * self.master;
+            l += click;
+            r += click;
             match frame.len() {
                 0 => {}
                 1 => frame[0] = (l + r) * 0.5,
@@ -206,7 +359,7 @@ pub struct Transport {
 
 impl Transport {
     /// Creates a transport and the mixer it controls.
-    pub fn new(sample_rate: u32) -> (Self, Mixer, Receiver<Arc<Song>>) {
+    pub fn new(sample_rate: u32) -> (Self, Mixer, Garbage) {
         let shared = Arc::new(Shared {
             playing: AtomicBool::new(false),
             position: AtomicU64::new(0),
@@ -216,18 +369,28 @@ impl Transport {
             loop_end: AtomicU64::new(0),
             gains: std::array::from_fn(|_| AtomicU32::new(1f32.to_bits())),
             frames: AtomicU64::new(0),
+            click_on: AtomicBool::new(false),
+            count_in_beats: AtomicU32::new(0),
+            count_in_interval: AtomicU64::new(0),
         });
         let (tx, rx) = crossbeam_channel::bounded(8);
         let (trash_tx, trash_rx) = crossbeam_channel::bounded(8);
+        let (click_trash_tx, click_trash_rx) = crossbeam_channel::bounded(8);
         let mixer = Mixer {
             shared: shared.clone(),
             rx,
             trash: trash_tx,
+            click_trash: click_trash_tx,
             song: None,
             sample_rate,
             pos: 0,
             gains: [1.0; MAX_STEMS],
             master: 0.0,
+            clicks: Arc::from(Vec::new()),
+            next_click: 0,
+            click_expect: u64::MAX,
+            voice: None,
+            count_in: None,
         };
         (
             Self {
@@ -236,7 +399,10 @@ impl Transport {
                 sample_rate,
             },
             mixer,
-            trash_rx,
+            Garbage {
+                songs: trash_rx,
+                clicks: click_trash_rx,
+            },
         )
     }
 
@@ -271,8 +437,40 @@ impl Transport {
         self.shared.playing.store(true, Ordering::Relaxed);
     }
 
+    /// Starts playback after `beats` clicks of the metronome, `interval_s` apart, during
+    /// which the song does not move. Pausing ends the count-in.
+    pub fn play_with_count_in(&self, beats: u32, interval_s: f64) {
+        let interval = (interval_s * self.sample_rate as f64).round().max(1.0) as u64;
+        self.shared
+            .count_in_interval
+            .store(interval, Ordering::Relaxed);
+        self.shared.count_in_beats.store(beats, Ordering::Release);
+        self.play();
+    }
+
     pub fn pause(&self) {
         self.shared.playing.store(false, Ordering::Relaxed);
+        self.shared.count_in_beats.store(0, Ordering::Release);
+    }
+
+    /// Switches the metronome on or off.
+    pub fn set_click(&self, on: bool) {
+        self.shared.click_on.store(on, Ordering::Relaxed);
+    }
+
+    /// Tells the metronome where the beats of the loaded song are: `(seconds, first beat of
+    /// a bar)`, in order.
+    pub fn set_click_track(&self, beats: &[(f64, bool)]) {
+        let sr = self.sample_rate as f64;
+        let clicks: Vec<Click> = beats
+            .iter()
+            .filter(|(time, _)| *time >= 0.0)
+            .map(|&(time, accent)| Click {
+                frame: (time * sr).round() as u64,
+                accent,
+            })
+            .collect();
+        let _ = self.tx.send(Command::Clicks(clicks.into()));
     }
 
     pub fn is_playing(&self) -> bool {
@@ -349,7 +547,7 @@ pub fn effective_gains(stems: &[(f64, bool, bool)]) -> Vec<f32> {
 /// Owns the audio output stream.
 pub struct Engine {
     transport: Transport,
-    trash: Receiver<Arc<Song>>,
+    trash: Garbage,
     _stream: cpal::Stream,
 }
 
@@ -415,7 +613,7 @@ impl Engine {
 
     /// Frees songs the audio thread has let go of. Call occasionally from a non-audio thread.
     pub fn collect_garbage(&self) {
-        while self.trash.try_recv().is_ok() {}
+        self.trash.collect();
     }
 }
 
@@ -479,6 +677,65 @@ mod tests {
         t.set_loop(None);
         let out = render(&mut m, 100);
         assert_eq!(out[99], 349.0); // continues past the old loop end
+    }
+
+    #[test]
+    fn the_metronome_clicks_on_the_beats_and_counts_in() {
+        let silent = |frames: usize| {
+            Arc::new(Song {
+                sample_rate: SR,
+                frames,
+                stems: vec![vec![0f32; frames * 2].into()],
+            })
+        };
+        let loud = |out: &[f32]| out.iter().any(|s| s.abs() > 0.01);
+        let (t, mut m, _trash) = Transport::new(SR);
+        t.load(Some(silent(1000)));
+        t.set_click_track(&[(0.1, true), (0.3, false)]);
+        t.play();
+        // Off: nothing is heard.
+        assert!(!loud(&render(&mut m, 400)));
+        t.seek(0.0);
+        t.set_click(true);
+        let out = render(&mut m, 400);
+        assert!(!loud(&out[..100]), "nothing before the first beat");
+        assert!(loud(&out[100..160]), "a click on the first beat");
+        assert!(!loud(&out[170..300]), "it has died away before the next");
+        assert!(loud(&out[300..360]));
+        // The accent is the louder one.
+        let peak = |s: &[f32]| s.iter().fold(0f32, |a, b| a.max(b.abs()));
+        assert!(peak(&out[100..160]) > peak(&out[300..360]));
+        // After a seek the next beat is found again.
+        t.seek(0.25);
+        let out = render(&mut m, 100);
+        assert!(!loud(&out[..50]) && loud(&out[50..]));
+
+        // Count-in: two clicks 50 frames apart, during which the song stays where it is.
+        t.pause();
+        render(&mut m, 100);
+        t.seek(0.5);
+        t.set_click(false);
+        t.play_with_count_in(2, 0.05);
+        let out = render(&mut m, 100);
+        assert!(loud(&out[..40]) && loud(&out[50..90]));
+        assert!((t.position_s() - 0.5).abs() < 1e-9, "the song waited");
+        render(&mut m, 100);
+        assert!((t.position_s() - 0.6).abs() < 1e-9, "then it plays");
+        // Pausing during a count-in ends it.
+        t.pause();
+        render(&mut m, 100);
+        let before = t.position_s();
+        t.play_with_count_in(4, 0.05);
+        render(&mut m, 20);
+        t.pause();
+        render(&mut m, 100);
+        assert_eq!(t.position_s(), before);
+        t.play();
+        render(&mut m, 100);
+        assert!(
+            (t.position_s() - before - 0.1).abs() < 1e-9,
+            "no count-in is left"
+        );
     }
 
     #[test]
