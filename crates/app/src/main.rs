@@ -21,6 +21,7 @@ mod daw;
 mod library;
 mod queue_panel;
 mod settings_view;
+mod storage_view;
 mod wizard;
 
 use std::rc::Rc;
@@ -32,9 +33,10 @@ use gpui_kit::*;
 
 use crate::backend::Backend;
 use crate::daw::DawView;
-use crate::library::{LibraryPanel, OpenTrack};
+use crate::library::{LibraryPanel, OpenStorage, OpenTrack};
 use crate::queue_panel::{QueueLeft, QueuePanel, ToggleQueue};
 use crate::settings_view::{SettingsClosed, SettingsView};
+use crate::storage_view::{StorageChanged, StorageView};
 use crate::wizard::{SetupFinished, Wizard};
 use gpui_kit::component::button::Button;
 use stemsep_core::Settings;
@@ -59,6 +61,7 @@ struct Workspace {
     library: Entity<LibraryPanel>,
     daw: Entity<DawView>,
     queue: Entity<QueuePanel>,
+    storage: Entity<StorageView>,
     last_generation: u64,
     /// `Store::songs_generation` as of the last tick.
     last_songs: u64,
@@ -71,6 +74,23 @@ impl Workspace {
         let library = cx.new(|cx| LibraryPanel::new(backend.clone(), window, cx));
         let daw = cx.new(|cx| DawView::new(backend.clone(), window, cx));
         let queue = cx.new(|cx| QueuePanel::new(backend.clone(), cx));
+        let storage = cx.new(|_| StorageView::new(backend.clone()));
+        let open_storage_sub =
+            cx.subscribe_in(&library, window, |this, _, _: &OpenStorage, window, cx| {
+                this.storage.update(cx, |storage, cx| storage.opened(cx));
+                let storage = this.storage.clone();
+                window.open_dialog(cx, move |dialog, _, _| {
+                    dialog.title("Storage").w(px(720.0)).child(storage.clone())
+                });
+            });
+        let storage_sub = cx.subscribe_in(
+            &storage,
+            window,
+            |this, _, _: &StorageChanged, window, cx| {
+                this.library.update(cx, |library, cx| library.refresh(cx));
+                this.daw.update(cx, |daw, cx| daw.songs_changed(window, cx));
+            },
+        );
         let queue_sub = cx.subscribe_in(&queue, window, |this, _, _: &QueueLeft, window, cx| {
             this.daw.update(cx, |daw, cx| daw.focus(window, cx));
         });
@@ -126,9 +146,10 @@ impl Workspace {
             library,
             daw,
             queue,
+            storage,
             last_generation: 0,
             was_active: false,
-            _subscriptions: vec![sub, queue_sub],
+            _subscriptions: vec![sub, queue_sub, open_storage_sub, storage_sub],
         }
     }
 
@@ -190,11 +211,13 @@ impl Workspace {
             self.library.update(cx, |library, cx| library.refresh(cx));
             self.daw.update(cx, |daw, cx| daw.jobs_changed(window, cx));
             self.queue.update(cx, |_, cx| cx.notify());
+            self.storage.update(cx, |_, cx| cx.notify());
             cx.notify();
         } else if active || self.was_active {
             self.library.update(cx, |_, cx| cx.notify());
             self.daw.update(cx, |_, cx| cx.notify());
             self.queue.update(cx, |_, cx| cx.notify());
+            self.storage.update(cx, |_, cx| cx.notify());
             cx.notify();
         }
         // The queue hides itself when its last task ends; the keyboard must not stay in it.

@@ -496,6 +496,8 @@ pub struct DawView {
     separated_models: Vec<String>,
     /// A re-separation was started from this view: reload when it finishes.
     reload_on_done: bool,
+    /// The model whose "Delete" in the analysis dialog was clicked once.
+    confirm_delete: Option<String>,
     /// Choice in the analysis dialog: what analysing again may replace. Back to nothing
     /// once an analysis was started with it, and when another song is opened.
     overwrite: Overwrite,
@@ -574,6 +576,7 @@ impl DawView {
             model: String::new(),
             separated_models: Vec::new(),
             reload_on_done: false,
+            confirm_delete: None,
             overwrite: Overwrite::NONE,
             loading: None,
             load_generation: 0,
@@ -1073,17 +1076,43 @@ impl DawView {
         self.start_separation(cx);
     }
 
+    /// "Delete" on a separation in the analysis dialog: armed by the first click, done by
+    /// the second.
+    fn delete_separation(
+        &mut self,
+        model: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.track.as_ref().map(|t| t.id) else {
+            return;
+        };
+        if self.confirm_delete.as_deref() != Some(model) {
+            self.confirm_delete = Some(model.to_string());
+            cx.notify();
+            return;
+        }
+        self.confirm_delete = None;
+        if let Err(e) = self.backend.store.remove_separation(id, model) {
+            eprintln!("could not delete the separation: {e:#}");
+        }
+        // Shows another separation of the song, or the song without stems.
+        self.songs_changed(window, cx);
+        cx.notify();
+    }
+
     /// Opens the dialog that manages this song's separations. Everything that produces
     /// or replaces derived data for a song belongs here rather than in the transport bar.
     pub fn open_stems_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(track) = &self.track else { return };
+        self.confirm_delete = None;
         let title = format!("Analysis · {}", track.title);
         let view = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _, cx| {
             let body = view
                 .upgrade()
                 .map(|v| v.read(cx).stems_dialog_body(view.clone(), cx));
-            dialog.title(title.clone()).w(px(620.0)).children(body)
+            dialog.title(title.clone()).w(px(720.0)).children(body)
         });
     }
 
@@ -1138,6 +1167,24 @@ impl DawView {
                         window.close_dialog(cx);
                     })
             });
+            // Two clicks: the first arms the button, the second deletes.
+            let delete = has_stems.then(|| {
+                let view = view.clone();
+                let armed = self.confirm_delete.as_deref() == Some(name);
+                let b = Button::new(("stems-delete", i))
+                    .small()
+                    .label(if armed { "Really delete?" } else { "Delete" })
+                    .tooltip(
+                        "Delete the stems this model made of the song. What is known about \
+                         the song stays, and it can be separated again.",
+                    )
+                    .disabled(busy || self.loading.is_some())
+                    .on_click(move |_, window, cx| {
+                        view.update(cx, |this, cx| this.delete_separation(name, window, cx))
+                            .ok();
+                    });
+                if armed { b.danger() } else { b }
+            });
             let separate = {
                 let view = view.clone();
                 let b = Button::new(("stems-separate", i))
@@ -1180,7 +1227,8 @@ impl DawView {
                     )
                     .child(div().text_xs().text_color(status_color).child(status))
                     .children(show)
-                    .child(separate),
+                    .child(separate)
+                    .children(delete),
             );
             let last_of_group = CATALOG
                 .get(i + 1)

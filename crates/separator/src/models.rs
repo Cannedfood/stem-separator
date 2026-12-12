@@ -111,6 +111,38 @@ pub fn install_from_dir(src_dir: &Path, models_dir: &Path, name: &str) -> Result
     Ok(())
 }
 
+/// The size of an installed model's files in bytes; 0 if it is not installed.
+pub fn installed_size(models_dir: &Path, name: &str) -> u64 {
+    match ModelManifest::load(models_dir, name) {
+        Ok(m) if ModelManifest::is_installed(models_dir, name) => m.total_size(),
+        _ => 0,
+    }
+}
+
+/// Deletes an installed model: its files and its manifest. It can be fetched again from the
+/// model source. Nothing happens if it is not installed.
+pub fn remove_model(models_dir: &Path, name: &str) -> Result<()> {
+    let Ok(manifest) = ModelManifest::load(models_dir, name) else {
+        return Ok(());
+    };
+    for file in manifest.file_paths(models_dir) {
+        // A file name in a manifest stays inside the models folder.
+        if file.parent() == Some(models_dir) {
+            remove_if_there(&file)?;
+        }
+    }
+    remove_if_there(&models_dir.join(format!("{name}.json")))
+}
+
+fn remove_if_there(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("deleting {}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// A model the app knows how to offer.
 pub struct CatalogEntry {
     pub name: &'static str,

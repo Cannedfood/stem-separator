@@ -161,6 +161,15 @@ impl Backend {
         format!("separate:{track_id}")
     }
 
+    pub fn model_key(model: &str) -> String {
+        format!("model:{model}")
+    }
+
+    /// Queues the download of a model that is not installed.
+    pub fn download_model(&self, model: &str) {
+        self.model_task(model, self.jobs.new_batch());
+    }
+
     /// The task that fetches `model`, if it is not installed: the one already in the queue,
     /// or a new one.
     fn model_task(&self, model: &str, batch: u64) -> Option<u64> {
@@ -168,7 +177,7 @@ impl Backend {
         if ModelManifest::is_installed(&settings.models_dir(), model) {
             return None;
         }
-        let key = format!("model:{model}");
+        let key = Self::model_key(model);
         if let Some(job) = self.jobs.find(&key).filter(|j| j.is_active()) {
             return Some(job.id);
         }

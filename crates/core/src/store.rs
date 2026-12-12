@@ -20,6 +20,7 @@ pub mod song_files;
 mod songs;
 
 use songs::Songs;
+pub use songs::{SongUsage, dir_size};
 
 /// What the database holds: the music files of the library and the index for the search bar.
 const SCHEMA: &str = "
@@ -1007,6 +1008,42 @@ mod tests {
         assert!(!s.track(id).unwrap().unwrap().separated);
         assert_eq!(s.chords(id).unwrap().len(), 1);
         assert!(s.has_tempo_map(id).unwrap());
+    }
+
+    #[test]
+    fn disk_usage_and_removing_what_takes_the_room() {
+        let (s, id) = one_song();
+        fill(&s, id); // htdemucs, with data
+        separate(&s, id, "htdemucs_6s", &["drums", "guitar"]);
+        let usage = s.disk_usage().unwrap();
+        assert_eq!(usage.len(), 1);
+        let song = &usage[0];
+        assert_eq!(song.track_id, Some(id));
+        let models: Vec<&str> = song.separations.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(models, ["htdemucs", "htdemucs_6s"]);
+        assert!(song.stems_bytes() > 0 && song.data_bytes > 0);
+        assert_eq!(song.bytes(), dir_size(&song.folder));
+
+        // One separation goes; the other and the song's data stay.
+        s.remove_separation(id, "htdemucs_6s").unwrap();
+        assert_eq!(s.separated_models(id).unwrap(), ["htdemucs"]);
+        // A name that is not a separation of the song deletes nothing.
+        s.remove_separation(id, "..").unwrap();
+        s.remove_separation(id, "nothing").unwrap();
+        assert!(song.folder.join("song.json").is_file());
+        s.remove_stems(id).unwrap();
+        assert!(!s.track(id).unwrap().unwrap().separated);
+        assert_eq!(s.sections(id).unwrap().len(), 1);
+        assert_eq!(s.disk_usage().unwrap()[0].stems_bytes(), 0);
+
+        // A song that left the library still has its folder, until that is removed.
+        s.mark_missing_outside(&[]).unwrap();
+        let usage = s.disk_usage().unwrap();
+        assert_eq!(usage[0].track_id, None);
+        assert!(s.remove_song_folder(&usage[0].folder.join("..")).is_err());
+        s.remove_song_folder(&usage[0].folder).unwrap();
+        assert!(!usage[0].folder.exists());
+        assert!(s.disk_usage().unwrap().is_empty());
     }
 
     #[test]

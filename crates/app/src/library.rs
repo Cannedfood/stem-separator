@@ -15,6 +15,9 @@ use crate::backend::{Backend, format_duration};
 
 pub struct OpenTrack(pub i64);
 
+/// The "Storage…" button was pressed.
+pub struct OpenStorage;
+
 pub struct LibraryPanel {
     backend: Rc<Backend>,
     search: Entity<InputState>,
@@ -28,6 +31,7 @@ pub struct LibraryPanel {
 }
 
 impl EventEmitter<OpenTrack> for LibraryPanel {}
+impl EventEmitter<OpenStorage> for LibraryPanel {}
 
 impl LibraryPanel {
     pub fn new(backend: Rc<Backend>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -314,36 +318,47 @@ impl Render for LibraryPanel {
             })
             .child(
                 div()
-                    .h_flex()
+                    .v_flex()
                     .gap_2()
                     .p_2()
                     .border_t_1()
                     .border_color(border)
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
+                            .w_full()
                             .truncate()
                             .text_xs()
                             .text_color(muted_fg)
                             .child(footer_text),
                     )
                     .child(
-                        Button::new("rescan")
-                            .small()
-                            .label("Rescan")
-                            .tooltip(
-                                "Look through the library folders again. Changes to them are \
-                                 also noticed by themselves while the app runs.",
+                        div()
+                            .h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("rescan")
+                                    .small()
+                                    .label("Rescan")
+                                    .tooltip(
+                                        "Look through the library folders again. Changes to them are \
+                                         also noticed by themselves while the app runs.",
+                                    )
+                                    .disabled(!has_folders || scan.as_ref().is_some_and(|j| j.is_active()))
+                                    .on_click(cx.listener(|this, _, _, _| this.backend.scan_library())),
                             )
-                            .disabled(!has_folders || scan.as_ref().is_some_and(|j| j.is_active()))
-                            .on_click(cx.listener(|this, _, _, _| this.backend.scan_library())),
-                    )
-                    .child(
-                        Button::new("add-folder")
-                            .small()
-                            .label("Add folder…")
-                            .on_click(cx.listener(Self::add_folder)),
+                            .child(
+                                Button::new("storage")
+                                    .small()
+                                    .label("Storage…")
+                                    .tooltip("Disk usage, models, removing stems")
+                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenStorage))),
+                            )
+                            .child(
+                                Button::new("add-folder")
+                                    .small()
+                                    .label("Add folder…")
+                                    .on_click(cx.listener(Self::add_folder)),
+                            ),
                     ),
             )
     }

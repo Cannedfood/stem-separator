@@ -381,7 +381,153 @@ fn separation_of(track_id: i64, dir: &Path, file: SeparationFile) -> Separation 
     }
 }
 
+/// What one song folder takes on disk.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SongUsage {
+    pub folder: PathBuf,
+    /// "Artist - Title" as `song.json` has it; the name of the folder if it has no tags.
+    pub title: String,
+    /// The song in the library; `None` if its music file is not in the library any more
+    /// (deleted, moved out of the library folders, or changed beyond recognition).
+    pub track_id: Option<i64>,
+    /// Its separations, each with the size of its folder in bytes.
+    pub separations: Vec<(String, u64)>,
+    /// Everything else in the folder: what is known about the song.
+    pub data_bytes: u64,
+}
+
+impl SongUsage {
+    pub fn stems_bytes(&self) -> u64 {
+        self.separations.iter().map(|(_, bytes)| bytes).sum()
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.stems_bytes() + self.data_bytes
+    }
+}
+
+/// The size of everything below `dir`, in bytes.
+pub fn dir_size(dir: &Path) -> u64 {
+    walkdir::WalkDir::new(dir)
+        .into_iter()
+        .flatten()
+        .filter(|e| e.file_type().is_file())
+        .filter_map(|e| e.metadata().ok())
+        .map(|m| m.len())
+        .sum()
+}
+
 impl Store {
+    // ---- disk usage -----------------------------------------------------------------------
+
+    /// What every song folder takes on disk, the largest first. Reads the whole stems dir:
+    /// not for the UI thread.
+    pub fn disk_usage(&self) -> Result<Vec<SongUsage>> {
+        self.rescan_songs();
+        let (root, entries): (PathBuf, Vec<(PathBuf, Entry)>) = {
+            let songs = self.songs.lock();
+            let entries = songs
+                .entries
+                .iter()
+                .map(|(source, e)| (source.clone(), e.clone()))
+                .collect();
+            (songs.root.clone(), entries)
+        };
+        let mut usage = Vec::new();
+        for (source, entry) in entries {
+            let folder = root.join(&entry.folder);
+            let track_id: Option<i64> =
+                rusqlite::OptionalExtension::optional(self.conn.lock().query_row(
+                    "SELECT id FROM tracks WHERE path = ?1 AND missing = 0",
+                    [source.to_string_lossy()],
+                    |r| r.get(0),
+                ))?;
+            let title = match song_files::read::<SongFile>(&folder.join(SONG_FILE)) {
+                Ok(Some(song)) if !song.source.title.is_empty() => {
+                    if song.source.artist.is_empty() {
+                        song.source.title
+                    } else {
+                        format!("{} - {}", song.source.artist, song.source.title)
+                    }
+                }
+                _ => entry.folder.clone(),
+            };
+            let separations: Vec<(String, u64)> = entry
+                .models
+                .iter()
+                .map(|model| (model.clone(), dir_size(&folder.join(model))))
+                .collect();
+            let total = dir_size(&folder);
+            let stems: u64 = separations.iter().map(|(_, bytes)| bytes).sum();
+            usage.push(SongUsage {
+                folder,
+                title,
+                track_id,
+                separations,
+                data_bytes: total.saturating_sub(stems),
+            });
+        }
+        usage.sort_by(|a, b| {
+            b.bytes()
+                .cmp(&a.bytes())
+                .then_with(|| a.title.cmp(&b.title))
+        });
+        Ok(usage)
+    }
+
+    /// Deletes a song's separation with `model`: its stems and their mix. What is known
+    /// about the song stays. Nothing happens if there is none.
+    pub fn remove_separation(&self, track_id: i64, model: &str) -> Result<()> {
+        let Some(track) = self.track_row(track_id)? else {
+            return Ok(());
+        };
+        let mut songs = self.songs.lock();
+        let Lookup::Found(dir) = self.lookup(&mut songs, &track.path) else {
+            return Ok(());
+        };
+        // Only a separation's own folder, never something a name with a path in it points to.
+        if !models_in(&dir).iter().any(|m| m == model) {
+            return Ok(());
+        }
+        std::fs::remove_dir_all(dir.join(model))?;
+        songs.wrote(&track.path);
+        // Whoever shows the song or lists it looks again.
+        self.songs_generation.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Deletes every separation of a song; what is known about the song stays.
+    pub fn remove_stems(&self, track_id: i64) -> Result<()> {
+        for model in self.separated_models(track_id)? {
+            self.remove_separation(track_id, &model)?;
+        }
+        Ok(())
+    }
+
+    /// Deletes a song folder with everything in it: stems, analysis and what was edited by
+    /// hand. For the folders of songs that are not in the library any more. Refuses
+    /// anything that is not a song folder in the stems dir.
+    pub fn remove_song_folder(&self, folder: &Path) -> Result<()> {
+        let mut songs = self.songs.lock();
+        let name = folder
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let source = songs
+            .entries
+            .iter()
+            .find(|(_, e)| e.folder == name)
+            .map(|(source, _)| source.clone());
+        let Some(source) = source.filter(|_| folder == songs.root.join(&name)) else {
+            bail!("{} is not a song folder", folder.display());
+        };
+        std::fs::remove_dir_all(folder)?;
+        songs.entries.remove(&source);
+        songs.reset.push(source);
+        self.songs_generation.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
     // ---- the folders ----------------------------------------------------------------------
 
     /// The stems dir this store keeps the song folders in.
