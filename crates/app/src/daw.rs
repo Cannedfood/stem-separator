@@ -2688,6 +2688,38 @@ impl DawView {
                         })
                     })),
             )
+            .when(format.is_lossy(), |d| {
+                let kbps = format.bit_rate(self.backend.settings.borrow().separation.stem_kbps);
+                d.child(
+                    div()
+                        .h_flex()
+                        .gap_2()
+                        .child(div().text_sm().mr_1().child("Bit rate"))
+                        .children(format.bit_rates().iter().copied().enumerate().map(
+                            |(i, rate)| {
+                                let view = view.clone();
+                                let b = Button::new(("stems-kbps", i))
+                                    .small()
+                                    .label(rate.to_string());
+                                (if rate == kbps {
+                                    filled(b.primary(), true, cx)
+                                } else {
+                                    b
+                                })
+                                .on_click(move |_, _, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.backend.settings.borrow_mut().separation.stem_kbps =
+                                            rate;
+                                        this.backend.save_settings();
+                                        cx.notify();
+                                    })
+                                    .ok();
+                                })
+                            },
+                        ))
+                        .child(div().text_xs().text_color(muted_fg).child("kbit/s")),
+                )
+            })
             .child(div().text_xs().text_color(muted_fg).child(format!(
                 "{} Used for every song separated from now on; stems that exist stay as they \
                  are until the song is separated again.",

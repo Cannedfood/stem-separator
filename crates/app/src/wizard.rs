@@ -11,7 +11,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use stem_audio::encode::{BIT_RATES, StemFormat, bit_rate};
+use stem_audio::encode::StemFormat;
 use stem_core::settings::{LibraryFolder, STEMS_FOLDER, default_models_dir, free_space};
 use stem_core::{Settings, scanner};
 use stem_separation::models::{ANALYSIS_MODELS, CATALOG, ModelManifest, all_models, is_url};
@@ -116,7 +116,7 @@ pub(crate) fn stem_format_choice<V: 'static>(
     set_kbps: impl Fn(&mut V, u32) + Copy + 'static,
 ) -> Div {
     let muted_fg = cx.theme().muted_foreground;
-    let kbps = bit_rate(kbps);
+    let kbps = current.bit_rate(kbps);
     div()
         .v_flex()
         .gap_1()
@@ -144,17 +144,24 @@ pub(crate) fn stem_format_choice<V: 'static>(
                     .gap_2()
                     .pt_1()
                     .child(div().text_sm().mr_1().child("Bit rate"))
-                    .children(BIT_RATES.into_iter().enumerate().map(|(i, rate)| {
-                        let b = Button::new(("stem-kbps", i))
-                            .small()
-                            .label(rate.to_string());
-                        (if rate == kbps { b.primary() } else { b }).on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                set_kbps(this, rate);
-                                cx.notify();
-                            },
-                        ))
-                    }))
+                    .children(
+                        current
+                            .bit_rates()
+                            .iter()
+                            .copied()
+                            .enumerate()
+                            .map(|(i, rate)| {
+                                let b = Button::new(("stem-kbps", i))
+                                    .small()
+                                    .label(rate.to_string());
+                                (if rate == kbps { b.primary() } else { b }).on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        set_kbps(this, rate);
+                                        cx.notify();
+                                    },
+                                ))
+                            }),
+                    )
                     .child(div().text_xs().text_color(muted_fg).child("kbit/s")),
             )
         })
@@ -1010,7 +1017,7 @@ impl Wizard {
                     format!(
                         "{}, {} kbit/s",
                         self.stem_format().label(),
-                        bit_rate(self.base.separation.stem_kbps)
+                        self.stem_format().bit_rate(self.base.separation.stem_kbps)
                     )
                 } else {
                     self.stem_format().label().to_string()

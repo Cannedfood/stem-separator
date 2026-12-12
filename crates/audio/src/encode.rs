@@ -16,16 +16,8 @@ pub enum StemFormat {
 }
 
 /// The bit rates the lossy formats are offered in, in kbit/s for a stereo file.
-pub const BIT_RATES: [u32; 6] = [96, 128, 160, 192, 256, 320];
+const BIT_RATES: [u32; 9] = [48, 64, 80, 96, 128, 160, 192, 256, 320];
 pub const DEFAULT_BIT_RATE: u32 = 192;
-
-/// The offered bit rate nearest to `kbps`, for a setting that names another.
-pub fn bit_rate(kbps: u32) -> u32 {
-    BIT_RATES
-        .into_iter()
-        .min_by_key(|rate| rate.abs_diff(kbps))
-        .unwrap_or(DEFAULT_BIT_RATE)
-}
 
 impl StemFormat {
     /// In the order they are offered.
@@ -59,6 +51,26 @@ impl StemFormat {
         }
     }
 
+    /// The bit rates the format is offered in; none for a lossless one. An MP3 file
+    /// below 64 kbit/s has no room for the tag that says how long the audio is, and the
+    /// stems would not line up.
+    pub fn bit_rates(self) -> &'static [u32] {
+        match self {
+            Self::Flac | Self::Wav => &[],
+            Self::Ogg => &BIT_RATES,
+            Self::Mp3 => &BIT_RATES[1..],
+        }
+    }
+
+    /// The offered bit rate nearest to `kbps`, for a setting that names another.
+    pub fn bit_rate(self, kbps: u32) -> u32 {
+        self.bit_rates()
+            .iter()
+            .copied()
+            .min_by_key(|rate| rate.abs_diff(kbps))
+            .unwrap_or(DEFAULT_BIT_RATE)
+    }
+
     /// Whether the format has a bit rate to choose.
     pub fn is_lossy(self) -> bool {
         matches!(self, Self::Mp3 | Self::Ogg)
@@ -66,7 +78,7 @@ impl StemFormat {
 
     /// What the format is like, with `kbps` as the bit rate of the lossy ones.
     pub fn note(self, kbps: u32) -> String {
-        let kbps = bit_rate(kbps);
+        let kbps = self.bit_rate(kbps);
         match self {
             Self::Flac => {
                 "Lossless, about half the size of WAV. Opens in every audio program.".into()
@@ -87,7 +99,7 @@ impl StemFormat {
             Self::Flac => 1.0,
             Self::Wav => 2.0,
             // A FLAC stem is somewhere around 770 kbit/s.
-            Self::Mp3 | Self::Ogg => f64::from(bit_rate(kbps)) / 768.0,
+            Self::Mp3 | Self::Ogg => f64::from(self.bit_rate(kbps)) / 768.0,
         }
     }
 }
@@ -151,7 +163,9 @@ pub fn write_wav(path: &Path, audio: &AudioBuffer) -> Result<()> {
 pub fn write_mp3(path: &Path, audio: &AudioBuffer, kbps: u32) -> Result<()> {
     use mp3lame_encoder::{Bitrate, Builder, FlushGap, InterleavedPcm, MonoPcm, Quality, VbrMode};
 
-    let rate = match bit_rate(kbps) {
+    let rate = match StemFormat::Mp3.bit_rate(kbps) {
+        64 => Bitrate::Kbps64,
+        80 => Bitrate::Kbps80,
         96 => Bitrate::Kbps96,
         128 => Bitrate::Kbps128,
         160 => Bitrate::Kbps160,
@@ -236,8 +250,8 @@ pub fn write_ogg(path: &Path, audio: &AudioBuffer, kbps: u32) -> Result<()> {
         .ok_or_else(|| anyhow!("ogg: unsupported channel count"))?;
     // A fixed serial number: the same audio always gives the same file.
     let mut builder = VorbisEncoderBuilder::new_with_serial(rate, channels, Vec::new(), 1);
-    let target =
-        NonZeroU32::new(bit_rate(kbps) * 1000).ok_or_else(|| anyhow!("ogg: no bit rate"))?;
+    let target = NonZeroU32::new(StemFormat::Ogg.bit_rate(kbps) * 1000)
+        .ok_or_else(|| anyhow!("ogg: no bit rate"))?;
     builder.bitrate_management_strategy(VorbisBitrateManagementStrategy::Vbr {
         target_bitrate: target,
     });
@@ -325,7 +339,8 @@ mod tests {
         let mut samples = vec![0.0f32; frames * 2];
         for &f in &at {
             for i in 0..40 {
-                let v = if i % 2 == 0 { 0.8 } else { -0.8 };
+                // About 5.5 kHz: a low bit rate keeps nothing of the highest frequencies.
+                let v = if i % 8 < 4 { 0.8 } else { -0.8 };
                 samples[(f + i) * 2] = v;
                 samples[(f + i) * 2 + 1] = v;
             }
@@ -373,7 +388,7 @@ mod tests {
     #[test]
     fn lossy_formats_keep_length_and_timing() {
         for format in [StemFormat::Mp3, StemFormat::Ogg] {
-            for kbps in BIT_RATES {
+            for &kbps in format.bit_rates() {
                 let (audio, back, at) = roundtrip_at(format, kbps);
                 assert_eq!(back.frames(), audio.frames(), "{format:?} {kbps} length");
                 for click in at {
@@ -424,8 +439,10 @@ mod tests {
                 "{format:?}: {low} bytes at 96"
             );
         }
-        assert_eq!(bit_rate(190), 192);
-        assert_eq!(bit_rate(1000), 320);
+        assert_eq!(StemFormat::Ogg.bit_rate(190), 192);
+        assert_eq!(StemFormat::Ogg.bit_rate(1000), 320);
+        assert_eq!(StemFormat::Ogg.bit_rate(40), 48);
+        assert_eq!(StemFormat::Mp3.bit_rate(48), 64);
     }
 
     #[test]
