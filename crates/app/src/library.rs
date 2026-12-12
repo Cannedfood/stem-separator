@@ -32,18 +32,22 @@ impl EventEmitter<OpenTrack> for LibraryPanel {}
 impl LibraryPanel {
     pub fn new(backend: Rc<Backend>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search songs"));
-        let sub = cx.subscribe_in(&search, window, |this, _, event: &InputEvent, _, cx| {
-            match event {
-                InputEvent::Change => {
-                    // A new search starts at its first result.
-                    this.cursor = None;
-                    this.refresh(cx);
-                    this.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        let sub = cx.subscribe_in(
+            &search,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                match event {
+                    InputEvent::Change => {
+                        // A new search starts at its first result.
+                        this.cursor = None;
+                        this.refresh(cx);
+                        this.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    }
+                    InputEvent::PressEnter { .. } => this.open_cursor(window, cx),
+                    _ => {}
                 }
-                InputEvent::PressEnter { .. } => this.open_cursor(cx),
-                _ => {}
-            }
-        });
+            },
+        );
         let mut this = Self {
             backend,
             search,
@@ -85,12 +89,19 @@ impl LibraryPanel {
         cx.notify();
     }
 
-    /// Opens the song the cursor is on.
-    fn open_cursor(&mut self, cx: &mut Context<Self>) {
-        if let Some(id) = self.cursor {
-            self.selected = Some(id);
-            cx.emit(OpenTrack(id));
-            cx.notify();
+    /// Opens the song the cursor is on and clears the search: it has done its job, and the
+    /// next one starts from nothing. The list is the whole library again, at the opened song.
+    fn open_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.cursor else { return };
+        self.selected = Some(id);
+        cx.emit(OpenTrack(id));
+        // Setting the text from here sends no `Change`.
+        self.search
+            .update(cx, |search, cx| search.set_value("", window, cx));
+        self.refresh(cx);
+        self.cursor = Some(id);
+        if let Some(at) = self.tracks.iter().position(|t| t.id == id) {
+            self.scroll.scroll_to_item(at, ScrollStrategy::Center);
         }
     }
 
