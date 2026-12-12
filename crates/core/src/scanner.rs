@@ -21,6 +21,8 @@ pub struct ScanReport {
     pub added_or_updated: usize,
     pub unchanged: usize,
     pub missing: usize,
+    /// Songs whose music file was moved or renamed and that kept their folder.
+    pub moved: usize,
     /// Files that could not be read, with the reason. They are skipped, never fatal.
     pub skipped: Vec<(PathBuf, String)>,
 }
@@ -100,6 +102,8 @@ pub fn scan(store: &Store, folders: &[PathBuf], job: &JobHandle) -> Result<ScanR
 
     job.set_total(report.found as u64);
     job.set_done(0);
+    // Files the library sees for the first time: one of them may be a song that was moved.
+    let mut fresh = Vec::new();
     for (folder, files) in per_folder {
         let mut seen = HashSet::new();
         for path in files {
@@ -127,9 +131,13 @@ pub fn scan(store: &Store, folders: &[PathBuf], job: &JobHandle) -> Result<ScanR
                 report.unchanged += 1;
                 seen.insert(path);
             } else {
+                let known = store.track_fingerprint(&path)?.is_some();
                 match read_track(&path).and_then(|t| store.upsert_track(&t)) {
                     Ok(_) => {
                         report.added_or_updated += 1;
+                        if !known {
+                            fresh.push(path.clone());
+                        }
                         seen.insert(path);
                     }
                     Err(e) => report.skipped.push((path, format!("{e:#}"))),
@@ -140,9 +148,125 @@ pub fn scan(store: &Store, folders: &[PathBuf], job: &JobHandle) -> Result<ScanR
         report.missing += store.mark_missing_except(&folder, &seen)?;
     }
     report.missing += store.mark_missing_outside(folders)?;
+    job.set_message("Checking the song folders");
+    report.moved = store.reattach_moved(&fresh)?;
+    store.fingerprint_songs()?;
     job.set_message(format!(
         "{} songs in library",
         report.found - report.skipped.len()
     ));
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A one-second WAV file whose samples depend on `seed`, so two files differ in content.
+    fn write_wav(path: &Path, seed: u8) {
+        let samples: Vec<u8> = (0..8000u32)
+            .flat_map(|i| ((i as i16).wrapping_mul(seed as i16 + 1)).to_le_bytes())
+            .collect();
+        let mut wav = Vec::new();
+        wav.extend(b"RIFF");
+        wav.extend((36 + samples.len() as u32).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend(1u16.to_le_bytes()); // PCM
+        wav.extend(1u16.to_le_bytes()); // mono
+        wav.extend(8000u32.to_le_bytes());
+        wav.extend(16000u32.to_le_bytes());
+        wav.extend(2u16.to_le_bytes());
+        wav.extend(16u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend((samples.len() as u32).to_le_bytes());
+        wav.extend(samples);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, wav).unwrap();
+    }
+
+    fn library(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("stemsep-scan-{}-{name}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn id_of(store: &Store, title: &str) -> i64 {
+        let found = store.search_tracks(title).unwrap();
+        assert_eq!(found.len(), 1, "{title}");
+        found[0].id
+    }
+
+    #[test]
+    fn a_moved_file_keeps_its_song_folder() {
+        let dir = library("moved");
+        let store = Store::open_in_memory().unwrap();
+        let job = JobHandle::detached();
+        write_wav(&dir.join("one.wav"), 1);
+        write_wav(&dir.join("two.wav"), 2);
+        let folders = [dir.clone()];
+        let report = scan(&store, &folders, &job).unwrap();
+        assert_eq!(
+            (report.found, report.added_or_updated, report.moved),
+            (2, 2, 0)
+        );
+
+        // Something is known about "one": it has a folder.
+        let one = id_of(&store, "one");
+        let folder = store.create_song_folder(one).unwrap();
+        store.insert_section(one, "Intro", 0.0, 1.0, 0).unwrap();
+
+        // Moved and renamed while the app was not looking.
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::rename(dir.join("one.wav"), dir.join("sub/uno.wav")).unwrap();
+        let report = scan(&store, &folders, &job).unwrap();
+        assert_eq!((report.missing, report.moved), (1, 1));
+        assert!(store.search_tracks("one").unwrap().is_empty());
+        let uno = id_of(&store, "uno");
+        assert_eq!(store.song_folder(uno).unwrap(), Some(folder));
+        assert_eq!(store.sections(uno).unwrap()[0].name, "Intro");
+
+        // A file with other content at the old place is a new song without a folder.
+        write_wav(&dir.join("one.wav"), 3);
+        let report = scan(&store, &folders, &job).unwrap();
+        assert_eq!(report.moved, 0);
+        assert_eq!(store.song_folder(id_of(&store, "one")).unwrap(), None);
+        assert_eq!(store.sections(uno).unwrap().len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_folder_from_before_fingerprints_gets_one_and_is_then_found() {
+        let dir = library("backfill");
+        let store = Store::open_in_memory().unwrap();
+        let job = JobHandle::detached();
+        write_wav(&dir.join("old.wav"), 4);
+        let folders = [dir.clone()];
+        scan(&store, &folders, &job).unwrap();
+        let old = id_of(&store, "old");
+        let folder = store.create_song_folder(old).unwrap();
+        // As a version before the fingerprint wrote it.
+        let file = folder.join("song.json");
+        let mut song: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let source = song["source"].as_object_mut().unwrap();
+        source.remove("size");
+        source.remove("sha256");
+        std::fs::write(&file, song.to_string()).unwrap();
+        store.rescan_songs();
+
+        scan(&store, &folders, &job).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("\"sha256\""), "{text}");
+
+        std::fs::rename(dir.join("old.wav"), dir.join("new.wav")).unwrap();
+        let report = scan(&store, &folders, &job).unwrap();
+        assert_eq!(report.moved, 1);
+        assert_eq!(
+            store.song_folder(id_of(&store, "new")).unwrap(),
+            Some(folder)
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

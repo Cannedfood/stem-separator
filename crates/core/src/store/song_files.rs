@@ -50,6 +50,12 @@ pub struct Source {
     pub artist: String,
     pub album: String,
     pub duration_s: f64,
+    /// Size in bytes and SHA-256 of the music file, taken when the folder was made (or by
+    /// the first library scan after that, for a folder from before these fields). By them
+    /// the song is found again after its music file was moved or renamed; a file whose
+    /// content changed (new tags) is no longer recognised. 0 and empty: not taken yet.
+    pub size: u64,
+    pub sha256: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

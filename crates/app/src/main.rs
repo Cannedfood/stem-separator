@@ -104,6 +104,7 @@ impl Workspace {
         .detach();
 
         backend.scan_library();
+        backend.watch_library();
         // Development aid: open a track straight away.
         if let Some(id) = std::env::var("STEMSEP_OPEN_TRACK")
             .ok()

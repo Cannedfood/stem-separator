@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use stemsep_analysis::{Overwrite, steps};
@@ -20,6 +21,52 @@ pub struct Backend {
     /// Set when no audio output could be opened; the app still works, silently.
     pub audio_error: Option<String>,
     engine: Option<Engine>,
+    library_watch: RefCell<Option<LibraryWatch>>,
+}
+
+/// Watches the library folders for music files that are added, removed, moved or changed
+/// while the app runs. It only says that something happened; the scan finds out what.
+struct LibraryWatch {
+    _watcher: notify::RecommendedWatcher,
+    /// When the last change was seen, until a scan was started for it.
+    changed: Arc<Mutex<Option<Instant>>>,
+}
+
+/// How long the library folders have to be quiet before they are scanned: copying an album
+/// is many changes, and one scan after the last of them is enough.
+const LIBRARY_SETTLE: Duration = Duration::from_millis(1500);
+
+impl LibraryWatch {
+    fn new(folders: &[PathBuf]) -> Option<Self> {
+        use notify::{EventKind, RecursiveMode, Watcher};
+        let changed: Arc<Mutex<Option<Instant>>> = Arc::default();
+        let flag = changed.clone();
+        let mut watcher =
+            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                // Reading a file is an event too on some systems, and the scan reads them all.
+                let relevant = match &event {
+                    Ok(e) => matches!(
+                        e.kind,
+                        EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(_)
+                    ),
+                    Err(_) => false,
+                };
+                if relevant {
+                    *flag.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                }
+            })
+            .map_err(|e| eprintln!("library folders are not watched for changes: {e}"))
+            .ok()?;
+        for folder in folders {
+            if let Err(e) = watcher.watch(folder, RecursiveMode::Recursive) {
+                eprintln!("{} is not watched for changes: {e}", folder.display());
+            }
+        }
+        Some(Self {
+            _watcher: watcher,
+            changed,
+        })
+    }
 }
 
 impl Backend {
@@ -47,7 +94,29 @@ impl Backend {
             transport,
             audio_error,
             engine,
+            library_watch: RefCell::new(None),
         })
+    }
+
+    /// Starts watching the library folders as the settings have them now.
+    pub fn watch_library(&self) {
+        let folders = self.settings.borrow().library_folders.clone();
+        *self.library_watch.borrow_mut() = LibraryWatch::new(&folders);
+    }
+
+    /// Scans the library if its folders changed and have been quiet for a moment since.
+    /// Called regularly.
+    pub fn scan_if_library_changed(&self) {
+        let watch = self.library_watch.borrow();
+        let Some(watch) = watch.as_ref() else { return };
+        let mut changed = watch.changed.lock().unwrap_or_else(|e| e.into_inner());
+        let settled = changed.is_some_and(|at| at.elapsed() >= LIBRARY_SETTLE);
+        // A scan that is under way may have passed the change already: scan again after it.
+        if settled && !self.jobs.find("scan").is_some_and(|j| j.is_active()) {
+            *changed = None;
+            drop(changed);
+            self.scan_library();
+        }
     }
 
     pub fn save_settings(&self) {
@@ -286,6 +355,7 @@ impl Backend {
     }
 
     pub fn housekeeping(&self) {
+        self.scan_if_library_changed();
         let seconds = self.settings.borrow().queue.clear_done_after_s;
         if seconds > 0 {
             self.jobs

@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 gpui-kit = "0.12.0"
 anyhow = "1"
+notify = "9.0.0"
 stemsep-core = { path = "../core" }
 stemsep-analysis = { path = "../analysis" }
 stemsep-audio = { path = "../audio" }

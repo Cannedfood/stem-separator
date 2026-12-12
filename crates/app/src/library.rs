@@ -125,6 +125,7 @@ impl LibraryPanel {
                     }
                     this.backend.save_settings();
                     this.backend.scan_library();
+                    this.backend.watch_library();
                     cx.notify();
                 })
                 .ok();
@@ -326,6 +327,17 @@ impl Render for LibraryPanel {
                             .text_xs()
                             .text_color(muted_fg)
                             .child(footer_text),
+                    )
+                    .child(
+                        Button::new("rescan")
+                            .small()
+                            .label("Rescan")
+                            .tooltip(
+                                "Look through the library folders again. Changes to them are \
+                                 also noticed by themselves while the app runs.",
+                            )
+                            .disabled(!has_folders || scan.as_ref().is_some_and(|j| j.is_active()))
+                            .on_click(cx.listener(|this, _, _, _| this.backend.scan_library())),
                     )
                     .child(
                         Button::new("add-folder")

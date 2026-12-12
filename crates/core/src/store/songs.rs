@@ -258,8 +258,12 @@ impl Songs {
         let name = self.free_name(track);
         let dir = self.root.join(&name);
         std::fs::create_dir_all(&dir)?;
+        let mut source = source_of(track);
+        if let Some((size, sha256)) = fingerprint(&track.path) {
+            (source.size, source.sha256) = (size, sha256);
+        }
         let song = SongFile {
-            source: source_of(track),
+            source,
             ..Default::default()
         };
         song_files::write(&dir.join(SONG_FILE), &song)?;
@@ -312,7 +316,29 @@ fn source_of(track: &Track) -> Source {
         artist: track.artist.clone(),
         album: track.album.clone(),
         duration_s: track.duration_s,
+        size: 0,
+        sha256: String::new(),
     }
+}
+
+/// Size and SHA-256 of a music file: what a song folder remembers of its file, to find it
+/// again after it was moved or renamed. `None` if the file cannot be read.
+fn fingerprint(path: &Path) -> Option<(u64, String)> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut size = 0u64;
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        size += n as u64;
+        hasher.update(&buf[..n]);
+    }
+    Some((size, hex::encode(hasher.finalize())))
 }
 
 /// The separations in a song folder whose stem files are all there, the latest first.
@@ -408,6 +434,133 @@ impl Store {
         ids.sort();
         ids.dedup();
         Ok(ids)
+    }
+
+    /// Gives the folders of songs whose music file is gone to the file they belong to now:
+    /// one of `candidates` (files the library has just seen for the first time) with the
+    /// size and content the folder remembers. So a music file that was moved or renamed
+    /// keeps its stems, its analysis and what was edited. Returns how many were found.
+    ///
+    /// The old place of the file is a song that was never opened from then on; if a file
+    /// with other content appears there, it is a new song.
+    pub fn reattach_moved(&self, candidates: &[PathBuf]) -> Result<usize> {
+        // Folders whose file is gone, by the size of that file. Reading the disk happens
+        // without holding up other users of the store.
+        let (root, entries): (PathBuf, Vec<(PathBuf, String)>) = {
+            let songs = self.songs.lock();
+            let entries = songs
+                .entries
+                .iter()
+                .map(|(source, e)| (source.clone(), e.folder.clone()))
+                .collect();
+            (songs.root.clone(), entries)
+        };
+        let has_folder: HashSet<&PathBuf> = entries.iter().map(|(source, _)| source).collect();
+        let mut orphans: HashMap<u64, Vec<(PathBuf, String, String)>> = HashMap::new();
+        for (source, folder) in &entries {
+            if source.is_file() {
+                continue;
+            }
+            let file = root.join(folder).join(SONG_FILE);
+            let Ok(Some(song)) = song_files::read::<SongFile>(&file) else {
+                continue;
+            };
+            if !song.source.sha256.is_empty() {
+                orphans.entry(song.source.size).or_default().push((
+                    source.clone(),
+                    folder.clone(),
+                    song.source.sha256,
+                ));
+            }
+        }
+        if orphans.is_empty() {
+            return Ok(0);
+        }
+        let mut moves = Vec::new();
+        for path in candidates {
+            if has_folder.contains(path) {
+                continue;
+            }
+            let Ok(meta) = std::fs::metadata(path) else {
+                continue;
+            };
+            let Some(same_size) = orphans.get_mut(&meta.len()) else {
+                continue;
+            };
+            let Some((_, sha256)) = fingerprint(path) else {
+                continue;
+            };
+            if let Some(at) = same_size.iter().position(|o| o.2 == sha256) {
+                let (old, folder, _) = same_size.remove(at);
+                moves.push((old, folder, path.clone()));
+            }
+        }
+
+        let mut songs = self.songs.lock();
+        let mut moved = 0;
+        for (old, folder, new) in moves {
+            // Only if nothing happened to either of them meanwhile.
+            if songs.entries.get(&old).map(|e| &e.folder) != Some(&folder)
+                || songs.entries.contains_key(&new)
+            {
+                continue;
+            }
+            let file = songs.root.join(&folder).join(SONG_FILE);
+            let Some(mut song) = song_files::read::<SongFile>(&file)? else {
+                continue;
+            };
+            song.source.path = new.to_string_lossy().into_owned();
+            song_files::write(&file, &song)?;
+            songs.entries.remove(&old);
+            songs.reset.push(old);
+            songs.adopt(&new, &folder);
+            moved += 1;
+        }
+        if moved > 0 {
+            self.songs_generation.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(moved)
+    }
+
+    /// Lets the song folders that do not remember the size and content of their music file
+    /// yet (made before that was recorded) take them now, while the file is where they
+    /// expect it. Returns how many did.
+    pub fn fingerprint_songs(&self) -> Result<usize> {
+        let (root, entries): (PathBuf, Vec<(PathBuf, String)>) = {
+            let songs = self.songs.lock();
+            let entries = songs
+                .entries
+                .iter()
+                .map(|(source, e)| (source.clone(), e.folder.clone()))
+                .collect();
+            (songs.root.clone(), entries)
+        };
+        let mut done = 0;
+        for (source, folder) in entries {
+            let file = root.join(&folder).join(SONG_FILE);
+            let known = matches!(
+                song_files::read::<SongFile>(&file),
+                Ok(Some(song)) if !song.source.sha256.is_empty()
+            );
+            if known {
+                continue;
+            }
+            let Some((size, sha256)) = fingerprint(&source) else {
+                continue;
+            };
+            let mut songs = self.songs.lock();
+            if songs.entries.get(&source).map(|e| &e.folder) != Some(&folder) {
+                continue;
+            }
+            let Some(mut song) = song_files::read::<SongFile>(&file)? else {
+                continue;
+            };
+            (song.source.size, song.source.sha256) = (size, sha256);
+            song_files::write(&file, &song)?;
+            songs.wrote(&source);
+            done += 1;
+        }
+        Ok(done)
     }
 
     fn lookup(&self, songs: &mut Songs, source: &Path) -> Lookup {
@@ -511,6 +664,8 @@ impl Store {
             // The tags as they are now, for whoever reads the file; the path stays.
             song.source = Source {
                 path: before.source.path.clone(),
+                size: before.source.size,
+                sha256: before.source.sha256.clone(),
                 ..source_of(&track)
             };
             let result = f(&mut song, dir)?;
