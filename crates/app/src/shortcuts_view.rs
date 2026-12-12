@@ -164,8 +164,15 @@ impl ShortcutsView {
         let is_default = shortcuts.is_default(id);
         let recording = self.recording.filter(|(action, _)| *action == id);
 
+        // The "×" that removes a shortcut is in its box, but seen only while the pointer
+        // is on the box: always there, it reads as one of the keys. Its room is kept, so
+        // nothing moves when it shows.
         let chips = triggers.into_iter().enumerate().map(|(t, trigger)| {
+            let n = index * 32 + t;
+            let group = SharedString::from(format!("shortcut-{n}"));
             div()
+                .id(("shortcut", n))
+                .group(group.clone())
                 .h_flex()
                 .gap_1()
                 .pl_2()
@@ -175,16 +182,21 @@ impl ShortcutsView {
                 .text_xs()
                 .child(trigger.label())
                 .child(
-                    Button::new(("remove-shortcut", index * 32 + t))
-                        .xsmall()
-                        .ghost()
-                        .label("×")
-                        .tooltip(format!("Remove {}", trigger.label()))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let trigger = trigger.clone();
-                            this.notice = None;
-                            this.change(cx, |shortcuts| shortcuts.remove(id, &trigger));
-                        })),
+                    div()
+                        .invisible()
+                        .group_hover(group, |style| style.visible())
+                        .child(
+                            Button::new(("remove-shortcut", n))
+                                .xsmall()
+                                .ghost()
+                                .label("×")
+                                .tooltip(format!("Remove {}", trigger.label()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let trigger = trigger.clone();
+                                    this.notice = None;
+                                    this.change(cx, |shortcuts| shortcuts.remove(id, &trigger));
+                                })),
+                        ),
                 )
         });
 
@@ -246,35 +258,45 @@ impl ShortcutsView {
                 }),
         };
 
+        // The explanation is a quiet line under the row, as wide as the page: one line for
+        // most, and no room taken where an action has none.
         div()
-            .h_flex()
-            .gap_3()
+            .v_flex()
             .px_3()
             .py_1p5()
             .border_t_1()
             .border_color(border)
             .child(
                 div()
-                    .v_flex()
-                    .w(px(330.0))
-                    .flex_shrink_0()
-                    .child(div().text_sm().child(info.name.clone()))
-                    .children(
-                        info.scope
-                            .note()
-                            .map(|note| div().text_xs().text_color(muted_fg).child(note)),
-                    ),
-            )
-            .child(
-                div()
                     .h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .flex_wrap()
-                    .gap_1()
-                    .children(chips),
+                    .gap_3()
+                    .child(
+                        div()
+                            .v_flex()
+                            .w(px(330.0))
+                            .flex_shrink_0()
+                            .child(div().text_sm().child(info.name.clone()))
+                            .children(
+                                info.scope
+                                    .note()
+                                    .map(|note| div().text_xs().text_color(muted_fg).child(note)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .flex_wrap()
+                            .gap_1()
+                            .children(chips),
+                    )
+                    .child(controls),
             )
-            .child(controls)
+            .children(
+                info.help
+                    .map(|help| div().text_xs().text_color(muted_fg).child(help)),
+            )
     }
 }
 
@@ -328,7 +350,25 @@ impl Render for ShortcutsView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .pb_8();
+            .pb_8()
+            // The explanation is the start of the list and scrolls away with it: only the
+            // title, the filter and the buttons stay in place.
+            .child(
+                div()
+                    .v_flex()
+                    .gap_1()
+                    .px_3()
+                    .pt_3()
+                    .text_xs()
+                    .text_color(muted_fg)
+                    .child(
+                        "An action can have several shortcuts: keys, and events of a MIDI device \
+                         (a note, a pedal or button, a program change; from any device, on any \
+                         channel). A shortcut belongs to one action: giving it to another takes \
+                         it from the first. Changes apply at once.",
+                    )
+                    .child(midi_line),
+            );
         let mut group = "";
         for (index, info) in shown {
             if info.group != group {
@@ -377,7 +417,19 @@ impl Render for ShortcutsView {
                         div()
                             .h_flex()
                             .gap_3()
-                            .child(div().flex_1().text_xl().child("Shortcuts"))
+                            .child(div().text_xl().child("Shortcuts"))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    // Esc in the field gives the keyboard back to the page,
+                                    // where the page's own shortcuts work.
+                                    .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                                        this.focus.focus(window, cx);
+                                        cx.stop_propagation();
+                                    }))
+                                    .child(Input::new(&self.filter).cleanable(true)),
+                            )
                             .child(
                                 Button::new("reset-all")
                                     .small()
@@ -404,23 +456,6 @@ impl Render for ShortcutsView {
                                     })
                                     .on_click(cx.listener(|_, _, _, cx| cx.emit(ShortcutsClosed))),
                             ),
-                    )
-                    .child(div().text_xs().text_color(muted_fg).child(
-                        "An action can have several shortcuts: keys, and events of a MIDI device \
-                         (a note, a pedal or button, a program change; from any device, on any \
-                         channel). A shortcut belongs to one action: giving it to another takes \
-                         it from the first. Changes apply at once.",
-                    ))
-                    .child(div().text_xs().text_color(muted_fg).child(midi_line))
-                    .child(
-                        div()
-                            // Esc in the field gives the keyboard back to the page, where
-                            // the page's own shortcuts work.
-                            .capture_action(cx.listener(|this, _: &Escape, window, cx| {
-                                this.focus.focus(window, cx);
-                                cx.stop_propagation();
-                            }))
-                            .child(Input::new(&self.filter).cleanable(true)),
                     )
                     // Always there, so the list does not jump when a notice comes.
                     .child(

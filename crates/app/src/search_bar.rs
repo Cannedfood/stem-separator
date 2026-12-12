@@ -2,7 +2,6 @@
 //! app (`actions.rs`) by what is typed, and opens or runs the one chosen. Each action is
 //! listed with its shortcut, so the search is also where shortcuts are learned.
 
-use std::ops::Range;
 use std::rc::Rc;
 
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
@@ -30,6 +29,43 @@ enum Hit {
 
 /// At most this many songs are listed: a search that finds more needs another word.
 const MAX_SONGS: usize = 8;
+/// Side of the cover beside the highlighted song.
+const COVER_PX: f32 = 56.0;
+
+/// What the tags of a song say beyond title and artist, as lines for under its hit: the
+/// album with its year, then genre, place on the album and whether it has stems.
+fn song_details(track: &Track) -> Vec<String> {
+    let mut lines = Vec::new();
+    let album = match (track.album.is_empty(), track.year) {
+        (true, 0) => String::new(),
+        (true, year) => year.to_string(),
+        (false, 0) => track.album.clone(),
+        (false, year) => format!("{} · {year}", track.album),
+    };
+    if !album.is_empty() {
+        lines.push(album);
+    }
+    let mut rest = Vec::new();
+    if !track.genre.is_empty() {
+        rest.push(track.genre.clone());
+    }
+    if track.track_no > 0 {
+        rest.push(format!("Track {}", track.track_no));
+    }
+    // Without tags there is nothing to say; the stems alone do not make a line.
+    if !lines.is_empty() || !rest.is_empty() {
+        rest.push(
+            if track.separated {
+                "Stems ready"
+            } else {
+                "No stems yet"
+            }
+            .to_string(),
+        );
+        lines.push(rest.join(" · "));
+    }
+    lines
+}
 const ROW_H: f32 = 30.0;
 const MAX_ROWS: usize = 12;
 const WIDTH: f32 = 440.0;
@@ -40,7 +76,7 @@ pub struct SearchBar {
     hits: Rc<Vec<Hit>>,
     /// The hit Enter acts on.
     cursor: usize,
-    scroll: UniformListScrollHandle,
+    scroll: ScrollHandle,
     _subscription: Subscription,
 }
 
@@ -81,7 +117,7 @@ impl SearchBar {
             input,
             hits: Rc::new(Vec::new()),
             cursor: 0,
-            scroll: UniformListScrollHandle::new(),
+            scroll: ScrollHandle::new(),
             _subscription: subscription,
         }
     }
@@ -105,7 +141,7 @@ impl SearchBar {
         hits.extend(matching_actions(&query).into_iter().map(Hit::Action));
         self.hits = Rc::new(hits);
         self.cursor = 0;
-        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.scroll.scroll_to_item(0);
         cx.notify();
     }
 
@@ -114,8 +150,7 @@ impl SearchBar {
             return;
         }
         self.cursor = (self.cursor as isize + step).clamp(0, self.hits.len() as isize - 1) as usize;
-        self.scroll
-            .scroll_to_item(self.cursor, ScrollStrategy::Nearest);
+        self.scroll.scroll_to_item(self.cursor);
         cx.notify();
     }
 
@@ -137,40 +172,81 @@ impl SearchBar {
         cx.emit(SearchEvent::Left);
     }
 
-    fn render_rows(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
+    /// What is shown under the highlighted hit: the explanation of an action, if it has
+    /// one, and what the tags of a song say besides title and artist.
+    fn render_detail(&self, hit: &Hit, cx: &App) -> Option<Div> {
+        let detail = div()
+            .pb_1p5()
+            .text_xs()
+            .text_color(cx.theme().muted_foreground);
+        match hit {
+            Hit::Action(id) => Some(detail.child(actions::info(*id).help?)),
+            Hit::Song(track) => {
+                let lines = song_details(track);
+                (!lines.is_empty()).then(|| {
+                    detail
+                        .v_flex()
+                        .children(lines.into_iter().map(|line| div().truncate().child(line)))
+                })
+            }
+        }
+    }
+
+    /// The cover of the highlighted song, which stands left of its title and details; a
+    /// gray box of the same size for a song without one, so every song looks alike.
+    fn render_cover(&self, hit: &Hit, cx: &App) -> Option<Div> {
+        let Hit::Song(track) = hit else {
+            return None;
+        };
+        let theme = cx.theme();
+        let slot = div()
+            .size(px(COVER_PX))
+            .flex_shrink_0()
+            .rounded_sm()
+            .overflow_hidden()
+            .border_1()
+            .border_color(theme.border);
+        Some(match track.cover.clone() {
+            Some(file) => slot.child(img(file).size(px(COVER_PX)).object_fit(ObjectFit::Cover)),
+            None => slot.bg(theme.muted_foreground.opacity(0.25)),
+        })
+    }
+
+    fn render_rows(&self, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
         let theme = cx.theme();
         let (muted, muted_fg, border) = (theme.muted, theme.muted_foreground, theme.border);
-        let hits = self.hits.clone();
-        range
-            .map(|i| {
-                let (kind, text, note, key) = match &hits[i] {
+        self.hits
+            .iter()
+            .enumerate()
+            .map(|(i, hit)| {
+                // A song says how long it is, an action which key runs it.
+                let (text, length, key) = match hit {
                     Hit::Song(track) => (
-                        "Song",
                         if track.artist.is_empty() {
                             track.title.clone()
                         } else {
                             format!("{} — {}", track.title, track.artist)
                         },
-                        format_duration(track.duration_s),
+                        Some(format_duration(track.duration_s)),
                         None,
                     ),
-                    Hit::Action(id) => {
-                        let info = actions::info(*id);
-                        (
-                            "Action",
-                            info.name.clone(),
-                            info.group.to_string(),
-                            actions::hint(*id, cx),
-                        )
-                    }
+                    Hit::Action(id) => (
+                        actions::info(*id).name.clone(),
+                        None,
+                        actions::hint(*id, cx),
+                    ),
                 };
+                let highlighted = i == self.cursor;
+                let detail = highlighted.then(|| self.render_detail(hit, cx)).flatten();
+                let cover = highlighted.then(|| self.render_cover(hit, cx)).flatten();
                 div()
                     .id(("search-hit", i))
                     .h_flex()
-                    .w_full()
-                    .h(px(ROW_H))
-                    .px_3()
                     .gap_3()
+                    .when(cover.is_some(), |d| d.py_1p5())
+                    .w_full()
+                    .flex_shrink_0()
+                    .px_3()
                     .cursor_pointer()
                     .when(i == self.cursor, |d| d.bg(muted))
                     .hover(|d| d.bg(muted))
@@ -182,32 +258,40 @@ impl SearchBar {
                             this.choose(i, window, cx)
                         }),
                     )
+                    .children(cover)
                     .child(
                         div()
-                            .w(px(44.0))
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .child(kind),
+                            .v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .h(px(ROW_H))
+                                    .gap_3()
+                                    .child(
+                                        div().flex_1().min_w_0().truncate().text_sm().child(text),
+                                    )
+                                    .children(length.map(|length| {
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(muted_fg)
+                                            .child(length)
+                                    }))
+                                    .children(key.map(|key| {
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_1()
+                                            .border_1()
+                                            .border_color(border)
+                                            .rounded_sm()
+                                            .text_xs()
+                                            .child(key)
+                                    })),
+                            )
+                            .children(detail),
                     )
-                    .child(div().flex_1().min_w_0().truncate().text_sm().child(text))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .child(note),
-                    )
-                    .children(key.map(|key| {
-                        div()
-                            .flex_shrink_0()
-                            .px_1()
-                            .border_1()
-                            .border_color(border)
-                            .rounded_sm()
-                            .text_xs()
-                            .child(key)
-                    }))
             })
             .collect()
     }
@@ -234,14 +318,16 @@ impl SearchBar {
                     .child("No song and no action found")
                     .into_any_element()
             } else {
-                uniform_list(
-                    "search-hits",
-                    count,
-                    cx.processor(|this, range, _, cx| this.render_rows(range, cx)),
-                )
-                .track_scroll(&self.scroll)
-                .h(px(ROW_H * count.min(MAX_ROWS) as f32))
-                .into_any_element()
+                // A plain list: there are at most a few dozen hits, and the highlighted
+                // one is taller than the others.
+                div()
+                    .id("search-hits")
+                    .v_flex()
+                    .max_h(px(ROW_H * MAX_ROWS as f32))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .children(self.render_rows(cx))
+                    .into_any_element()
             })
             .child(
                 div()
