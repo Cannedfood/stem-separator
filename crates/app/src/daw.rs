@@ -6507,10 +6507,8 @@ impl DawView {
                     Some(j) if j.is_active() => {
                         let mut status = if j.status != JobStatus::Queued {
                             j.message.clone()
-                        } else if j.waiting_on.is_empty() {
-                            "Waiting for other songs…".to_string()
                         } else {
-                            format!("Waiting for: {}", j.waiting_on.join(", "))
+                            crate::queue_panel::waiting_text(&j)
                         };
                         if let Some(eta) = j.eta {
                             status = format!("{status} — about {} left", format_eta(eta));

@@ -173,6 +173,7 @@ impl Workspace {
             ActionId::QueueClose
             | ActionId::QueuePrevious
             | ActionId::QueueNext
+            | ActionId::QueueToggle
             | ActionId::QueueCancel => self.queue.update(cx, |queue, cx| queue.run_action(id, cx)),
             ActionId::RescanLibrary => self.backend.scan_library(),
             ActionId::SeparateLibrary => self

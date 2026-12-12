@@ -7,7 +7,10 @@ use anyhow::Result;
 use stem_analysis::{Overwrite, steps};
 use stem_audio::engine::{Engine, Transport};
 use stem_audio::export::{Export, Exported};
-use stem_core::jobs::{JobHandle, JobSnapshot, JobStatus, Jobs, Lane, Summary, Task};
+use stem_core::jobs::{
+    Group, JobHandle, JobSnapshot, JobStatus, Jobs, Priority, Resources, Summary, Task,
+};
+use stem_core::store::Track;
 use stem_core::{Settings, Store, scanner};
 use stem_separation::models::ModelManifest;
 use stem_separation::pipeline;
@@ -152,12 +155,12 @@ impl Backend {
             }
             match work {
                 BulkWork::Separate if !track.separated => {
-                    self.separate(track.id, &track.title, &model)
+                    self.separate_at(track.id, &track.title, &model, Priority::Low)
                 }
                 BulkWork::Analyse
                     if track.separated && !matches!(self.store.analysis(track.id), Ok(Some(_))) =>
                 {
-                    self.analyze(track.id, &track.title, Overwrite::NONE)
+                    self.analyze_at(track.id, &track.title, Overwrite::NONE, Priority::Low)
                 }
                 _ => continue,
             }
@@ -225,7 +228,7 @@ impl Backend {
         }
         let store = self.store.clone();
         self.jobs
-            .submit(Lane::Io, "scan", "Scanning library", move |job| {
+            .submit(uses::SCAN, "scan", "Scanning library", move |job| {
                 let report = scanner::scan(&store, &folders, job)?;
                 for (path, why) in &report.skipped {
                     eprintln!("skipped {}: {why}", path.display());
@@ -289,11 +292,37 @@ impl Backend {
     /// separation, then (for a song that was never analysed or never had stems, unless
     /// automatic analysis is off) the analysis steps, most of which wait for the stems.
     pub fn separate(&self, track_id: i64, title: &str, model: &str) {
+        self.separate_at(track_id, title, model, Priority::Normal)
+    }
+
+    /// Where a song's tasks are shown in the queue: under its album, then the song.
+    fn groups(&self, track_id: i64, title: &str) -> Vec<Group> {
+        match self.store.track(track_id) {
+            Ok(Some(track)) => song_groups(&track),
+            _ => vec![Group::new(format!("song:{track_id}"), title)],
+        }
+    }
+
+    /// What a separation or a transcription is taken to use: the graphics card and two
+    /// cores to feed it, or, where the settings say to compute without one, every core.
+    fn heavy(&self) -> Resources {
+        if self.settings.borrow().separation.device == "cpu" {
+            Resources::cores(self.jobs.capacity().cores).ram_gb(uses::MODEL_RAM_GB)
+        } else {
+            Resources::cores(2).ram_gb(uses::MODEL_RAM_GB).gpu()
+        }
+    }
+
+    /// [`Backend::separate`] with a priority. A separation of the song that is waiting
+    /// already becomes at least that urgent.
+    fn separate_at(&self, track_id: i64, title: &str, model: &str, priority: Priority) {
         let key = Self::separation_key(track_id);
-        if self.jobs.find(&key).is_some_and(|j| j.is_active()) {
+        if let Some(job) = self.jobs.find(&key).filter(|j| j.is_active()) {
+            self.jobs.raise_priority(job.batch, priority);
             return;
         }
         let batch = self.jobs.new_batch();
+        let path = self.groups(track_id, title);
         let download = self.model_task(model, batch);
         let settings = self.settings.borrow().clone();
         // Never analysed, or only ever without stems (a step that does not need them may
@@ -314,7 +343,8 @@ impl Backend {
             store: self.store.clone(),
             settings: settings.clone(),
             track_id,
-            title: title.to_string(),
+            path: path.clone(),
+            priority,
             batch,
         };
         // Filled in below, for the separation to queue the notes of stems it was the first
@@ -325,8 +355,10 @@ impl Backend {
         let model_name = model.to_string();
         let (late, late_plan) = (late_notes.clone(), plan.clone());
         let separation = self.jobs.add(
-            Task::new(Lane::Heavy, key, format!("Separate with {model}"))
-                .group(title)
+            Task::new(key, format!("Separate with {model}"))
+                .uses(self.heavy())
+                .priority(priority)
+                .within(path)
                 .batch(batch)
                 .after(download),
             move |job| {
@@ -387,10 +419,14 @@ impl Backend {
     /// the steps it builds on. `overwrite` says which of the kinds the song already has may
     /// be replaced.
     pub fn analyze(&self, track_id: i64, title: &str, overwrite: Overwrite) {
-        if self
-            .analysis_summary(track_id)
-            .is_some_and(|s| s.is_active())
-        {
+        self.analyze_at(track_id, title, overwrite, Priority::Normal)
+    }
+
+    /// [`Backend::analyze`] with a priority. An analysis of the song that is waiting
+    /// already becomes at least that urgent.
+    fn analyze_at(&self, track_id: i64, title: &str, overwrite: Overwrite, priority: Priority) {
+        if let Some(summary) = self.analysis_summary(track_id).filter(|s| s.is_active()) {
+            self.jobs.raise_priority(summary.batch, priority);
             return;
         }
         let batch = self.jobs.new_batch();
@@ -399,7 +435,8 @@ impl Backend {
             store: self.store.clone(),
             settings: self.settings.borrow().clone(),
             track_id,
-            title: title.to_string(),
+            path: self.groups(track_id, title),
+            priority,
             batch,
         };
         // A separation of the song that is still in the queue comes first.
@@ -447,10 +484,10 @@ impl Backend {
         let store = self.store.clone();
         let settings = self.settings.borrow().clone();
         let language = language.trim().to_string();
-        // With the separation: both take the graphics card, or every core.
         self.jobs.add(
-            Task::new(Lane::Heavy, key, "Lyrics")
-                .group(title)
+            Task::new(key, "Lyrics")
+                .uses(self.heavy())
+                .within(self.groups(track_id, title))
                 .batch(batch)
                 .after(download.into_iter().chain(separation)),
             move |job| {
@@ -474,7 +511,10 @@ impl Backend {
             return;
         }
         self.jobs.add(
-            Task::new(Lane::Cpu, key, "Export").group(title),
+            Task::new(key, "Export")
+                .uses(uses::EXPORT)
+                .priority(Priority::High)
+                .within(self.groups(track_id, title)),
             move |job| {
                 job.set_message("Exporting…");
                 let done = stem_audio::export::export(&export, &mut |fraction| {
@@ -524,6 +564,41 @@ fn watch_song_folders(store: &Arc<Store>) {
     }
 }
 
+/// What the tasks are taken to use while they run (see `stem_core::jobs::Resources`).
+/// These are estimates from how the work is built, not measurements.
+mod uses {
+    use stem_core::jobs::Resources;
+
+    /// Reading tags and covers: the disk, and a core for the pictures.
+    pub const SCAN: Resources = Resources::cores(1).io();
+    pub const DOWNLOAD: Resources = Resources::NONE.io();
+    /// Memory of a separation or a transcription: the model and a song's audio.
+    pub const MODEL_RAM_GB: u64 = 4;
+    /// Signal processing or a small model, which uses up to four threads.
+    pub const ANALYSIS_STEP: Resources = Resources::cores(4).ram_gb(1);
+    /// Mixing and encoding a song's tracks.
+    pub const EXPORT: Resources = Resources::cores(2).ram_gb(1);
+}
+
+/// Where a song's tasks are shown in the queue: under its album (with the cover), then
+/// the song. A song without an album stands for itself.
+pub fn song_groups(track: &Track) -> Vec<Group> {
+    let song = Group::new(format!("song:{}", track.id), track.title.clone());
+    if track.album.is_empty() {
+        return vec![song.image(track.cover.clone())];
+    }
+    let album = Group::new(
+        format!(
+            "album:{}\u{1f}{}",
+            track.album_artist_or_artist(),
+            track.album
+        ),
+        track.album.clone(),
+    )
+    .image(track.cover.clone());
+    vec![album, song]
+}
+
 /// Puts the analysis steps of one song into the queue.
 #[derive(Clone)]
 struct AnalysisPlan {
@@ -531,7 +606,9 @@ struct AnalysisPlan {
     store: Arc<Store>,
     settings: Settings,
     track_id: i64,
-    title: String,
+    /// Where the tasks are shown in the queue (see [`song_groups`]).
+    path: Vec<Group>,
+    priority: Priority,
     batch: u64,
 }
 
@@ -546,11 +623,12 @@ impl AnalysisPlan {
         let (store, settings) = (self.store.clone(), self.settings.clone());
         self.jobs.add(
             Task::new(
-                Lane::Cpu,
                 format!("{}{step}", Backend::analysis_key(self.track_id)),
                 title,
             )
-            .group(self.title.clone())
+            .uses(uses::ANALYSIS_STEP)
+            .priority(self.priority)
+            .within(self.path.clone())
             .batch(self.batch)
             .after(after),
             move |job| body(&store, &settings, job).map(|_| ()),
@@ -734,8 +812,9 @@ fn queue_model(jobs: &Jobs, settings: Settings, model: &str, batch: u64) -> Opti
     let name = model.to_string();
     Some(
         jobs.add(
-            Task::new(Lane::Io, key, format!("Download {model}"))
-                .group("Models")
+            Task::new(key, format!("Download {model}"))
+                .uses(uses::DOWNLOAD)
+                .within([Group::new("models", "Models")])
                 .batch(batch),
             move |job| pipeline::ensure_model(&settings, &name, job),
         ),
@@ -755,18 +834,24 @@ mod tests {
         let release = Arc::new(AtomicBool::new(false));
         let hold = release.clone();
         // Stands in for a separation that is still running.
-        let separation = jobs.submit(Lane::Heavy, "separate:7", "Separate", move |job| {
-            while !hold.load(Ordering::Relaxed) && !job.is_cancelled() {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            Ok(())
-        });
+        let separation = jobs.submit(
+            Resources::NONE.gpu(),
+            "separate:7",
+            "Separate",
+            move |job| {
+                while !hold.load(Ordering::Relaxed) && !job.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Ok(())
+            },
+        );
         let plan = AnalysisPlan {
             jobs: jobs.clone(),
             store: Arc::new(Store::open_in_memory().unwrap()),
             settings: Settings::default(),
             track_id: 7,
-            title: "Song".into(),
+            path: vec![Group::new("song:7", "Song")],
+            priority: Priority::Normal,
             batch: jobs.new_batch(),
         };
         let key = plan.all_but_notes(Overwrite::NONE, Some(separation), None);
@@ -841,9 +926,9 @@ mod tests {
             ..Default::default()
         };
         settings.separation.models_base_url = None;
-        let capacity = stem_core::jobs::Capacity {
+        let capacity = Resources {
             io: 1,
-            ..Default::default()
+            ..Resources::of_this_machine()
         };
         (Jobs::with_capacity(capacity), settings, dir)
     }
@@ -851,7 +936,7 @@ mod tests {
     /// Takes the only place for I/O tasks until `release` is set.
     fn hold_io(jobs: &Jobs, key: &str, release: &Arc<AtomicBool>) -> u64 {
         let release = release.clone();
-        jobs.submit(Lane::Io, key, "Hold", move |job| {
+        jobs.submit(Resources::NONE.io(), key, "Hold", move |job| {
             job.set_total(760);
             job.set_done(190);
             job.set_message("Downloading file");

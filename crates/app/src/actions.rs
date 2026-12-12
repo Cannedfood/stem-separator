@@ -124,6 +124,7 @@ pub enum ActionId {
     QueueClose,
     QueuePrevious,
     QueueNext,
+    QueueToggle,
     QueueCancel,
     // App
     OpenSettings,
@@ -742,7 +743,10 @@ fn build() -> Vec<ActionInfo> {
         Main,
         &["primary-j"],
     )
-    .explain("In the queue, Up and Down select a task and Delete cancels it.");
+    .explain(
+        "In the queue, Up and Down select a line, Enter shows or hides what is in it, and \
+         Delete cancels it.",
+    );
     list.add(
         QueuePrevious,
         "queue-previous",
@@ -760,9 +764,17 @@ fn build() -> Vec<ActionInfo> {
         &["down"],
     );
     list.add(
+        QueueToggle,
+        "queue-toggle",
+        "Show or hide the tasks of the selected album or song",
+        g,
+        Queue,
+        &["enter", "right", "left"],
+    );
+    list.add(
         QueueCancel,
         "queue-cancel",
-        "Cancel the selected task",
+        "Cancel the selected task, or every task of the selected album or song",
         g,
         Queue,
         &["delete", "backspace"],

@@ -1,8 +1,13 @@
 //! The processing queue: background tasks with dependencies, progress and ETA.
 //!
 //! A task runs on its own thread and reports through a [`JobHandle`]; the UI polls
-//! [`Jobs::snapshot`]. A task starts once every task it depends on is done and its [`Lane`]
-//! has a free place; among the tasks that could start, the one submitted first does.
+//! [`Jobs::snapshot`]. A task says what it expects to use of the machine ([`Resources`]:
+//! cores, memory, the graphics card, disk and network) and how urgent it is ([`Priority`]).
+//! It starts once every task it depends on is done and what it uses is free. The tasks are
+//! looked at by priority, then in the order they were submitted; one that is ready but has
+//! to wait for something keeps the tasks behind it from taking that same thing, so a large
+//! task is not passed over for ever by small ones. What a task uses is what it declared,
+//! an estimate: nothing is measured while it runs.
 //!
 //! Cancelling a task cancels every task that depends on it, directly or through others, at
 //! once; tasks that do not depend on it are left alone. A task that fails does the same to
@@ -27,61 +32,199 @@ pub enum JobStatus {
     Cancelled,
 }
 
-/// What a task competes for. Tasks in different lanes never wait for each other.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Lane {
-    /// Scans and downloads: disk and network, hardly any computing.
-    Io,
-    /// Work that takes the graphics card or every core (separation, lyrics): one at a time.
-    Heavy,
-    /// Signal processing and small models on a few cores (the analysis steps): several at
-    /// a time, depending on how many cores there are.
-    Cpu,
+/// What a task expects to use while it runs. The queue starts a task only when all of it
+/// is free.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Resources {
+    /// Processor cores it keeps busy.
+    pub cores: u32,
+    /// Memory, in megabytes.
+    pub ram_mb: u64,
+    /// The graphics card: 1 for a task that computes on it. One such task runs at a time.
+    pub gpu: u32,
+    /// Disk and network: 1 for a task that mostly reads, writes or downloads.
+    pub io: u32,
 }
 
-impl Lane {
-    const COUNT: usize = 3;
+/// The kinds of [`Resources`], in the order they are named to the user.
+const KINDS: usize = 4;
 
-    fn index(self) -> usize {
-        match self {
-            Self::Io => 0,
-            Self::Heavy => 1,
-            Self::Cpu => 2,
+impl Resources {
+    /// For a task that uses next to nothing: it never waits for the machine.
+    pub const NONE: Self = Self {
+        cores: 0,
+        ram_mb: 0,
+        gpu: 0,
+        io: 0,
+    };
+
+    pub const fn cores(cores: u32) -> Self {
+        Self {
+            cores,
+            ..Self::NONE
         }
     }
-}
 
-/// How many tasks of each lane run at the same time.
-#[derive(Clone, Copy, Debug)]
-pub struct Capacity {
-    pub io: usize,
-    pub heavy: usize,
-    pub cpu: usize,
-}
+    pub const fn ram_gb(mut self, gb: u64) -> Self {
+        self.ram_mb = gb * 1024;
+        self
+    }
 
-impl Default for Capacity {
-    /// Two I/O tasks, one heavy task, and one light task per four cores (at least one, at
-    /// most four: the small models use up to four threads each).
-    fn default() -> Self {
+    pub const fn gpu(mut self) -> Self {
+        self.gpu = 1;
+        self
+    }
+
+    pub const fn io(mut self) -> Self {
+        self.io = 1;
+        self
+    }
+
+    /// What this machine has to give: every core, three quarters of its memory (the rest
+    /// is for the app itself and everything else that runs), one graphics card, and two
+    /// tasks on disk and network at a time.
+    pub fn of_this_machine() -> Self {
         let cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
+        let mut system = sysinfo::System::new();
+        system.refresh_memory();
+        let ram_mb = system.total_memory() / (1024 * 1024);
         Self {
+            cores: cores as u32,
+            // A machine that does not say how much it has is taken to have 8 GB.
+            ram_mb: if ram_mb == 0 { 8192 } else { ram_mb } * 3 / 4,
+            gpu: 1,
             io: 2,
-            heavy: 1,
-            cpu: (cores / 4).clamp(1, 4),
+        }
+    }
+
+    fn amounts(&self) -> [u64; KINDS] {
+        [
+            u64::from(self.cores),
+            self.ram_mb,
+            u64::from(self.gpu),
+            u64::from(self.io),
+        ]
+    }
+
+    fn from_amounts(a: [u64; KINDS]) -> Self {
+        Self {
+            cores: a[0] as u32,
+            ram_mb: a[1],
+            gpu: a[2] as u32,
+            io: a[3] as u32,
+        }
+    }
+
+    /// No more of anything than `all` has: a task that asks for more than the machine has
+    /// runs when it has the machine to itself.
+    fn at_most(&self, all: &Self) -> Self {
+        let (a, b) = (self.amounts(), all.amounts());
+        Self::from_amounts(std::array::from_fn(|k| a[k].min(b[k])))
+    }
+
+    fn plus(&self, other: &Self) -> Self {
+        let (a, b) = (self.amounts(), other.amounts());
+        Self::from_amounts(std::array::from_fn(|k| a[k] + b[k]))
+    }
+
+    fn minus(&self, other: &Self) -> Self {
+        let (a, b) = (self.amounts(), other.amounts());
+        Self::from_amounts(std::array::from_fn(|k| a[k].saturating_sub(b[k])))
+    }
+
+    /// What a task that needs `self` waits for, as the user is told: the kinds `lacking`.
+    fn waits(&self, lacking: [bool; KINDS]) -> Vec<WaitingFor> {
+        let all = [
+            WaitingFor::Cores(self.cores),
+            WaitingFor::Ram(self.ram_mb),
+            WaitingFor::Gpu,
+            WaitingFor::Io,
+        ];
+        all.into_iter()
+            .zip(lacking)
+            .filter_map(|(w, lacking)| lacking.then_some(w))
+            .collect()
+    }
+}
+
+/// How urgent a task is. Among the tasks that could start, the more urgent goes first; a
+/// task that runs is never stopped for another. A task is at least as urgent as the most
+/// urgent task that waits for it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Priority {
+    /// Work on the whole library that nobody waits for.
+    Low,
+    #[default]
+    Normal,
+    /// Something the user asked for and is looking at.
+    High,
+}
+
+impl Priority {
+    fn from_u8(n: u8) -> Self {
+        match n {
+            0 => Self::Low,
+            1 => Self::Normal,
+            _ => Self::High,
         }
     }
 }
 
-impl Capacity {
-    fn of(&self, lane: Lane) -> usize {
-        match lane {
-            Lane::Io => self.io,
-            Lane::Heavy => self.heavy,
-            Lane::Cpu => self.cpu,
+/// One thing a queued task waits for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WaitingFor {
+    /// Another task (its title) that has to be done first.
+    Task(String),
+    /// This many cores to be free.
+    Cores(u32),
+    /// This much memory to be free, in megabytes.
+    Ram(u64),
+    /// The graphics card.
+    Gpu,
+    /// A turn at disk and network.
+    Io,
+}
+
+impl std::fmt::Display for WaitingFor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Task(title) => write!(f, "{title}"),
+            Self::Cores(1) => write!(f, "1 core"),
+            Self::Cores(n) => write!(f, "{n} cores"),
+            Self::Ram(mb) if *mb >= 1024 => {
+                write!(f, "{} GB RAM", (*mb as f64 / 1024.0 * 10.0).round() / 10.0)
+            }
+            Self::Ram(mb) => write!(f, "{mb} MB RAM"),
+            Self::Gpu => write!(f, "the graphics card"),
+            Self::Io => write!(f, "disk and network"),
         }
-        .max(1)
+    }
+}
+
+/// What a task belongs to, for showing the queue as a tree: an album, a song.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Group {
+    /// Tells groups apart; two tasks are in the same group if the keys are the same.
+    pub key: String,
+    pub title: String,
+    /// A picture for it (the cover of an album).
+    pub image: Option<std::path::PathBuf>,
+}
+
+impl Group {
+    pub fn new(key: impl Into<String>, title: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            title: title.into(),
+            image: None,
+        }
+    }
+
+    pub fn image(mut self, image: Option<std::path::PathBuf>) -> Self {
+        self.image = image;
+        self
     }
 }
 
@@ -103,11 +246,13 @@ pub struct JobSnapshot {
     pub title: String,
     /// Free-form key the UI uses to find a task (e.g. `separate:42`).
     pub key: String,
-    /// What the task belongs to, for showing related tasks together (the song's title).
-    pub group: String,
+    /// The groups the task is in, outermost first (an album, then a song); none for a
+    /// task that stands for itself.
+    pub path: Arc<Vec<Group>>,
     /// Tasks submitted together share a batch number (0: none).
     pub batch: u64,
-    pub lane: Lane,
+    pub uses: Resources,
+    pub priority: Priority,
     pub status: JobStatus,
     /// Running, but asked to stop.
     pub cancelling: bool,
@@ -119,9 +264,9 @@ pub struct JobSnapshot {
     pub error: Option<String>,
     /// The tasks this one depends on.
     pub deps: Vec<u64>,
-    /// Titles of the tasks it is still waiting for; empty for a queued task means it waits
-    /// for a place in its lane.
-    pub waiting_on: Vec<String>,
+    /// What a queued task waits for: the tasks that have to be done first, or, once they
+    /// are, what of the machine is not free. Empty for a moment between the two.
+    pub waiting_for: Vec<WaitingFor>,
     /// Set if it was not run because of another task.
     pub blocked_by: Option<BlockedBy>,
     /// Finished and cleared from the queue view.
@@ -167,9 +312,12 @@ struct JobState {
     id: u64,
     title: String,
     key: String,
-    group: String,
+    path: Arc<Vec<Group>>,
     batch: u64,
-    lane: Lane,
+    uses: Resources,
+    priority: std::sync::atomic::AtomicU8,
+    /// What of the machine it waits for, as the scheduler last found it.
+    waiting: Mutex<Vec<WaitingFor>>,
     deps: Vec<Arc<JobState>>,
     status: Mutex<JobStatus>,
     message: Mutex<String>,
@@ -195,9 +343,11 @@ impl JobState {
             id,
             title: task.title,
             key: task.key,
-            group: task.group,
+            path: Arc::new(task.path),
             batch: task.batch,
-            lane: task.lane,
+            uses: task.uses,
+            priority: std::sync::atomic::AtomicU8::new(task.priority as u8),
+            waiting: Mutex::new(Vec::new()),
             deps,
             status: Mutex::new(status),
             message: Mutex::new(String::new()),
@@ -216,6 +366,10 @@ impl JobState {
 
     fn status(&self) -> JobStatus {
         *self.status.lock()
+    }
+
+    fn priority(&self) -> Priority {
+        Priority::from_u8(self.priority.load(Ordering::Relaxed))
     }
 
     fn set_status(&self, status: JobStatus) {
@@ -242,7 +396,7 @@ impl JobHandle {
     /// A handle that is not attached to any queue (for CLI use and tests).
     pub fn detached() -> Self {
         Self(Arc::new(JobState::new(
-            Task::new(Lane::Io, "", ""),
+            Task::new("", ""),
             0,
             Vec::new(),
             JobStatus::Running,
@@ -252,12 +406,7 @@ impl JobHandle {
     /// A handle for one step of this task: its progress from 0 to 1 moves this task's from
     /// `from` to `to`, its messages become this task's, and it is cancelled with this task.
     pub fn part(&self, from: f32, to: f32) -> Self {
-        let mut state = JobState::new(
-            Task::new(Lane::Io, "", ""),
-            0,
-            Vec::new(),
-            JobStatus::Running,
-        );
+        let mut state = JobState::new(Task::new("", ""), 0, Vec::new(), JobStatus::Running);
         state.part_of = Some((self.0.clone(), from, to));
         Self(Arc::new(state))
     }
@@ -339,9 +488,10 @@ impl JobHandle {
             id: self.0.id,
             title: self.0.title.clone(),
             key: self.0.key.clone(),
-            group: self.0.group.clone(),
+            path: self.0.path.clone(),
             batch: self.0.batch,
-            lane: self.0.lane,
+            uses: self.0.uses,
+            priority: self.0.priority(),
             status,
             cancelling: status == JobStatus::Running && self.is_cancelled(),
             message: self.0.message.lock().clone(),
@@ -354,13 +504,19 @@ impl JobHandle {
             },
             error: self.0.error.lock().clone(),
             deps: self.0.deps.iter().map(|d| d.id).collect(),
-            waiting_on: if status == JobStatus::Queued {
-                self.0
+            waiting_for: if status == JobStatus::Queued {
+                let tasks: Vec<WaitingFor> = self
+                    .0
                     .deps
                     .iter()
                     .filter(|d| d.status() != JobStatus::Done)
-                    .map(|d| d.title.clone())
-                    .collect()
+                    .map(|d| WaitingFor::Task(d.title.clone()))
+                    .collect();
+                if tasks.is_empty() {
+                    self.0.waiting.lock().clone()
+                } else {
+                    tasks
+                }
             } else {
                 Vec::new()
             },
@@ -410,29 +566,43 @@ impl EtaEstimator {
 /// A task to put in the queue; the work itself is given to [`Jobs::add`].
 #[derive(Clone, Debug)]
 pub struct Task {
-    lane: Lane,
+    uses: Resources,
+    priority: Priority,
     key: String,
     title: String,
-    group: String,
+    path: Vec<Group>,
     batch: u64,
     after: Vec<u64>,
 }
 
 impl Task {
-    pub fn new(lane: Lane, key: impl Into<String>, title: impl Into<String>) -> Self {
+    /// A task that uses nothing of the machine, until [`Task::uses`] says what it does.
+    pub fn new(key: impl Into<String>, title: impl Into<String>) -> Self {
         Self {
-            lane,
+            uses: Resources::NONE,
+            priority: Priority::Normal,
             key: key.into(),
             title: title.into(),
-            group: String::new(),
+            path: Vec::new(),
             batch: 0,
             after: Vec::new(),
         }
     }
 
-    /// What the task belongs to (the song's title).
-    pub fn group(mut self, group: impl Into<String>) -> Self {
-        self.group = group.into();
+    /// What the task expects to use while it runs.
+    pub fn uses(mut self, uses: Resources) -> Self {
+        self.uses = uses;
+        self
+    }
+
+    pub fn priority(mut self, priority: Priority) -> Self {
+        self.priority = priority;
+        self
+    }
+
+    /// The groups the task is in, outermost first (an album, then a song).
+    pub fn within(mut self, path: impl IntoIterator<Item = Group>) -> Self {
+        self.path = path.into_iter().collect();
         self
     }
 
@@ -457,13 +627,15 @@ struct Sched {
     jobs: Vec<JobHandle>,
     /// Tasks that have not started, in submission order.
     pending: Vec<(JobHandle, JobFn)>,
-    running: [usize; Lane::COUNT],
+    /// What the running tasks use, together.
+    in_use: Resources,
 }
 
 struct Inner {
     next_id: AtomicU64,
     next_batch: AtomicU64,
-    capacity: Capacity,
+    /// What there is to give out.
+    capacity: Resources,
     sched: Mutex<Sched>,
     /// Bumped whenever a task starts or ends; lets the UI notice changes cheaply.
     generation: AtomicU64,
@@ -490,10 +662,11 @@ impl Default for Jobs {
 
 impl Jobs {
     pub fn new() -> Self {
-        Self::with_capacity(Capacity::default())
+        Self::with_capacity(Resources::of_this_machine())
     }
 
-    pub fn with_capacity(capacity: Capacity) -> Self {
+    /// A queue that gives out `capacity`, whatever the machine has.
+    pub fn with_capacity(capacity: Resources) -> Self {
         Self(Arc::new(Inner {
             next_id: AtomicU64::new(1),
             next_batch: AtomicU64::new(1),
@@ -501,13 +674,13 @@ impl Jobs {
             sched: Mutex::new(Sched {
                 jobs: Vec::new(),
                 pending: Vec::new(),
-                running: [0; Lane::COUNT],
+                in_use: Resources::NONE,
             }),
             generation: AtomicU64::new(0),
         }))
     }
 
-    pub fn capacity(&self) -> Capacity {
+    pub fn capacity(&self) -> Resources {
         self.0.capacity
     }
 
@@ -520,12 +693,24 @@ impl Jobs {
     #[profiling::function]
     pub fn submit(
         &self,
-        lane: Lane,
+        uses: Resources,
         key: impl Into<String>,
         title: impl Into<String>,
         body: impl FnOnce(&JobHandle) -> anyhow::Result<()> + Send + 'static,
     ) -> u64 {
-        self.add(Task::new(lane, key, title), body)
+        self.add(Task::new(key, title).uses(uses), body)
+    }
+
+    /// Makes the tasks of `batch` that have not started at least as urgent as `priority`.
+    pub fn raise_priority(&self, batch: u64, priority: Priority) {
+        let mut sched = self.0.sched.lock();
+        for (job, _) in &sched.pending {
+            if job.0.batch == batch {
+                job.0.priority.fetch_max(priority as u8, Ordering::Relaxed);
+            }
+        }
+        Self::schedule(&self.0, &mut sched);
+        self.0.generation.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Queues a task and returns its id. A dependency that is not in the queue counts as
@@ -592,14 +777,56 @@ impl Jobs {
                 inner.generation.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            let lane = job.lane.index();
-            let ready = job.deps.iter().all(|d| d.status() == JobStatus::Done);
-            if !ready || sched.running[lane] >= inner.capacity.of(job.lane) {
-                i += 1;
+            i += 1;
+        }
+
+        // How urgent each waiting task is: as urgent as the most urgent task that waits
+        // for it. Dependents come after their dependencies, so going backwards passes it
+        // all the way down a chain.
+        let mut urgency: std::collections::HashMap<u64, Priority> = sched
+            .pending
+            .iter()
+            .map(|(job, _)| (job.0.id, job.0.priority()))
+            .collect();
+        for (job, _) in sched.pending.iter().rev() {
+            let own = urgency[&job.0.id];
+            for dep in &job.0.deps {
+                if let Some(p) = urgency.get_mut(&dep.id) {
+                    *p = (*p).max(own);
+                }
+            }
+        }
+        let mut order: Vec<(Priority, u64)> = urgency.into_iter().map(|(id, p)| (p, id)).collect();
+        order.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+
+        // What is free, and the kinds a task further up is waiting for: those are not
+        // given to the tasks behind it.
+        let mut free = inner.capacity.minus(&sched.in_use);
+        let mut kept = [false; KINDS];
+        let mut failed_to_start = false;
+        for (_, id) in order {
+            let Some(at) = sched.pending.iter().position(|(job, _)| job.0.id == id) else {
+                continue;
+            };
+            let job = sched.pending[at].0.0.clone();
+            if !job.deps.iter().all(|d| d.status() == JobStatus::Done) {
                 continue;
             }
-            let (handle, body) = sched.pending.remove(i);
-            sched.running[lane] += 1;
+            let need = job.uses.at_most(&inner.capacity);
+            let (needs, has) = (need.amounts(), free.amounts());
+            let lacking: [bool; KINDS] =
+                std::array::from_fn(|k| needs[k] > 0 && (needs[k] > has[k] || kept[k]));
+            if lacking.contains(&true) {
+                for k in 0..KINDS {
+                    kept[k] |= lacking[k];
+                }
+                *job.waiting.lock() = need.waits(lacking);
+                continue;
+            }
+            let (handle, body) = sched.pending.remove(at);
+            job.waiting.lock().clear();
+            free = free.minus(&need);
+            sched.in_use = sched.in_use.plus(&need);
             job.set_status(JobStatus::Running);
             inner.generation.fetch_add(1, Ordering::Relaxed);
             let weak = Arc::downgrade(inner);
@@ -609,10 +836,14 @@ impl Jobs {
             if let Err(e) = spawned {
                 *job.error.lock() = Some(format!("could not start a thread: {e}"));
                 job.set_status(JobStatus::Failed);
-                sched.running[lane] -= 1;
-                // Start over: what waits for this task has to go too.
-                i = 0;
+                sched.in_use = sched.in_use.minus(&need);
+                free = free.plus(&need);
+                failed_to_start = true;
             }
+        }
+        // What waited for a task that could not be started has to go too.
+        if failed_to_start {
+            Self::schedule(inner, sched);
         }
     }
 
@@ -637,7 +868,7 @@ impl Jobs {
             Some(inner) => {
                 let mut sched = inner.sched.lock();
                 job.set_status(status);
-                sched.running[job.lane.index()] -= 1;
+                sched.in_use = sched.in_use.minus(&job.uses.at_most(&inner.capacity));
                 inner.generation.fetch_add(1, Ordering::Relaxed);
                 Self::schedule(&inner, &mut sched);
             }
@@ -827,6 +1058,10 @@ pub fn format_eta(d: Duration) -> String {
 mod tests {
     use super::*;
 
+    const IO: Resources = Resources::NONE.io();
+    const HEAVY: Resources = Resources::NONE.gpu();
+    const CPU: Resources = Resources::cores(1);
+
     fn wait_idle(jobs: &Jobs) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while jobs.has_active() && Instant::now() < deadline {
@@ -850,10 +1085,10 @@ mod tests {
     type Log = Arc<Mutex<Vec<&'static str>>>;
 
     /// A task that writes its key to the log and succeeds.
-    fn logged(jobs: &Jobs, lane: Lane, key: &'static str, after: &[u64], log: &Log) -> u64 {
+    fn logged(jobs: &Jobs, uses: Resources, key: &'static str, after: &[u64], log: &Log) -> u64 {
         let log = log.clone();
         jobs.add(
-            Task::new(lane, key, key).after(after.iter().copied()),
+            Task::new(key, key).uses(uses).after(after.iter().copied()),
             move |_| {
                 log.lock().push(key);
                 Ok(())
@@ -862,9 +1097,9 @@ mod tests {
     }
 
     /// A task that runs until `release` is set or it is cancelled.
-    fn held(jobs: &Jobs, lane: Lane, key: &'static str, release: &Arc<AtomicBool>) -> u64 {
+    fn held(jobs: &Jobs, uses: Resources, key: &'static str, release: &Arc<AtomicBool>) -> u64 {
         let release = release.clone();
-        jobs.add(Task::new(lane, key, key), move |h| {
+        jobs.add(Task::new(key, key).uses(uses), move |h| {
             while !release.load(Ordering::Relaxed) {
                 h.check_cancelled()?;
                 std::thread::sleep(Duration::from_millis(1));
@@ -902,15 +1137,16 @@ mod tests {
 
     #[test]
     fn jobs_run_in_order_and_report_failures() {
-        let jobs = Jobs::with_capacity(Capacity {
+        let jobs = Jobs::with_capacity(Resources {
             io: 1,
-            heavy: 1,
-            cpu: 1,
+            gpu: 1,
+            cores: 1,
+            ram_mb: 0,
         });
         let order = Arc::new(Mutex::new(Vec::new()));
         for i in 0..3 {
             let order = order.clone();
-            jobs.submit(Lane::Io, format!("k{i}"), "job", move |h| {
+            jobs.submit(IO, format!("k{i}"), "job", move |h| {
                 h.set_total(1);
                 h.inc(1);
                 order.lock().push(i);
@@ -936,16 +1172,19 @@ mod tests {
         let release = Arc::new(AtomicBool::new(false));
         // A diamond behind a task that is held back: a → (b, c) → d, the steps in three
         // different lanes so that only the dependencies order them.
-        let a = held(&jobs, Lane::Heavy, "a", &release);
-        let b = logged(&jobs, Lane::Cpu, "b", &[a], &log);
-        let c = logged(&jobs, Lane::Io, "c", &[a], &log);
-        logged(&jobs, Lane::Cpu, "d", &[b, c], &log);
+        let a = held(&jobs, HEAVY, "a", &release);
+        let b = logged(&jobs, CPU, "b", &[a], &log);
+        let c = logged(&jobs, IO, "c", &[a], &log);
+        logged(&jobs, CPU, "d", &[b, c], &log);
         wait_for("a to run", || status(&jobs, "a") == JobStatus::Running);
         std::thread::sleep(Duration::from_millis(30));
         assert!(log.lock().is_empty(), "nothing may run before a is done");
         let d = jobs.find("d").unwrap();
         assert_eq!(d.status, JobStatus::Queued);
-        assert_eq!(d.waiting_on, ["b", "c"]);
+        assert_eq!(
+            d.waiting_for,
+            [WaitingFor::Task("b".into()), WaitingFor::Task("c".into())]
+        );
         assert_eq!(d.deps, [b, c]);
 
         release.store(true, Ordering::Relaxed);
@@ -963,14 +1202,14 @@ mod tests {
         let jobs = Jobs::new();
         let log: Log = Default::default();
         let release = Arc::new(AtomicBool::new(false));
-        let a = held(&jobs, Lane::Heavy, "a", &release);
-        let b = logged(&jobs, Lane::Cpu, "b", &[a], &log);
-        let c = logged(&jobs, Lane::Cpu, "c", &[b], &log);
-        logged(&jobs, Lane::Io, "d", &[c], &log);
+        let a = held(&jobs, HEAVY, "a", &release);
+        let b = logged(&jobs, CPU, "b", &[a], &log);
+        let c = logged(&jobs, CPU, "c", &[b], &log);
+        logged(&jobs, IO, "d", &[c], &log);
         // Not depending on a: one that is waiting for something else, one that runs.
-        let other = held(&jobs, Lane::Io, "other", &release);
-        logged(&jobs, Lane::Cpu, "after-other", &[other], &log);
-        logged(&jobs, Lane::Cpu, "alone", &[], &log);
+        let other = held(&jobs, IO, "other", &release);
+        logged(&jobs, CPU, "after-other", &[other], &log);
+        logged(&jobs, CPU, "alone", &[], &log);
         wait_for("a to run", || status(&jobs, "a") == JobStatus::Running);
 
         jobs.cancel(a);
@@ -1011,10 +1250,10 @@ mod tests {
         let jobs = Jobs::new();
         let log: Log = Default::default();
         let release = Arc::new(AtomicBool::new(false));
-        let a = held(&jobs, Lane::Heavy, "a", &release);
-        let b = logged(&jobs, Lane::Cpu, "b", &[a], &log);
-        logged(&jobs, Lane::Cpu, "c", &[b], &log);
-        logged(&jobs, Lane::Cpu, "sibling", &[a], &log);
+        let a = held(&jobs, HEAVY, "a", &release);
+        let b = logged(&jobs, CPU, "b", &[a], &log);
+        logged(&jobs, CPU, "c", &[b], &log);
+        logged(&jobs, CPU, "sibling", &[a], &log);
         jobs.cancel(b);
         assert_eq!(status(&jobs, "b"), JobStatus::Cancelled);
         assert_eq!(status(&jobs, "c"), JobStatus::Cancelled);
@@ -1032,14 +1271,12 @@ mod tests {
     fn a_failure_stops_the_dependents_and_nothing_else() {
         let jobs = Jobs::new();
         let log: Log = Default::default();
-        let a = jobs.add(Task::new(Lane::Heavy, "a", "Task A"), |_| {
-            anyhow::bail!("no space left")
-        });
-        let b = logged(&jobs, Lane::Cpu, "b", &[a], &log);
-        logged(&jobs, Lane::Cpu, "c", &[b], &log);
-        logged(&jobs, Lane::Cpu, "alone", &[], &log);
-        let p = jobs.add(Task::new(Lane::Io, "p", "p"), |_| panic!("oops"));
-        logged(&jobs, Lane::Io, "after-p", &[p], &log);
+        let a = jobs.add(Task::new("a", "Task A"), |_| anyhow::bail!("no space left"));
+        let b = logged(&jobs, CPU, "b", &[a], &log);
+        logged(&jobs, CPU, "c", &[b], &log);
+        logged(&jobs, CPU, "alone", &[], &log);
+        let p = jobs.add(Task::new("p", "p"), |_| panic!("oops"));
+        logged(&jobs, IO, "after-p", &[p], &log);
         wait_idle(&jobs);
 
         let failed = jobs.find("a").unwrap();
@@ -1069,23 +1306,24 @@ mod tests {
         assert_eq!(*log.lock(), ["alone"]);
 
         // A dependency that is not in the queue.
-        logged(&jobs, Lane::Io, "orphan", &[9999], &log);
+        logged(&jobs, IO, "orphan", &[9999], &log);
         assert_eq!(status(&jobs, "orphan"), JobStatus::Cancelled);
     }
 
     #[test]
     fn lanes_limit_how_many_run_and_do_not_block_each_other() {
-        let jobs = Jobs::with_capacity(Capacity {
+        let jobs = Jobs::with_capacity(Resources {
             io: 1,
-            heavy: 1,
-            cpu: 2,
+            gpu: 1,
+            cores: 2,
+            ram_mb: 0,
         });
         let release = Arc::new(AtomicBool::new(false));
         for key in ["h1", "h2"] {
-            held(&jobs, Lane::Heavy, key, &release);
+            held(&jobs, HEAVY, key, &release);
         }
         for key in ["c1", "c2", "c3"] {
-            held(&jobs, Lane::Cpu, key, &release);
+            held(&jobs, CPU, key, &release);
         }
         wait_for("the first tasks to run", || {
             ["h1", "c1", "c2"]
@@ -1095,7 +1333,8 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(status(&jobs, "h2"), JobStatus::Queued);
         assert_eq!(status(&jobs, "c3"), JobStatus::Queued);
-        assert!(jobs.find("c3").unwrap().waiting_on.is_empty());
+        assert_eq!(jobs.find("c3").unwrap().waiting_for, [WaitingFor::Cores(1)]);
+        assert_eq!(jobs.find("h2").unwrap().waiting_for, [WaitingFor::Gpu]);
         // Cancelling a running task frees its place for the next one.
         jobs.cancel(jobs.find("h1").unwrap().id);
         wait_for("h2 to run", || status(&jobs, "h2") == JobStatus::Running);
@@ -1105,26 +1344,143 @@ mod tests {
         assert_eq!(status(&jobs, "c3"), JobStatus::Done);
     }
 
+    /// A queue with two cores and one graphics card, and a task that holds both cores.
+    fn busy_queue(release: &Arc<AtomicBool>) -> Jobs {
+        let jobs = Jobs::with_capacity(Resources {
+            cores: 2,
+            ram_mb: 1024,
+            gpu: 1,
+            io: 1,
+        });
+        held(&jobs, Resources::cores(2), "busy", release);
+        wait_for("busy to run", || {
+            status(&jobs, "busy") == JobStatus::Running
+        });
+        jobs
+    }
+
+    #[test]
+    fn the_more_urgent_task_starts_first_and_takes_what_it_waits_for_along() {
+        let release = Arc::new(AtomicBool::new(false));
+        let jobs = busy_queue(&release);
+        let log: Log = Default::default();
+        let add = |key: &'static str, priority, after: &[u64]| {
+            let log = log.clone();
+            jobs.add(
+                Task::new(key, key)
+                    .uses(Resources::cores(2))
+                    .priority(priority)
+                    .after(after.iter().copied()),
+                move |_| {
+                    log.lock().push(key);
+                    Ok(())
+                },
+            )
+        };
+        add("low", Priority::Low, &[]);
+        add("normal", Priority::Normal, &[]);
+        // A low task that an urgent one waits for is as urgent as that one.
+        let first = add("needed", Priority::Low, &[]);
+        add("high", Priority::High, &[first]);
+        release.store(true, Ordering::Relaxed);
+        wait_idle(&jobs);
+        assert_eq!(*log.lock(), ["needed", "high", "normal", "low"]);
+    }
+
+    #[test]
+    fn raising_the_priority_of_a_batch_moves_it_ahead() {
+        let release = Arc::new(AtomicBool::new(false));
+        let jobs = busy_queue(&release);
+        let log: Log = Default::default();
+        let batch = jobs.new_batch();
+        for (key, batch) in [("a", 0), ("b", batch)] {
+            let log = log.clone();
+            jobs.add(
+                Task::new(key, key)
+                    .uses(Resources::cores(2))
+                    .priority(Priority::Low)
+                    .batch(batch),
+                move |_| {
+                    log.lock().push(key);
+                    Ok(())
+                },
+            );
+        }
+        jobs.raise_priority(batch, Priority::High);
+        assert_eq!(jobs.find("b").unwrap().priority, Priority::High);
+        release.store(true, Ordering::Relaxed);
+        wait_idle(&jobs);
+        assert_eq!(*log.lock(), ["b", "a"]);
+    }
+
+    #[test]
+    fn a_waiting_task_says_what_for_and_is_not_passed_over_for_it() {
+        let release = Arc::new(AtomicBool::new(false));
+        let jobs = busy_queue(&release);
+        // Wants the graphics card, which is free, and a core and memory, which are not
+        // all there: it waits for the core, and says so.
+        let big = Resources::cores(1).ram_gb(1).gpu();
+        held(&jobs, big, "big", &release);
+        assert_eq!(
+            jobs.find("big").unwrap().waiting_for,
+            [WaitingFor::Cores(1)]
+        );
+        // Behind it: a task that wants only the graphics card runs, one that wants a core
+        // does not get ahead even once a core is free... which none is here; so check with
+        // a task that needs nothing the first one waits for.
+        held(&jobs, Resources::NONE.gpu(), "card", &release);
+        wait_for("card to run", || {
+            status(&jobs, "card") == JobStatus::Running
+        });
+        // Now the big one waits for the card as well as the core.
+        jobs.cancel(jobs.find("busy").unwrap().id);
+        wait_for("busy to stop", || {
+            status(&jobs, "busy") == JobStatus::Cancelled
+        });
+        assert_eq!(jobs.find("big").unwrap().waiting_for, [WaitingFor::Gpu]);
+        // A later task that wants the card too stays behind it.
+        held(&jobs, Resources::NONE.gpu(), "card2", &release);
+        jobs.cancel(jobs.find("card").unwrap().id);
+        wait_for("big to run", || status(&jobs, "big") == JobStatus::Running);
+        assert_eq!(status(&jobs, "card2"), JobStatus::Queued);
+        release.store(true, Ordering::Relaxed);
+        wait_idle(&jobs);
+        assert_eq!(WaitingFor::Ram(1536).to_string(), "1.5 GB RAM");
+        assert_eq!(WaitingFor::Cores(4).to_string(), "4 cores");
+    }
+
+    #[test]
+    fn a_task_that_wants_more_than_there_is_runs_alone() {
+        let release = Arc::new(AtomicBool::new(false));
+        let jobs = busy_queue(&release);
+        let log: Log = Default::default();
+        logged(&jobs, Resources::cores(64).ram_gb(512), "huge", &[], &log);
+        assert_eq!(status(&jobs, "huge"), JobStatus::Queued);
+        release.store(true, Ordering::Relaxed);
+        wait_idle(&jobs);
+        assert_eq!(*log.lock(), ["huge"]);
+        // A task that uses nothing never waits.
+        let machine = Resources::of_this_machine();
+        assert!(machine.cores >= 1 && machine.ram_mb > 0);
+    }
+
     #[test]
     fn summary_of_a_batch() {
         let jobs = Jobs::new();
         let log: Log = Default::default();
         let release = Arc::new(AtomicBool::new(false));
         let old = jobs.new_batch();
-        jobs.add(Task::new(Lane::Io, "song:1:x", "x").batch(old), |_| {
+        jobs.add(Task::new("song:1:x", "x").batch(old), |_| {
             anyhow::bail!("old failure")
         });
         wait_idle(&jobs);
         assert_eq!(jobs.summary("song:1:").unwrap().status, JobStatus::Failed);
 
         let batch = jobs.new_batch();
-        let a = jobs.add(
-            Task::new(Lane::Io, "song:1:a", "a").batch(batch),
-            |_| Ok(()),
-        );
+        let a = jobs.add(Task::new("song:1:a", "a").batch(batch), |_| Ok(()));
         let hold = release.clone();
         let b = jobs.add(
-            Task::new(Lane::Io, "song:1:b", "b").batch(batch).after([a]),
+            Task::new("song:1:b", "b").batch(batch).after([a]),
             move |h| {
                 h.set_fraction(0.5);
                 while !hold.load(Ordering::Relaxed) {
@@ -1133,11 +1489,10 @@ mod tests {
                 Ok(())
             },
         );
-        jobs.add(
-            Task::new(Lane::Io, "song:1:c", "c").batch(batch).after([b]),
-            |_| Ok(()),
-        );
-        logged(&jobs, Lane::Io, "song:2:a", &[], &log);
+        jobs.add(Task::new("song:1:c", "c").batch(batch).after([b]), |_| {
+            Ok(())
+        });
+        logged(&jobs, IO, "song:2:a", &[], &log);
         wait_for("b to report", || {
             jobs.find("song:1:b").unwrap().fraction() == Some(0.5)
         });
@@ -1165,16 +1520,13 @@ mod tests {
     #[test]
     fn old_done_tasks_are_hidden_but_failures_and_unfinished_ones_stay() {
         let jobs = Jobs::new();
-        jobs.add(Task::new(Lane::Io, "ok", "ok"), |_| Ok(()));
-        let bad = jobs.add(Task::new(Lane::Io, "bad", "bad"), |_| anyhow::bail!("no"));
-        jobs.add(
-            Task::new(Lane::Io, "not-run", "not run").after([bad]),
-            |_| Ok(()),
-        );
+        jobs.add(Task::new("ok", "ok"), |_| Ok(()));
+        let bad = jobs.add(Task::new("bad", "bad"), |_| anyhow::bail!("no"));
+        jobs.add(Task::new("not-run", "not run").after([bad]), |_| Ok(()));
         wait_idle(&jobs);
         let release = Arc::new(AtomicBool::new(false));
         let hold = release.clone();
-        jobs.add(Task::new(Lane::Io, "busy", "busy"), move |_| {
+        jobs.add(Task::new("busy", "busy"), move |_| {
             while !hold.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -1215,7 +1567,7 @@ mod tests {
         let jobs = Jobs::new();
         let stopped = Arc::new(AtomicBool::new(false));
         let flag = stopped.clone();
-        jobs.submit(Lane::Io, "a", "a", move |h| {
+        jobs.submit(IO, "a", "a", move |h| {
             while !h.is_cancelled() {
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -1232,7 +1584,7 @@ mod tests {
         let jobs = Jobs::new();
         let stopped = Arc::new(AtomicBool::new(false));
         let flag = stopped.clone();
-        let running = jobs.submit(Lane::Io, "separate:7", "Separate", move |h| {
+        let running = jobs.submit(IO, "separate:7", "Separate", move |h| {
             while !h.is_cancelled() {
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -1240,11 +1592,10 @@ mod tests {
             Ok(())
         });
         // Waits for the one above, belongs to the same song; and one of another song.
-        jobs.add(
-            Task::new(Lane::Cpu, "analyze:7:key", "Key").after([running]),
-            |_| Ok(()),
-        );
-        jobs.submit(Lane::Cpu, "analyze:8:key", "Key", |_| Ok(()));
+        jobs.add(Task::new("analyze:7:key", "Key").after([running]), |_| {
+            Ok(())
+        });
+        jobs.submit(CPU, "analyze:8:key", "Key", |_| Ok(()));
         wait_for("the other song's task", || {
             status(&jobs, "analyze:8:key") == JobStatus::Done
         });
@@ -1265,7 +1616,7 @@ mod tests {
         });
         wait_for("the queue to be idle", || !jobs.has_active());
         // The same work can be queued again as if it had never been there.
-        jobs.submit(Lane::Io, "separate:7", "Separate", |_| Ok(()));
+        jobs.submit(IO, "separate:7", "Separate", |_| Ok(()));
         wait_for("the new task", || {
             status(&jobs, "separate:7") == JobStatus::Done
         });
