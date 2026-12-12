@@ -89,9 +89,89 @@ pub fn folder_to_open(stems: &[PathBuf]) -> Option<PathBuf> {
     dir.is_dir().then(|| dir.to_path_buf())
 }
 
+/// What an export of some of a song's tracks is called in its file name: "mix" for all of
+/// them, the chosen ones ("vocals + bass") when they are few, and the ones left out ("no
+/// vocals") when those are fewer.
+pub fn mix_label(chosen: &[&str], left_out: &[&str]) -> String {
+    if left_out.is_empty() {
+        "mix".to_string()
+    } else if chosen.len() <= left_out.len() {
+        chosen.join(" + ")
+    } else {
+        format!("no {}", left_out.join(", "))
+    }
+}
+
+/// The name of a file exported from a song: "Song (label).ext", valid on Windows, macOS
+/// and Linux. `song` is the song's name as [`folder_name`] gives it; `label` says what of
+/// the song is in the file (a track's name, or a [`mix_label`]).
+pub fn export_file_name(song: &str, label: &str, extension: &str) -> String {
+    let (song, label) = (sanitize(song), sanitize(label));
+    match (song.is_empty(), label.is_empty()) {
+        (false, false) => format!("{song} ({label}).{extension}"),
+        (false, true) => format!("{song}.{extension}"),
+        (true, false) => format!("{label}.{extension}"),
+        (true, true) => format!("export.{extension}"),
+    }
+}
+
+/// `path` if nothing is there yet; otherwise the same name with " (2)", " (3)" and so on
+/// before the extension, the first that is free. So an export never replaces a file.
+pub fn free_path(path: PathBuf) -> PathBuf {
+    if !path.exists() {
+        return path;
+    }
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let extension = path
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    (2..)
+        .map(|n| path.with_file_name(format!("{stem} ({n}){extension}")))
+        .find(|p| !p.exists())
+        .expect("a free file name")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exported_files_are_named_after_the_song_and_what_is_in_them() {
+        let all = ["vocals", "drums", "bass", "other"];
+        assert_eq!(mix_label(&all, &[]), "mix");
+        assert_eq!(mix_label(&all[..1], &all[1..]), "vocals");
+        assert_eq!(mix_label(&all[1..3], &["vocals", "other"]), "drums + bass");
+        assert_eq!(mix_label(&all[1..], &all[..1]), "no vocals");
+        assert_eq!(
+            export_file_name("Daft Punk - Da Funk", "no vocals", "flac"),
+            "Daft Punk - Da Funk (no vocals).flac"
+        );
+        assert_eq!(
+            export_file_name("AC/DC - T.N.T.", "drums", "wav"),
+            "AC_DC - T.N.T (drums).wav"
+        );
+        assert_eq!(export_file_name("", "drums", "mp3"), "drums.mp3");
+        assert_eq!(export_file_name("Song", "", "mp3"), "Song.mp3");
+        assert_eq!(export_file_name("", "", "ogg"), "export.ogg");
+    }
+
+    #[test]
+    fn a_file_that_exists_is_not_replaced() {
+        let dir = std::env::temp_dir().join(format!("stem-free-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("Song (drums).flac");
+        assert_eq!(free_path(first.clone()), first);
+        std::fs::write(&first, b"").unwrap();
+        let second = dir.join("Song (drums) (2).flac");
+        assert_eq!(free_path(first.clone()), second);
+        std::fs::write(&second, b"").unwrap();
+        assert_eq!(free_path(first), dir.join("Song (drums) (3).flac"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     fn track(id: i64, artist: &str, title: &str) -> Track {
         Track {

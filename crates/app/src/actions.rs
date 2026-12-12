@@ -89,6 +89,7 @@ pub enum ActionId {
     // Song
     OpenStems,
     ShowStemsFolder,
+    ExportTracks,
     // Markers
     EditChord,
     AddChord,
@@ -457,6 +458,18 @@ fn build() -> Vec<ActionInfo> {
         &["primary-shift-r"],
     )
     .explain("Opens the folder with the stems of this song in the file manager.");
+    list.add(
+        ExportTracks,
+        "export-tracks",
+        "Export tracks as audio files",
+        g,
+        Main,
+        &["primary-e"],
+    )
+    .explain(
+        "Some of the song's tracks, mixed into one file or as a file each: at their volumes, \
+         and only the selection if there is one.",
+    );
 
     let g = "Markers";
     list.add(

@@ -5,6 +5,7 @@ pub mod cache;
 pub mod decode;
 pub mod encode;
 pub mod engine;
+pub mod export;
 pub mod loader;
 pub mod peaks;
 pub mod resample;

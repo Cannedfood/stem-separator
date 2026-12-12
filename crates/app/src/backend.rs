@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use stem_analysis::{Overwrite, steps};
 use stem_audio::engine::{Engine, Transport};
+use stem_audio::export::{Export, Exported};
 use stem_core::jobs::{JobHandle, JobStatus, Jobs, Lane, Summary, Task};
 use stem_core::{Settings, Store, scanner};
 use stem_separation::models::ModelManifest;
@@ -373,6 +374,32 @@ impl Backend {
         );
     }
 
+    /// Key of the task that exports tracks of a song.
+    pub fn export_key(track_id: i64) -> String {
+        format!("export:{track_id}")
+    }
+
+    /// Queues an export of some of a song's tracks (see `stem_audio::export`). Does nothing
+    /// while one of that song is still running. The task's message says what was written.
+    pub fn export_tracks(&self, track_id: i64, title: &str, export: Export) {
+        let key = Self::export_key(track_id);
+        if self.jobs.find(&key).is_some_and(|j| j.is_active()) {
+            return;
+        }
+        self.jobs.add(
+            Task::new(Lane::Cpu, key, "Export").group(title),
+            move |job| {
+                job.set_message("Exporting…");
+                let done = stem_audio::export::export(&export, &mut |fraction| {
+                    job.set_fraction(fraction);
+                    job.check_cancelled()
+                })?;
+                job.set_message(export_summary(&done));
+                Ok(())
+            },
+        );
+    }
+
     #[profiling::function]
     pub fn housekeeping(&self) {
         self.scan_if_library_changed();
@@ -529,6 +556,29 @@ impl AnalysisPlan {
             );
         }
     }
+}
+
+/// What an export wrote, in a sentence or two.
+fn export_summary(done: &Exported) -> String {
+    let mut text = match done.files.as_slice() {
+        [file] => format!("Saved {}", file.display()),
+        files => format!(
+            "{} files saved to {}",
+            files.len(),
+            files
+                .first()
+                .and_then(|f| f.parent())
+                .map(|dir| dir.display().to_string())
+                .unwrap_or_default()
+        ),
+    };
+    if done.clipped {
+        text.push_str(
+            ". Some of it was louder than a file can hold and is cut off there: lower the \
+             volumes and export again",
+        );
+    }
+    text
 }
 
 pub fn format_time(seconds: f64) -> String {

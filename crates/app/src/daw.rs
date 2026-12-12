@@ -18,9 +18,11 @@ use stem_analysis::Overwrite;
 use stem_analysis::midi::{drum_name, note_name};
 use stem_audio::encode::StemFormat;
 use stem_audio::engine::effective_gains;
+use stem_audio::export::{Export, ExportStem, Target};
 use stem_audio::loader;
 use stem_audio::peaks::Peaks;
 use stem_core::jobs::{JobStatus, format_eta};
+use stem_core::stem_layout;
 use stem_core::store::{
     Analysis, Check, Chord, DRUM_HAT, DRUM_KICK, DRUM_SNARE, KeyChange, NO_CHORD, Section, Track,
     Word,
@@ -72,6 +74,7 @@ impl DawView {
             }
             ActionId::OpenStems => self.open_stems_dialog(window, cx),
             ActionId::ShowStemsFolder => self.show_stems_folder(cx),
+            ActionId::ExportTracks => self.open_export_dialog(window, cx),
             ActionId::ToggleNotes => self.toggle_all_notes(cx),
             ActionId::ToggleLyrics => self.toggle_lyrics(cx),
             ActionId::ToggleClick => self.toggle_click(cx),
@@ -291,6 +294,19 @@ fn filled(button: Button, first: bool, cx: &App) -> Button {
     if first { button.border_l_1() } else { button }
 }
 
+/// `path` with the extension of the format it is written in: added unless it is there.
+fn with_extension(path: std::path::PathBuf, extension: &str) -> std::path::PathBuf {
+    let has = path
+        .extension()
+        .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case(extension));
+    if has {
+        return path;
+    }
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{extension}"));
+    path.with_file_name(name)
+}
+
 /// A volume the way it is shown and typed: `+1.5`, `-12.0`, `-∞` at the bottom of the range.
 fn gain_text(db: f64) -> String {
     if db <= MIN_GAIN_DB as f64 {
@@ -403,6 +419,21 @@ impl StemUi {
     fn silent(&self) -> bool {
         self.findings.iter().any(|c| c.kind == "silent")
     }
+}
+
+/// What the export dialog is set to.
+#[derive(Default)]
+struct ExportChoice {
+    /// Which tracks to export, in the order of `stems`.
+    tracks: Vec<bool>,
+    /// A file for each track instead of one with all of them mixed.
+    separate: bool,
+    /// The file format; the one stems are stored in until another is picked.
+    format: Option<StemFormat>,
+    /// The whole song although a part of it is selected.
+    whole_song: bool,
+    /// At the recorded speed and pitch although the song view plays at another.
+    recorded_speed: bool,
 }
 
 enum LoadState {
@@ -578,6 +609,7 @@ pub struct DawView {
     language_input: Entity<InputState>,
     /// What the last MIDI export did, and whether that was an error.
     midi_status: Option<(String, bool)>,
+    export: ExportChoice,
 
     /// Zoom: pixels per second.
     pps: f64,
@@ -720,6 +752,7 @@ impl DawView {
             shown_lyrics_job: None,
             language_input,
             midi_status: None,
+            export: ExportChoice::default(),
             pps: 20.0,
             scroll_s: 0.0,
             fit_pending: false,
@@ -1251,6 +1284,485 @@ impl DawView {
             .ok();
         })
         .detach();
+    }
+
+    // ---- audio export ---------------------------------------------------------------------
+
+    /// Opens the dialog that exports tracks as audio files, with the tracks that sound
+    /// right now chosen.
+    pub fn open_export_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(track) = &self.track else { return };
+        if self.stems.is_empty() {
+            return;
+        }
+        self.export.tracks = (0..self.stems.len()).map(|i| self.is_audible(i)).collect();
+        self.export.whole_song = false;
+        self.export.recorded_speed = false;
+        let title = format!("Export tracks · {}", track.title);
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let body = view
+                .upgrade()
+                .map(|v| v.read(cx).export_dialog_body(view.clone(), cx));
+            dialog.title(title.clone()).w(px(560.0)).children(body)
+        });
+    }
+
+    fn export_format(&self) -> StemFormat {
+        self.export.format.unwrap_or_else(|| {
+            StemFormat::from_setting(&self.backend.settings.borrow().separation.stem_format)
+        })
+    }
+
+    /// Whether the song view plays at another speed or pitch than the recording.
+    fn speed_or_pitch_changed(&self) -> bool {
+        self.speed_percent != 100 || self.pitch_semitones != 0
+    }
+
+    /// What the export dialog asks for, without the place to write to: the chosen tracks
+    /// with their files and volumes, and what to call the result. An error says why
+    /// nothing can be exported.
+    fn planned_export(&self) -> Result<(Export, Vec<String>, Vec<String>), String> {
+        let track = self.track.as_ref().ok_or("No song is open")?;
+        let separation = self
+            .backend
+            .store
+            .separation(track.id, Some(&self.model))
+            .ok()
+            .flatten()
+            .ok_or("This song has no stems yet: separate it first")?;
+        let (mut stems, mut chosen, mut left_out) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, stem) in self.stems.iter().enumerate() {
+            if !self.export.tracks.get(i).copied().unwrap_or(false) {
+                left_out.push(stem.name.clone());
+                continue;
+            }
+            let file = separation
+                .stems
+                .iter()
+                .find(|s| s.name == stem.name)
+                .ok_or_else(|| format!("The file of the {} track is not known", stem.name))?;
+            stems.push(ExportStem {
+                name: stem.name.clone(),
+                path: file.path.clone(),
+                gain: if stem.gain_db <= MIN_GAIN_DB as f64 {
+                    0.0
+                } else {
+                    10f64.powf(stem.gain_db / 20.0) as f32
+                },
+            });
+            chosen.push(stem.name.clone());
+        }
+        if stems.is_empty() {
+            return Err("Choose at least one track".to_string());
+        }
+        let stretch = self.speed_or_pitch_changed() && !self.export.recorded_speed;
+        let export = Export {
+            stems,
+            range_s: self.selection.filter(|_| !self.export.whole_song),
+            speed: if stretch {
+                self.speed_percent as f64 / 100.0
+            } else {
+                1.0
+            },
+            pitch: if stretch {
+                2f64.powf(self.pitch_semitones as f64 / 12.0)
+            } else {
+                1.0
+            },
+            format: self.export_format(),
+            // Filled in once the user has said where to.
+            target: Target::Separate(Vec::new()),
+        };
+        Ok((export, chosen, left_out))
+    }
+
+    /// Asks where to save (a file for a mixdown, a folder for separate files) and queues
+    /// the export.
+    #[profiling::function]
+    fn start_export(&mut self, cx: &mut Context<Self>) {
+        let Some(track) = self.track.clone() else {
+            return;
+        };
+        let (mut export, chosen, left_out) = match self.planned_export() {
+            Ok(plan) => plan,
+            Err(why) => {
+                eprintln!("export: {why}");
+                return;
+            }
+        };
+        let song = stem_layout::folder_name(&track);
+        let extension = export.format.id();
+        let separate = self.export.separate;
+        let names: Vec<String> = if separate {
+            chosen
+                .iter()
+                .map(|name| stem_layout::export_file_name(&song, name, extension))
+                .collect()
+        } else {
+            let (chosen, left_out): (Vec<&str>, Vec<&str>) = (
+                chosen.iter().map(String::as_str).collect(),
+                left_out.iter().map(String::as_str).collect(),
+            );
+            let label = stem_layout::mix_label(&chosen, &left_out);
+            vec![stem_layout::export_file_name(&song, &label, extension)]
+        };
+        let folder = track
+            .path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_default();
+        // For checking without a desktop: the headless session has no file dialogs.
+        let preset = std::env::var_os("STEMSEP_EXPORT_TO").map(std::path::PathBuf::from);
+        let asked = match (&preset, separate) {
+            (Some(_), _) => None,
+            (None, true) => Some(Err(cx.prompt_for_paths(PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some("Export here".into()),
+            }))),
+            (None, false) => Some(Ok(cx.prompt_for_new_path(&folder, Some(&names[0])))),
+        };
+        cx.spawn(async move |this, cx| {
+            // A folder for separate files (and from the preset), or the file of a mixdown.
+            let (dir, file) = match asked {
+                None => (preset, None),
+                Some(Err(rx)) => match rx.await {
+                    Ok(Ok(Some(paths))) => (paths.into_iter().next(), None),
+                    _ => return,
+                },
+                Some(Ok(rx)) => match rx.await {
+                    Ok(Ok(Some(path))) => (None, Some(path)),
+                    _ => return,
+                },
+            };
+            export.target = match (dir, file) {
+                (Some(dir), _) => {
+                    // Never in place of a file that is there.
+                    let files = names
+                        .iter()
+                        .map(|name| stem_layout::free_path(dir.join(name)))
+                        .collect::<Vec<_>>();
+                    if separate {
+                        Target::Separate(files)
+                    } else {
+                        Target::Mixdown(files.into_iter().next().unwrap_or_default())
+                    }
+                }
+                // The save dialog has asked before replacing a file.
+                (None, Some(path)) => Target::Mixdown(with_extension(path, extension)),
+                (None, None) => return,
+            };
+            this.update(cx, |this, cx| {
+                this.backend.export_tracks(track.id, &track.title, export);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// What the export of the open song is doing or did, whether that is an error, and the
+    /// task if it is still going.
+    fn export_status(&self) -> (String, bool, Option<u64>) {
+        let job = self
+            .track
+            .as_ref()
+            .and_then(|t| self.backend.jobs.find(&Backend::export_key(t.id)));
+        match job {
+            Some(j) if j.is_active() => (
+                format!(
+                    "{}{}",
+                    if j.status == JobStatus::Queued {
+                        "Waiting to export…"
+                    } else {
+                        "Exporting…"
+                    },
+                    j.fraction()
+                        .map(|f| format!(" {:.0}%", f * 100.0))
+                        .unwrap_or_default()
+                ),
+                false,
+                Some(j.id),
+            ),
+            Some(j) if j.status == JobStatus::Failed => (
+                format!("The export failed: {}", j.error.unwrap_or_default()),
+                true,
+                None,
+            ),
+            Some(j) if j.status == JobStatus::Cancelled => {
+                ("The export was cancelled".to_string(), false, None)
+            }
+            Some(j) if j.status == JobStatus::Done => (j.message, false, None),
+            _ => (String::new(), false, None),
+        }
+    }
+
+    #[profiling::function]
+    fn export_dialog_body(&self, view: WeakEntity<Self>, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        let (muted_fg, danger, hover) = (theme.muted_foreground, theme.danger, theme.list_hover);
+        let (status, failed, running) = self.export_status();
+        let busy = running.is_some();
+        let plan = self.planned_export();
+        let format = self.export_format();
+        let separate = self.export.separate;
+        let chosen = self.export.tracks.iter().filter(|on| **on).count();
+
+        // ---- which tracks ----
+        let tracks =
+            div()
+                .v_flex()
+                .gap_1()
+                .child(div().text_sm().child("Tracks"))
+                .child(div().h_flex().flex_wrap().gap_1().children(
+                    self.stems.iter().enumerate().map(|(i, stem)| {
+                        let view = view.clone();
+                        Checkbox::new(("export-track", i))
+                            .label(capitalize(&stem.name))
+                            .checked(self.export.tracks.get(i).copied().unwrap_or(false))
+                            .disabled(busy)
+                            .px_2()
+                            .py_1()
+                            .when(!busy, |c| c.cursor_pointer().hover(move |s| s.bg(hover)))
+                            .on_click(move |on: &bool, _, cx| {
+                                view.update(cx, |this, cx| {
+                                    if let Some(track) = this.export.tracks.get_mut(i) {
+                                        *track = *on;
+                                    }
+                                    cx.notify();
+                                })
+                                .ok();
+                            })
+                    }),
+                ))
+                .child(div().text_xs().text_color(muted_fg).child(
+                    "Chosen to begin with: the tracks that are not muted. Each is exported at the \
+                 volume it has in the song view.",
+                ));
+
+        // ---- one file or several ----
+        let modes = [
+            (
+                false,
+                "One mixed file",
+                "The chosen tracks mixed into one file.",
+            ),
+            (
+                true,
+                "A file per track",
+                "Every chosen track in a file of its own, all of the same length. A file that \
+                 exists is kept: the new one gets a number.",
+            ),
+        ];
+        let mode = div()
+            .v_flex()
+            .gap_1()
+            .child(
+                div()
+                    .h_flex()
+                    .gap_2()
+                    .child(div().text_sm().mr_1().child("Export as"))
+                    .children(modes.into_iter().enumerate().map(|(i, (value, label, _))| {
+                        let view = view.clone();
+                        let b = Button::new(("export-mode", i))
+                            .small()
+                            .label(label)
+                            .disabled(busy);
+                        (if value == separate {
+                            filled(b.primary(), true, cx)
+                        } else {
+                            b
+                        })
+                        .on_click(move |_, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.export.separate = value;
+                                cx.notify();
+                            })
+                            .ok();
+                        })
+                    })),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted_fg)
+                    .child(modes[separate as usize].2),
+            );
+
+        // ---- format ----
+        let formats = div()
+            .v_flex()
+            .gap_1()
+            .child(
+                div()
+                    .h_flex()
+                    .gap_2()
+                    .child(div().text_sm().mr_1().child("Format"))
+                    .children(StemFormat::ALL.into_iter().enumerate().map(|(i, f)| {
+                        let view = view.clone();
+                        let b = Button::new(("export-format", i))
+                            .small()
+                            .label(f.label())
+                            .disabled(busy);
+                        (if f == format {
+                            filled(b.primary(), true, cx)
+                        } else {
+                            b
+                        })
+                        .on_click(move |_, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.export.format = Some(f);
+                                cx.notify();
+                            })
+                            .ok();
+                        })
+                    })),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted_fg)
+                    .child(format!("{} Stereo, 16 bit.", format.note())),
+            );
+
+        // ---- what of the song: only asked when there is something to ask ----
+        let option =
+            |id: &'static str, label: String, checked: bool, set: fn(&mut ExportChoice, bool)| {
+                let view = view.clone();
+                Checkbox::new(id)
+                    .label(label)
+                    .checked(checked)
+                    .disabled(busy)
+                    .px_2()
+                    .py_1()
+                    .when(!busy, |c| c.cursor_pointer().hover(move |s| s.bg(hover)))
+                    .on_click(move |on: &bool, _, cx| {
+                        view.update(cx, |this, cx| {
+                            set(&mut this.export, *on);
+                            cx.notify();
+                        })
+                        .ok();
+                    })
+            };
+        let range = self.selection.map(|(a, b)| {
+            option(
+                "export-selection",
+                format!(
+                    "Only the selection, {} – {}",
+                    format_time(a),
+                    format_time(b)
+                ),
+                !self.export.whole_song,
+                |choice, on| choice.whole_song = !on,
+            )
+        });
+        let speed = self.speed_or_pitch_changed().then(|| {
+            option(
+                "export-speed",
+                format!(
+                    "At the speed and pitch set here: {} % speed, pitch {} st",
+                    self.speed_percent,
+                    pitch_text(self.pitch_semitones)
+                ),
+                !self.export.recorded_speed,
+                |choice, on| choice.recorded_speed = !on,
+            )
+        });
+        let whole = (range.is_none() && speed.is_none()).then(|| {
+            div().text_xs().text_color(muted_fg).child(
+                "The whole song, as recorded. Select a part of the song, or change the speed \
+                 or pitch, to export it that way.",
+            )
+        });
+
+        // ---- go ----
+        let (hint, can_start) = match &plan {
+            _ if busy => ("An export of this song is running".to_string(), false),
+            Ok(_) if separate => (format!("{chosen} files, into a folder you pick"), true),
+            Ok(_) => (
+                format!(
+                    "{chosen} {} in one file",
+                    if chosen == 1 { "track" } else { "tracks" }
+                ),
+                true,
+            ),
+            Err(why) => (why.clone(), false),
+        };
+        let go = div()
+            .h_flex()
+            .gap_3()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(muted_fg)
+                    .child(hint),
+            )
+            .children(running.map(|id| {
+                let view = view.clone();
+                Button::new("export-cancel")
+                    .small()
+                    .label("Cancel")
+                    .on_click(move |_, _, cx| {
+                        view.update(cx, |this, cx| {
+                            this.backend.jobs.cancel(id);
+                            cx.notify();
+                        })
+                        .ok();
+                    })
+            }))
+            .child({
+                let view = view.clone();
+                Button::new("export-start")
+                    .small()
+                    .primary()
+                    .label("Export…")
+                    .tooltip(if separate {
+                        "Asks for the folder to put the files in"
+                    } else {
+                        "Asks where to save the file"
+                    })
+                    .disabled(!can_start)
+                    .on_click(move |_, _, cx| {
+                        view.update(cx, |this, cx| this.start_export(cx)).ok();
+                    })
+            });
+
+        div()
+            .v_flex()
+            .gap_5()
+            .child(tracks)
+            .child(mode)
+            .child(formats)
+            .child(
+                div()
+                    .v_flex()
+                    .gap_1()
+                    .child(div().text_sm().child("Part and speed"))
+                    .children(range)
+                    .children(speed)
+                    .children(whole),
+            )
+            .child(
+                div()
+                    .v_flex()
+                    .gap_2()
+                    .child(go)
+                    // What the last export of this song did, under the button so that
+                    // nothing above it moves.
+                    .when(!status.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(if failed { danger } else { muted_fg })
+                                .child(status),
+                        )
+                    }),
+            )
+            .into_any_element()
     }
 
     /// Starts the analysis of a song that has stems but was never analysed (and not tried in
@@ -4839,6 +5351,24 @@ impl DawView {
                     ))
                     .on_click(
                         cx.listener(|this, _, window, cx| this.open_stems_dialog(window, cx)),
+                    ),
+            );
+            bar = bar.child(
+                Button::new("export-dialog")
+                    .small()
+                    .label("Export")
+                    .tooltip(if self.stems.is_empty() {
+                        "This song has no stems to export yet".to_string()
+                    } else {
+                        tip(
+                            "Export tracks as audio files: mixed into one, or a file each",
+                            ActionId::ExportTracks,
+                            cx,
+                        )
+                    })
+                    .disabled(self.stems.is_empty())
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.open_export_dialog(window, cx)),
                     ),
             );
         }
