@@ -1,6 +1,9 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# What a plain `cargo run` starts: the app. `cargo build`, `test` and `clippy` without
+# `--workspace` then also cover only the app and the crates it uses, so pass `--workspace`.
+default-members = ["crates/app"]
 
 [workspace.package]
 version = "0.1.0"
