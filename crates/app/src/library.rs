@@ -1,6 +1,7 @@
 //! Library side panel: a field that filters the list on top, the songs below. (Searching
 //! from anywhere is the title bar's `search_bar.rs`.)
 
+use std::collections::HashSet;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -31,6 +32,8 @@ enum Row {
         note: String,
         /// Albums show their cover here, so their songs need not repeat it.
         cover: Option<PathBuf>,
+        /// The songs below it: a click on the heading selects them.
+        songs: Vec<i64>,
     },
     Song(Track),
 }
@@ -68,11 +71,13 @@ fn rows_of(tracks: &[Track], order: TrackOrder) -> Vec<Row> {
         let members = &tracks[start..start + len];
         if group.is_some() {
             let artist = first.album_artist_or_artist();
+            let ids: Vec<i64> = members.iter().map(|t| t.id).collect();
             rows.push(match order {
                 TrackOrder::Album if first.album.is_empty() => Row::Heading {
                     title: "No album".into(),
                     note: songs(len),
                     cover: None,
+                    songs: ids,
                 },
                 TrackOrder::Album => {
                     let mut note: Vec<String> = Vec::new();
@@ -87,6 +92,7 @@ fn rows_of(tracks: &[Track], order: TrackOrder) -> Vec<Row> {
                         title: first.album.clone(),
                         note: note.join(" · "),
                         cover: members.iter().find_map(|t| t.cover.clone()),
+                        songs: ids,
                     }
                 }
                 _ => Row::Heading {
@@ -97,6 +103,7 @@ fn rows_of(tracks: &[Track], order: TrackOrder) -> Vec<Row> {
                     },
                     note: songs(len),
                     cover: None,
+                    songs: ids,
                 },
             });
         }
@@ -114,6 +121,11 @@ pub struct LibraryPanel {
     /// `tracks` with headings, as listed.
     rows: Rc<Vec<Row>>,
     selected: Option<i64>,
+    /// The songs that are selected, for "Separate" and "Analyse" to work on: one after a
+    /// plain click, more with Ctrl or Shift held, a click on a heading or "select all".
+    marked: HashSet<i64>,
+    /// Where a selection with Shift held starts: the song that was clicked last.
+    anchor: Option<i64>,
     /// The song Enter in the search field opens; Up and Down move it. Shown while the
     /// search field has the keyboard.
     cursor: Option<i64>,
@@ -152,6 +164,8 @@ impl LibraryPanel {
             tracks: Rc::new(Vec::new()),
             rows: Rc::new(Vec::new()),
             selected: None,
+            marked: HashSet::new(),
+            anchor: None,
             cursor: None,
             scroll: UniformListScrollHandle::new(),
             _subscriptions: vec![sub],
@@ -170,6 +184,9 @@ impl LibraryPanel {
             }
             Err(e) => eprintln!("library query failed: {e:#}"),
         }
+        // What is not listed is not selected: the buttons act on what can be seen.
+        let listed: HashSet<i64> = self.tracks.iter().map(|t| t.id).collect();
+        self.marked.retain(|id| listed.contains(id));
         // The cursor stays on its song while that is listed, else it is on the first one.
         if !self.tracks.iter().any(|t| Some(t.id) == self.cursor) {
             self.cursor = self.tracks.first().map(|t| t.id);
@@ -200,6 +217,59 @@ impl LibraryPanel {
             .position(|row| matches!(row, Row::Song(t) if t.id == id))
     }
 
+    /// A click on a song. Plain, it opens the song and selects it alone. With Ctrl (Cmd on
+    /// macOS) it adds the song to the selection or takes it out; with Shift it selects
+    /// from the song clicked last to this one. Neither of those opens anything.
+    fn click_song(&mut self, id: i64, modifiers: Modifiers, cx: &mut Context<Self>) {
+        if modifiers.shift {
+            let at = |id: i64| self.tracks.iter().position(|t| t.id == id);
+            let from = self.anchor.and_then(at).or_else(|| at(id)).unwrap_or(0);
+            let to = at(id).unwrap_or(from);
+            let range = &self.tracks[from.min(to)..=from.max(to)];
+            if !modifiers.secondary(cx) {
+                self.marked.clear();
+            }
+            self.marked.extend(range.iter().map(|t| t.id));
+        } else if modifiers.secondary(cx) {
+            if !self.marked.remove(&id) {
+                self.marked.insert(id);
+            }
+            self.anchor = Some(id);
+        } else {
+            self.marked = HashSet::from([id]);
+            self.anchor = Some(id);
+            self.selected = Some(id);
+            self.cursor = Some(id);
+            cx.emit(OpenTrack(id));
+        }
+        cx.notify();
+    }
+
+    /// A click on the heading of an album or an artist: selects its songs, in addition to
+    /// what is selected if Ctrl (Cmd on macOS) or Shift is held.
+    fn click_heading(&mut self, songs: &[i64], modifiers: Modifiers, cx: &mut Context<Self>) {
+        if !modifiers.secondary(cx) && !modifiers.shift {
+            self.marked.clear();
+        }
+        self.marked.extend(songs.iter().copied());
+        self.anchor = songs.first().copied();
+        cx.notify();
+    }
+
+    /// Selects every song that is listed.
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.marked = self.tracks.iter().map(|t| t.id).collect();
+        cx.notify();
+    }
+
+    /// Separates or analyses the selected songs if several are selected, else the whole
+    /// library.
+    pub fn work(&mut self, work: BulkWork, cx: &mut Context<Self>) {
+        let only = (self.marked.len() > 1).then_some(&self.marked);
+        self.backend.work_through_library(work, only);
+        cx.notify();
+    }
+
     /// Moves the cursor up or down the list, stopping at its ends.
     fn move_cursor(&mut self, step: isize, cx: &mut Context<Self>) {
         if self.tracks.is_empty() {
@@ -225,6 +295,8 @@ impl LibraryPanel {
     fn open_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.cursor else { return };
         self.selected = Some(id);
+        self.marked = HashSet::from([id]);
+        self.anchor = Some(id);
         cx.emit(OpenTrack(id));
         // Setting the text from here sends no `Change`.
         self.search
@@ -301,6 +373,7 @@ impl LibraryPanel {
         };
         let order = self.order;
         let rows = self.rows.clone();
+        let several = self.marked.len() > 1;
         range
             .filter_map(|i| rows.get(i).map(|row| (i, row)))
             .map(|(i, row)| {
@@ -310,7 +383,10 @@ impl LibraryPanel {
                         title,
                         note,
                         cover: file,
+                        songs,
                     } => {
+                        let songs = songs.clone();
+                        let all_marked = songs.iter().all(|id| self.marked.contains(id));
                         return div()
                             .id(("heading", i))
                             .h(px(ROW_PX))
@@ -318,6 +394,12 @@ impl LibraryPanel {
                             .px_3()
                             .h_flex()
                             .gap_2()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(hover))
+                            .when(several && all_marked, |d| d.bg(active))
+                            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                                this.click_heading(&songs, event.modifiers(), cx);
+                            }))
                             .when(i > 0, |d| d.border_t_1().border_color(border))
                             .when(order == TrackOrder::Album, |d| d.child(cover(file)))
                             .child(
@@ -404,14 +486,15 @@ impl LibraryPanel {
                     .cursor_pointer()
                     .border_l_2()
                     .border_color(gpui_kit::transparent_black())
-                    .when(self.selected == Some(id), |d| d.bg(active))
+                    // One song: the open one is the one that stands out. Several: the
+                    // selected ones do, and the open one keeps a quieter mark.
+                    .when(!several && self.selected == Some(id), |d| d.bg(active))
+                    .when(several && self.selected == Some(id), |d| d.bg(muted))
+                    .when(several && self.marked.contains(&id), |d| d.bg(active))
                     .when(cursor == Some(id), |d| d.bg(hover).border_color(primary))
                     .hover(|s| s.bg(hover))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.selected = Some(id);
-                        this.cursor = Some(id);
-                        cx.emit(OpenTrack(id));
-                        cx.notify();
+                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                        this.click_song(id, event.modifiers(), cx);
                     }))
                     .child(lead)
                     .child(
@@ -455,6 +538,11 @@ impl LibraryPanel {
     /// Marks a song that was opened from elsewhere, and brings it into view.
     pub fn show_opened(&mut self, id: i64, cx: &mut Context<Self>) {
         self.selected = Some(id);
+        // A selection of several stays: it was made for the buttons, not by opening.
+        if self.marked.len() <= 1 {
+            self.marked = HashSet::from([id]);
+            self.anchor = Some(id);
+        }
         if let Some(at) = self.row_of(id) {
             self.scroll.scroll_to_item(at, ScrollStrategy::Center);
         }
@@ -488,7 +576,21 @@ impl Render for LibraryPanel {
             }
             _ => format!("{count} songs"),
         };
-        let not_separated = self.tracks.iter().filter(|t| !t.separated).count();
+        // The buttons work on the selection once it is more than the song that is open.
+        let several = self.marked.len() > 1;
+        let in_scope = |t: &&Track| !several || self.marked.contains(&t.id);
+        let scope = self.tracks.iter().filter(in_scope).count();
+        let not_separated = self
+            .tracks
+            .iter()
+            .filter(in_scope)
+            .filter(|t| !t.separated)
+            .count();
+        let footer_text = if several {
+            format!("{footer_text} · {} selected", self.marked.len())
+        } else {
+            footer_text
+        };
 
         div()
             .v_flex()
@@ -584,31 +686,40 @@ impl Render for LibraryPanel {
                             .child(
                                 Button::new("separate-all")
                                     .small()
-                                    .label("Separate all")
+                                    .label(if several {
+                                        "Separate selected"
+                                    } else {
+                                        "Separate all"
+                                    })
                                     .tooltip(
-                                        "Separate every song that has no stems yet with the default \
-                                         model, one after another. The analysis follows each \
-                                         separation unless it is turned off in the settings. \
+                                        "Separate the songs that have no stems yet with the default \
+                                         model, one after another: the selected songs if several \
+                                         are selected, else all. Select with Ctrl or Shift held, \
+                                         or by a click on an album or artist. The analysis follows \
+                                         each separation unless it is turned off in the settings. \
                                          They are tasks of the queue, and are cancelled there.",
                                     )
                                     .disabled(not_separated == 0)
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.backend.work_through_library(BulkWork::Separate);
-                                        cx.notify();
+                                        this.work(BulkWork::Separate, cx);
                                     })),
                             )
                             .child(
                                 Button::new("analyse-all")
                                     .small()
-                                    .label("Analyse all")
+                                    .label(if several {
+                                        "Analyse selected"
+                                    } else {
+                                        "Analyse all"
+                                    })
                                     .tooltip(
-                                        "Detect tempo, key, chords, sections and notes for every \
-                                         song that has stems and was never analysed.",
+                                        "Detect tempo, key, chords, sections and notes for the \
+                                         songs that have stems and were never analysed: the \
+                                         selected songs if several are selected, else all.",
                                     )
-                                    .disabled(not_separated == count)
+                                    .disabled(not_separated == scope)
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.backend.work_through_library(BulkWork::Analyse);
-                                        cx.notify();
+                                        this.work(BulkWork::Analyse, cx);
                                     })),
                             ),
                     )

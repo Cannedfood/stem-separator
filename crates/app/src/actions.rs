@@ -115,6 +115,7 @@ pub enum ActionId {
     RescanLibrary,
     SeparateLibrary,
     AnalyseLibrary,
+    SelectAllSongs,
     AddFolder,
     OpenStorage,
     SortLibrary(TrackOrder),
@@ -663,25 +664,39 @@ fn build() -> Vec<ActionInfo> {
     list.add(
         SeparateLibrary,
         "separate-library",
-        "Separate all songs that have no stems",
+        "Separate the selected songs, or all, that have no stems",
         g,
         Main,
         &[],
     )
     .explain(
-        "Puts every song without stems into the queue, to be separated with the default model \
+        "Puts every song without stems into the queue (of the selected songs, if several are \
+         selected in the library), to be separated with the default model \
          one after another; the analysis follows each separation unless it is turned off in \
          the settings. The tasks are cancelled in the queue.",
     );
     list.add(
         AnalyseLibrary,
         "analyse-library",
-        "Analyse all songs that have stems and were never analysed",
+        "Analyse the selected songs, or all, that have stems and were never analysed",
         g,
         Main,
         &[],
     )
     .explain("Detects tempo, key, chords, sections and notes for every separated song that has none yet.");
+    list.add(
+        SelectAllSongs,
+        "select-all-songs",
+        "Select all songs in the library list",
+        g,
+        Main,
+        &["primary-a"],
+    )
+    .explain(
+        "Selected songs are what \"Separate selected\" and \"Analyse selected\" work on. \
+         A click with Ctrl held adds a song or takes it out, with Shift held it selects up \
+         to the song clicked last, and a click on an album or an artist selects its songs.",
+    );
     list.add(
         AddFolder,
         "add-folder",

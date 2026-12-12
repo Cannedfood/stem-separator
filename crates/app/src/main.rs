@@ -175,12 +175,15 @@ impl Workspace {
             | ActionId::QueueNext
             | ActionId::QueueCancel => self.queue.update(cx, |queue, cx| queue.run_action(id, cx)),
             ActionId::RescanLibrary => self.backend.scan_library(),
-            ActionId::SeparateLibrary => {
-                self.backend.work_through_library(BulkWork::Separate);
-            }
-            ActionId::AnalyseLibrary => {
-                self.backend.work_through_library(BulkWork::Analyse);
-            }
+            ActionId::SeparateLibrary => self
+                .library
+                .update(cx, |library, cx| library.work(BulkWork::Separate, cx)),
+            ActionId::AnalyseLibrary => self
+                .library
+                .update(cx, |library, cx| library.work(BulkWork::Analyse, cx)),
+            ActionId::SelectAllSongs => self
+                .library
+                .update(cx, |library, cx| library.select_all(cx)),
             ActionId::AddFolder => self
                 .library
                 .update(cx, |library, cx| library.add_folder(cx)),

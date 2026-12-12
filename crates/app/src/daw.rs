@@ -682,6 +682,10 @@ pub struct DawView {
     /// Which of the six fields above had the keyboard when they were last filled.
     typing_in: Option<usize>,
     lyrics_prompt: bool,
+    /// A song without stems shows "Split Stems" and, only if this is set, what it will do.
+    split_settings_open: bool,
+    /// Choice for "Split Stems": the lyrics are transcribed once the stems are there.
+    split_lyrics: bool,
     /// The tempo map and song length the metronome was last given the beats of.
     click_synced: Option<(TempoMap, f64)>,
     /// Choice in the analysis dialog: what analysing again may replace. Back to nothing
@@ -820,6 +824,8 @@ impl DawView {
             bar_input,
             typing_in: None,
             lyrics_prompt: false,
+            split_settings_open: false,
+            split_lyrics: false,
             click_synced: None,
             overwrite: Overwrite::NONE,
             original_mix: OriginalMix::default(),
@@ -2126,6 +2132,187 @@ impl DawView {
             self.backend.separate(track.id, &track.title, &self.model);
             cx.notify();
         }
+    }
+
+    /// "Split Stems" on a song without stems: separates it with the chosen model. The
+    /// analysis follows if the settings say so, and the lyrics if they were asked for.
+    fn split_stems(&mut self, cx: &mut Context<Self>) {
+        self.start_separation(cx);
+        if self.split_lyrics {
+            // Waits for the separation: the lyrics are read from the vocal stem.
+            self.transcribe(cx);
+        }
+    }
+
+    /// What "Split Stems" will do, for a song without stems: the choices behind
+    /// "Settings". Choosing here starts nothing.
+    #[profiling::function]
+    fn split_settings(&self, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme();
+        let (border, muted_fg, hover) = (theme.border, theme.muted_foreground, theme.list_hover);
+        let (primary, active) = (theme.primary, theme.list_active);
+        let models =
+            CATALOG.iter().enumerate().map(|(i, m)| {
+                let name = m.name;
+                let chosen = self.model == name;
+                let separated = self.separated_models.iter().any(|s| s == name);
+                div()
+                    .id(("split-model", i))
+                    .h_flex()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .relative()
+                    .when(i > 0, |d| d.border_t_1().border_color(border))
+                    .cursor_pointer()
+                    .tab_index(0)
+                    .hover(move |s| s.bg(hover))
+                    .focus_visible(move |s| s.bg(hover))
+                    .when(chosen, |d| {
+                        d.bg(active).child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .bottom_0()
+                                .w(px(2.0))
+                                .bg(primary),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.model = name.to_string();
+                        cx.notify();
+                    }))
+                    .child(div().w(px(120.0)).flex_shrink_0().text_sm().child(
+                        if m.focus.is_empty() {
+                            format!("{} tracks", m.tracks)
+                        } else {
+                            format!("{} tracks · {}", m.tracks, m.focus)
+                        },
+                    ))
+                    .child(
+                        div()
+                            .v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().child(name))
+                            .child(div().text_xs().text_color(muted_fg).child(m.description)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .child(match (chosen, separated) {
+                                (true, _) => "Chosen",
+                                (false, true) => "Separated",
+                                (false, false) => "",
+                            }),
+                    )
+            });
+        let analyse = self.backend.settings.borrow().analysis.auto;
+        let format =
+            StemFormat::from_setting(&self.backend.settings.borrow().separation.stem_format);
+        let note = |text: String| div().pl_2().text_xs().text_color(muted_fg).child(text);
+        div()
+            .v_flex()
+            .gap_3()
+            .child(div().text_sm().child("Model"))
+            .child(
+                div()
+                    .v_flex()
+                    .border_1()
+                    .border_color(border)
+                    .rounded_md()
+                    .children(models),
+            )
+            .child(
+                div()
+                    .v_flex()
+                    .child(
+                        Checkbox::new("split-analyse")
+                            .label("Analyse the song afterwards")
+                            .checked(analyse)
+                            .px_2()
+                            .py_1()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover))
+                            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                this.backend.settings.borrow_mut().analysis.auto = *on;
+                                this.backend.save_settings();
+                                cx.notify();
+                            })),
+                    )
+                    .child(note(
+                        "Tempo and bars, key, chords, sections and the notes of each stem. The \
+                         same setting as in Settings: it holds for every song."
+                            .into(),
+                    )),
+            )
+            .child(
+                div()
+                    .v_flex()
+                    .child(
+                        div()
+                            .h_flex()
+                            .gap_3()
+                            .child(
+                                Checkbox::new("split-lyrics")
+                                    .label("Transcribe the lyrics afterwards")
+                                    .checked(self.split_lyrics)
+                                    .px_2()
+                                    .py_1()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover))
+                                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                        this.split_lyrics = *on;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(div().text_xs().text_color(muted_fg).child("Language"))
+                            .child(
+                                div()
+                                    .w(px(72.0))
+                                    .child(Input::new(&self.language_input).small()),
+                            ),
+                    )
+                    .child(note(
+                        "Read from the vocal stem with Whisper; needs the lyrics model (about \
+                         760 MB) and takes a minute or more. Language: a code such as en or de; \
+                         empty lets the model decide."
+                            .into(),
+                    )),
+            )
+            .child(
+                div()
+                    .v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .h_flex()
+                            .gap_2()
+                            .child(div().text_sm().mr_1().child("Store stems as"))
+                            .children(StemFormat::ALL.into_iter().enumerate().map(|(i, f)| {
+                                let b = Button::new(("split-format", i)).small().label(f.label());
+                                (if f == format {
+                                    filled(b.primary(), true, cx)
+                                } else {
+                                    b
+                                })
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.backend.settings.borrow_mut().separation.stem_format =
+                                            f.id().to_string();
+                                        this.backend.save_settings();
+                                        cx.notify();
+                                    },
+                                ))
+                            })),
+                    )
+                    .child(div().text_xs().text_color(muted_fg).child(format!(
+                        "{} Used for every song separated from now on.",
+                        format.note()
+                    ))),
+            )
     }
 
     /// Separates the open song with `model`, switching the view to that model first.
@@ -6083,7 +6270,7 @@ impl DawView {
     #[profiling::function]
     fn render_placeholder(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let muted_fg = theme.muted_foreground;
+        let (muted_fg, hover) = (theme.muted_foreground, theme.list_hover);
         // The wheel anywhere on this area belongs to what it shows (the options of a song
         // without stems scroll), never to the timeline it sits in.
         let base = div()
@@ -6158,19 +6345,51 @@ impl DawView {
                                 .child(format!("Separation failed: {e}"))
                         }))
                         .child(text)
-                        // Everything the "Analysis" dialog offers, in place: which model to
-                        // separate with, and the analysis, notes and lyrics that follow from it.
+                        .child(
+                            Button::new("split-stems")
+                                .primary()
+                                .label("Split Stems")
+                                .tooltip(format!(
+                                    "Separate the song into stems with {model}. What else \
+                                     happens is under Settings."
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| this.split_stems(cx))),
+                        )
+                        // What the button does is chosen here, out of the way of someone
+                        // who only wants the stems.
                         .child(
                             div()
-                                .id("no-stems-options")
-                                .w(px(620.0))
-                                .max_w_full()
-                                .min_h_0()
-                                .overflow_y_scroll()
-                                .pb_4()
-                                .text_color(cx.theme().foreground)
-                                .child(self.stems_dialog_body(cx.entity().downgrade(), cx)),
+                                .id("split-settings-toggle")
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .tab_index(0)
+                                .hover(move |s| s.bg(hover))
+                                .focus_visible(move |s| s.bg(hover))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.split_settings_open = !this.split_settings_open;
+                                    cx.notify();
+                                }))
+                                .child(if self.split_settings_open {
+                                    "▾ Settings"
+                                } else {
+                                    "▸ Settings"
+                                }),
                         )
+                        .when(self.split_settings_open, |d| {
+                            d.child(
+                                div()
+                                    .id("split-settings")
+                                    .w(px(620.0))
+                                    .max_w_full()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .pb_4()
+                                    .text_color(cx.theme().foreground)
+                                    .child(self.split_settings(cx)),
+                            )
+                        })
                         .into_any_element()
                     }
                 }

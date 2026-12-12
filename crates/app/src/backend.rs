@@ -120,12 +120,16 @@ impl Backend {
         })
     }
 
-    /// Puts the whole library into the queue: every song that has no stems is separated
-    /// with the default model, or every song that has stems and was never analysed is
-    /// analysed, in the order of the library. They are tasks like any other: the queue
+    /// Puts the whole library into the queue, or of it the songs in `only`: every song
+    /// that has no stems is separated with the default model, or every song that has
+    /// stems and was never analysed is analysed, in the order of the library. They are tasks like any other: the queue
     /// shows them, and they are cancelled there. Returns how many songs were queued.
     #[profiling::function]
-    pub fn work_through_library(&self, work: BulkWork) -> usize {
+    pub fn work_through_library(
+        &self,
+        work: BulkWork,
+        only: Option<&std::collections::HashSet<i64>>,
+    ) -> usize {
         let (order, model) = {
             let settings = self.settings.borrow();
             (
@@ -139,6 +143,9 @@ impl Backend {
         });
         let mut queued = 0;
         for track in &tracks {
+            if only.is_some_and(|only| !only.contains(&track.id)) {
+                continue;
+            }
             match work {
                 BulkWork::Separate if !track.separated => {
                     self.separate(track.id, &track.title, &model)
