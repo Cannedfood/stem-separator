@@ -7393,6 +7393,7 @@ dependencies = [
  "directories",
  "fs4",
  "hex",
+ "image",
  "lofty",
  "parking_lot 0.13.0",
  "rusqlite",

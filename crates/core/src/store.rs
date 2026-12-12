@@ -37,9 +37,15 @@ const SCHEMA: &str = "
         sample_rate INTEGER NOT NULL DEFAULT 0,
         channels INTEGER NOT NULL DEFAULT 0,
         added_at INTEGER NOT NULL DEFAULT (unixepoch()),
-        missing INTEGER NOT NULL DEFAULT 0
+        missing INTEGER NOT NULL DEFAULT 0,
+        album_artist TEXT NOT NULL DEFAULT '',
+        track_no INTEGER NOT NULL DEFAULT 0,
+        disc_no INTEGER NOT NULL DEFAULT 0,
+        year INTEGER NOT NULL DEFAULT 0,
+        genre TEXT NOT NULL DEFAULT '',
+        cover TEXT NOT NULL DEFAULT ''
     );
-    CREATE VIRTUAL TABLE tracks_fts USING fts5(title, artist, album, tokenize = 'unicode61 remove_diacritics 2');
+    CREATE VIRTUAL TABLE tracks_fts USING fts5(title, artist, album, album_artist, genre, tokenize = 'unicode61 remove_diacritics 2');
 ";
 
 /// `PRAGMA user_version` of a database in this layout. A change to the schema raises it by
@@ -53,10 +59,24 @@ const FIRST_VERSION: i64 = 4;
 
 /// SQL that takes a database from one version to the next: entry 0 from [`FIRST_VERSION`]
 /// to the one after it, and so on. They run in one transaction with the new version number,
-/// so a start that is interrupted leaves the database as it was. Empty until the schema
-/// changes for the first time. A change to the song files in the song folders is not for
-/// here: those carry their own number, [`song_files::FORMAT`].
-const MIGRATIONS: &[&str] = &[];
+/// so a start that is interrupted leaves the database as it was. A change to the song
+/// files in the song folders is not for here: those carry their own number,
+/// [`song_files::FORMAT`].
+const MIGRATIONS: &[&str] = &[
+    // 4 -> 5: album artist, track and disc number, year, genre and cover. `mtime = 0`
+    // makes the next scan read every file's tags again, which fills them in.
+    "ALTER TABLE tracks ADD COLUMN album_artist TEXT NOT NULL DEFAULT '';
+     ALTER TABLE tracks ADD COLUMN track_no INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE tracks ADD COLUMN disc_no INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE tracks ADD COLUMN year INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE tracks ADD COLUMN genre TEXT NOT NULL DEFAULT '';
+     ALTER TABLE tracks ADD COLUMN cover TEXT NOT NULL DEFAULT '';
+     UPDATE tracks SET mtime = 0;
+     DROP TABLE tracks_fts;
+     CREATE VIRTUAL TABLE tracks_fts USING fts5(title, artist, album, album_artist, genre, tokenize = 'unicode61 remove_diacritics 2');
+     INSERT INTO tracks_fts (rowid, title, artist, album, album_artist, genre)
+         SELECT id, title, artist, album, '', '' FROM tracks;",
+];
 
 #[derive(Clone, Debug, Default)]
 pub struct NewTrack {
@@ -69,6 +89,74 @@ pub struct NewTrack {
     pub duration_s: f64,
     pub sample_rate: u32,
     pub channels: u32,
+    /// Who the album is by, where that differs from the song's artist (a compilation).
+    pub album_artist: String,
+    /// Place on the album and which disc, 0 if not known.
+    pub track_no: u32,
+    pub disc_no: u32,
+    /// 0 if not known.
+    pub year: u32,
+    pub genre: String,
+    /// File name of the cover in the covers folder (`covers::store_cover`), or empty.
+    pub cover: String,
+}
+
+/// The order tracks are listed in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TrackOrder {
+    Title,
+    /// By artist (the album's, where it has one), then album, disc and track number.
+    #[default]
+    Artist,
+    /// By album, then disc and track number.
+    Album,
+    /// What was added last comes first.
+    Added,
+}
+
+impl TrackOrder {
+    pub const ALL: [TrackOrder; 4] = [
+        TrackOrder::Title,
+        TrackOrder::Artist,
+        TrackOrder::Album,
+        TrackOrder::Added,
+    ];
+
+    /// The name in the settings file.
+    pub fn key(self) -> &'static str {
+        match self {
+            TrackOrder::Title => "title",
+            TrackOrder::Artist => "artist",
+            TrackOrder::Album => "album",
+            TrackOrder::Added => "added",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|order| order.key() == key)
+            .unwrap_or_default()
+    }
+
+    // What has no artist or no album comes last, not first.
+    fn sql(self) -> &'static str {
+        match self {
+            TrackOrder::Title => "t.title COLLATE NOCASE, t.artist COLLATE NOCASE",
+            TrackOrder::Artist => {
+                "coalesce(nullif(t.album_artist, ''), t.artist) = '',
+                 coalesce(nullif(t.album_artist, ''), t.artist) COLLATE NOCASE,
+                 t.album = '', t.album COLLATE NOCASE, t.disc_no, t.track_no,
+                 t.title COLLATE NOCASE"
+            }
+            TrackOrder::Album => {
+                "t.album = '', t.album COLLATE NOCASE,
+                 coalesce(nullif(t.album_artist, ''), t.artist) COLLATE NOCASE,
+                 t.disc_no, t.track_no, t.title COLLATE NOCASE"
+            }
+            TrackOrder::Added => "t.added_at DESC, t.id DESC",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -82,6 +170,26 @@ pub struct Track {
     pub missing: bool,
     /// True if a finished separation exists.
     pub separated: bool,
+    pub album_artist: String,
+    /// Place on the album and which disc, 0 if not known.
+    pub track_no: u32,
+    pub disc_no: u32,
+    /// 0 if not known.
+    pub year: u32,
+    pub genre: String,
+    /// The cover as a small picture file, if the song has one.
+    pub cover: Option<PathBuf>,
+}
+
+impl Track {
+    /// Who the album is by: its album artist, else the song's artist.
+    pub fn album_artist_or_artist(&self) -> &str {
+        if self.album_artist.is_empty() {
+            &self.artist
+        } else {
+            &self.album_artist
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -216,9 +324,12 @@ pub struct Store {
     songs: Mutex<Songs>,
     /// Bumped when the song folders were found changed by something other than this store.
     songs_generation: AtomicU64,
+    /// Where the covers are kept (`covers.rs`).
+    covers_dir: PathBuf,
 }
 
-const TRACK_COLUMNS: &str = "t.id, t.path, t.title, t.artist, t.album, t.duration_s, t.missing";
+const TRACK_COLUMNS: &str = "t.id, t.path, t.title, t.artist, t.album, t.duration_s, t.missing, \
+     t.album_artist, t.track_no, t.disc_no, t.year, t.genre, t.cover";
 
 /// A track as the database has it; whether it has stems is for the song folders to say.
 fn track_from_row(row: &rusqlite::Row) -> rusqlite::Result<Track> {
@@ -231,6 +342,15 @@ fn track_from_row(row: &rusqlite::Row) -> rusqlite::Result<Track> {
         duration_s: row.get(5)?,
         missing: row.get(6)?,
         separated: false,
+        album_artist: row.get(7)?,
+        track_no: row.get(8)?,
+        disc_no: row.get(9)?,
+        year: row.get(10)?,
+        genre: row.get(11)?,
+        // The file's name; `Store::finish` makes it a path.
+        cover: Some(row.get::<_, String>(12)?)
+            .filter(|name| !name.is_empty())
+            .map(PathBuf::from),
     })
 }
 
@@ -257,7 +377,11 @@ impl Store {
             }
             conn = open()?;
         }
-        Self::init(conn, Songs::new(stems_dir.to_path_buf(), false))
+        let covers = path
+            .parent()
+            .map(|dir| dir.join("covers"))
+            .unwrap_or_else(|| PathBuf::from("covers"));
+        Self::init(conn, Songs::new(stems_dir.to_path_buf(), false), covers)
     }
 
     fn version(conn: &Connection) -> Result<i64> {
@@ -267,10 +391,16 @@ impl Store {
     /// A library that is gone when the store is dropped: the database in memory, the song
     /// folders in a temporary folder.
     pub fn open_in_memory() -> Result<Self> {
-        Self::init(Connection::open_in_memory()?, Songs::temporary())
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let covers = std::env::temp_dir().join(format!(
+            "stemsep-covers-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        Self::init(Connection::open_in_memory()?, Songs::temporary(), covers)
     }
 
-    fn init(mut conn: Connection, songs: Songs) -> Result<Self> {
+    fn init(mut conn: Connection, songs: Songs, covers_dir: PathBuf) -> Result<Self> {
         conn.pragma_update(None, "journal_mode", "WAL").ok();
         conn.pragma_update(None, "foreign_keys", true)?;
         let version = Self::version(&conn)?;
@@ -296,6 +426,7 @@ impl Store {
             conn: Mutex::new(conn),
             songs: Mutex::new(songs),
             songs_generation: AtomicU64::new(0),
+            covers_dir,
         };
         store.rescan_songs();
         Ok(store)
@@ -309,18 +440,24 @@ impl Store {
         let tx = conn.transaction()?;
         let path = t.path.to_string_lossy();
         let id: i64 = tx.query_row(
-            "INSERT INTO tracks (path, file_size, mtime, title, artist, album, duration_s, sample_rate, channels)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO tracks (path, file_size, mtime, title, artist, album, duration_s, sample_rate, channels,
+                 album_artist, track_no, disc_no, year, genre, cover)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(path) DO UPDATE SET file_size = ?2, mtime = ?3, title = ?4, artist = ?5, album = ?6,
-                 duration_s = ?7, sample_rate = ?8, channels = ?9, missing = 0
+                 duration_s = ?7, sample_rate = ?8, channels = ?9, album_artist = ?10, track_no = ?11,
+                 disc_no = ?12, year = ?13, genre = ?14, cover = ?15, missing = 0
              RETURNING id",
-            params![path, t.file_size as i64, t.mtime, t.title, t.artist, t.album, t.duration_s, t.sample_rate, t.channels],
+            params![
+                path, t.file_size as i64, t.mtime, t.title, t.artist, t.album, t.duration_s, t.sample_rate,
+                t.channels, t.album_artist, t.track_no, t.disc_no, t.year, t.genre, t.cover
+            ],
             |r| r.get(0),
         )?;
         tx.execute("DELETE FROM tracks_fts WHERE rowid = ?1", [id])?;
         tx.execute(
-            "INSERT INTO tracks_fts (rowid, title, artist, album) VALUES (?1, ?2, ?3, ?4)",
-            params![id, t.title, t.artist, t.album],
+            "INSERT INTO tracks_fts (rowid, title, artist, album, album_artist, genre)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, t.title, t.artist, t.album, t.album_artist, t.genre],
         )?;
         tx.commit()?;
         Ok(id)
@@ -341,9 +478,34 @@ impl Store {
     pub fn track(&self, id: i64) -> Result<Option<Track>> {
         let mut track = self.track_row(id)?;
         if let Some(t) = &mut track {
-            t.separated = self.songs.lock().has_stems(&t.path);
+            self.finish(t, &self.songs.lock());
         }
         Ok(track)
+    }
+
+    /// Adds to a track from the database what the database does not hold.
+    fn finish(&self, track: &mut Track, songs: &Songs) {
+        track.separated = songs.has_stems(&track.path);
+        track.cover = track.cover.take().map(|name| self.covers_dir.join(name));
+    }
+
+    /// Where the covers are kept.
+    pub fn covers_dir(&self) -> &Path {
+        &self.covers_dir
+    }
+
+    /// Deletes the covers no track uses any more. Returns how many.
+    pub fn prune_covers(&self) -> Result<usize> {
+        let used: std::collections::HashSet<String> = {
+            let conn = self.conn.lock();
+            let mut stmt = conn.prepare(
+                // A file that comes back is read again, and its cover with it.
+                "SELECT DISTINCT cover FROM tracks WHERE cover != '' AND missing = 0",
+            )?;
+            stmt.query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        Ok(crate::covers::prune(&self.covers_dir, &used))
     }
 
     /// The track as the database has it, without looking at its folder.
@@ -372,18 +534,23 @@ impl Store {
             })? as u64)
     }
 
-    /// Lists tracks matching `query` (prefix match on every word over title, artist and album);
-    /// an empty query lists everything.
+    /// Lists tracks matching `query` (prefix match on every word over title, artist, album,
+    /// album artist and genre); an empty query lists everything.
     pub fn search_tracks(&self, query: &str) -> Result<Vec<Track>> {
-        let mut rows = self.search_rows(query)?;
+        self.search_tracks_by(query, TrackOrder::default())
+    }
+
+    /// `search_tracks` in a chosen order.
+    pub fn search_tracks_by(&self, query: &str, order: TrackOrder) -> Result<Vec<Track>> {
+        let mut rows = self.search_rows(query, order)?;
         let songs = self.songs.lock();
         for t in &mut rows {
-            t.separated = songs.has_stems(&t.path);
+            self.finish(t, &songs);
         }
         Ok(rows)
     }
 
-    fn search_rows(&self, query: &str) -> Result<Vec<Track>> {
+    fn search_rows(&self, query: &str, order: TrackOrder) -> Result<Vec<Track>> {
         let conn = self.conn.lock();
         let terms: Vec<String> = query
             .split_whitespace()
@@ -395,8 +562,7 @@ impl Store {
             .filter(|w| !w.is_empty())
             .map(|w| format!("\"{w}\"*"))
             .collect();
-        let order =
-            "ORDER BY t.artist COLLATE NOCASE, t.album COLLATE NOCASE, t.title COLLATE NOCASE";
+        let order = format!("ORDER BY {}", order.sql());
         let rows = if terms.is_empty() {
             let mut stmt = conn.prepare(&format!(
                 "SELECT {TRACK_COLUMNS} FROM tracks t WHERE t.missing = 0 {order}"
@@ -1272,6 +1438,104 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(version, VERSION);
+    }
+
+    #[test]
+    fn a_database_of_version_4_gets_the_new_columns_and_is_read_again() {
+        let dir = std::env::temp_dir().join(format!("stemsep-v4-db-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("library.db");
+        {
+            // The layout of version 4, with a track in it.
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE tracks (
+                     id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE,
+                     file_size INTEGER NOT NULL DEFAULT 0, mtime INTEGER NOT NULL DEFAULT 0,
+                     content_hash TEXT, title TEXT NOT NULL DEFAULT '',
+                     artist TEXT NOT NULL DEFAULT '', album TEXT NOT NULL DEFAULT '',
+                     duration_s REAL NOT NULL DEFAULT 0, sample_rate INTEGER NOT NULL DEFAULT 0,
+                     channels INTEGER NOT NULL DEFAULT 0,
+                     added_at INTEGER NOT NULL DEFAULT (unixepoch()),
+                     missing INTEGER NOT NULL DEFAULT 0);
+                 CREATE VIRTUAL TABLE tracks_fts USING fts5(title, artist, album, tokenize = 'unicode61 remove_diacritics 2');
+                 INSERT INTO tracks (id, path, file_size, mtime, title, artist)
+                     VALUES (7, '/music/old.mp3', 10, 1234, 'Old Song', 'Someone');
+                 INSERT INTO tracks_fts (rowid, title, artist, album) VALUES (7, 'Old Song', 'Someone', '');
+                 PRAGMA user_version = 4;",
+            )
+            .unwrap();
+        }
+        let s = Store::open(&db, &dir.join("stems")).unwrap();
+        assert_eq!(Store::version(&s.conn.lock()).unwrap(), VERSION);
+        // The track is still there and found, with nothing in the new fields yet.
+        let found = s.search_tracks("old").unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            (found[0].id, found[0].year, found[0].cover.clone()),
+            (7, 0, None)
+        );
+        // Its size is kept and its time is not, so the next scan reads its tags again.
+        assert_eq!(
+            s.track_fingerprint(Path::new("/music/old.mp3")).unwrap(),
+            Some((10, 0))
+        );
+        drop(s);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn tracks_are_listed_in_the_order_asked_for() {
+        let s = Store::open_in_memory().unwrap();
+        let add = |path: &str, title: &str, artist: &str, album: &str, album_artist: &str, no| {
+            s.upsert_track(&NewTrack {
+                path: path.into(),
+                title: title.into(),
+                artist: artist.into(),
+                album: album.into(),
+                album_artist: album_artist.into(),
+                track_no: no,
+                genre: "Rock".into(),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        add("/m/1", "Zebra", "Beta", "Second", "", 2);
+        add("/m/2", "Apple", "Beta", "Second", "", 1);
+        add("/m/3", "Mango", "alpha", "First", "", 0);
+        add("/m/4", "Loose", "", "", "", 0);
+        // On a compilation the album's artist decides where the song is listed.
+        add("/m/5", "Guest", "Zed", "First", "Alpha", 3);
+        let titles = |order| -> Vec<String> {
+            s.search_tracks_by("", order)
+                .unwrap()
+                .into_iter()
+                .map(|t| t.title)
+                .collect()
+        };
+        assert_eq!(
+            titles(TrackOrder::Title),
+            ["Apple", "Guest", "Loose", "Mango", "Zebra"]
+        );
+        // Albums in track order; what has no artist or album comes last.
+        assert_eq!(
+            titles(TrackOrder::Artist),
+            ["Mango", "Guest", "Apple", "Zebra", "Loose"]
+        );
+        assert_eq!(
+            titles(TrackOrder::Album),
+            ["Mango", "Guest", "Apple", "Zebra", "Loose"]
+        );
+        assert_eq!(
+            titles(TrackOrder::Added),
+            ["Guest", "Loose", "Mango", "Apple", "Zebra"]
+        );
+        // Found by album artist and by genre too.
+        assert_eq!(s.search_tracks("alpha").unwrap().len(), 2);
+        assert_eq!(s.search_tracks("rock").unwrap().len(), 5);
+        assert_eq!(TrackOrder::from_key("album"), TrackOrder::Album);
+        assert_eq!(TrackOrder::from_key("nonsense"), TrackOrder::Artist);
     }
 
     #[test]

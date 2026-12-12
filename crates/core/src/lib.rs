@@ -1,5 +1,6 @@
 //! Data model, persistence and background-job plumbing. No UI dependencies.
 
+pub mod covers;
 pub mod jobs;
 pub mod scanner;
 pub mod settings;

@@ -5,9 +5,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use lofty::file::{AudioFile, TaggedFileExt};
-use lofty::tag::Accessor;
+use lofty::picture::PictureType;
+use lofty::tag::{Accessor, ItemKey};
 use walkdir::WalkDir;
 
+use crate::covers;
 use crate::jobs::JobHandle;
 use crate::store::{NewTrack, Store};
 
@@ -47,7 +49,7 @@ pub fn find_audio_files(folder: &Path, mut on_found: impl FnMut(usize)) -> Vec<P
     files
 }
 
-fn read_track(path: &Path) -> Result<NewTrack> {
+fn read_track(path: &Path, covers_dir: &Path) -> Result<NewTrack> {
     let md = std::fs::metadata(path)?;
     let mtime = md
         .modified()
@@ -67,7 +69,34 @@ fn read_track(path: &Path) -> Result<NewTrack> {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
     }
+    // The cover: the front cover inside the file, else any picture in it, else the
+    // album's picture lying next to the file.
+    let embedded = tag.and_then(|t| {
+        let pictures = t.pictures();
+        pictures
+            .iter()
+            .find(|p| p.pic_type() == PictureType::CoverFront)
+            .or(pictures.first())
+    });
+    let cover = match embedded {
+        Some(picture) => covers::store_cover(covers_dir, picture.data()),
+        None => covers::folder_cover(path)
+            .and_then(|file| std::fs::read(file).ok())
+            .and_then(|picture| covers::store_cover(covers_dir, &picture)),
+    };
     Ok(NewTrack {
+        album_artist: tag
+            .and_then(|t| t.get_string(ItemKey::AlbumArtist))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default(),
+        track_no: tag.and_then(|t| t.track()).unwrap_or(0),
+        disc_no: tag.and_then(|t| t.disk()).unwrap_or(0),
+        year: tag
+            .and_then(|t| t.date())
+            .map(|d| d.year as u32)
+            .unwrap_or(0),
+        genre: text(tag.and_then(|t| t.genre())),
+        cover: cover.unwrap_or_default(),
         path: path.to_path_buf(),
         file_size: md.len(),
         mtime,
@@ -132,7 +161,7 @@ pub fn scan(store: &Store, folders: &[PathBuf], job: &JobHandle) -> Result<ScanR
                 seen.insert(path);
             } else {
                 let known = store.track_fingerprint(&path)?.is_some();
-                match read_track(&path).and_then(|t| store.upsert_track(&t)) {
+                match read_track(&path, store.covers_dir()).and_then(|t| store.upsert_track(&t)) {
                     Ok(_) => {
                         report.added_or_updated += 1;
                         if !known {
@@ -151,6 +180,7 @@ pub fn scan(store: &Store, folders: &[PathBuf], job: &JobHandle) -> Result<ScanR
     job.set_message("Checking the song folders");
     report.moved = store.reattach_moved(&fresh)?;
     store.fingerprint_songs()?;
+    store.prune_covers()?;
     job.set_message(format!(
         "{} songs in library",
         report.found - report.skipped.len()
@@ -190,6 +220,68 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn png(shade: u8) -> Vec<u8> {
+        let image = image::RgbImage::from_pixel(300, 300, image::Rgb([shade, 20, 20]));
+        let mut out = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
+    }
+
+    #[test]
+    fn tags_and_covers_are_read() {
+        use lofty::config::WriteOptions;
+        use lofty::picture::{MimeType, Picture};
+        use lofty::tag::{Tag, TagExt, TagType};
+
+        let music = library("tags");
+        // A file with everything in its tags, the cover included.
+        let tagged = music.join("album/02 tagged.wav");
+        write_wav(&tagged, 1);
+        let mut tag = Tag::new(TagType::Id3v2);
+        tag.set_title("Second Song".into());
+        tag.set_artist("The Band".into());
+        tag.set_album("The Album".into());
+        tag.set_genre("Folk".into());
+        tag.set_track(2);
+        tag.set_disk(1);
+        tag.insert_text(ItemKey::AlbumArtist, "Various".into());
+        tag.insert_text(ItemKey::RecordingDate, "1994-05-01".into());
+        tag.push_picture(
+            Picture::unchecked(png(200))
+                .pic_type(PictureType::CoverFront)
+                .mime_type(MimeType::Png)
+                .build(),
+        );
+        tag.save_to_path(&tagged, WriteOptions::default()).unwrap();
+        // A file without tags in a folder with a cover picture, and one with neither.
+        write_wav(&music.join("other/plain.wav"), 2);
+        std::fs::write(music.join("other/cover.png"), png(90)).unwrap();
+        write_wav(&music.join("bare.wav"), 3);
+
+        let store = Store::open_in_memory().unwrap();
+        scan(&store, std::slice::from_ref(&music), &JobHandle::detached()).unwrap();
+        let t = &store.search_tracks("second").unwrap()[0];
+        assert_eq!(
+            (t.artist.as_str(), t.album.as_str(), t.album_artist.as_str()),
+            ("The Band", "The Album", "Various")
+        );
+        assert_eq!((t.track_no, t.disc_no, t.year), (2, 1, 1994));
+        assert_eq!(t.genre, "Folk");
+        let embedded = t.cover.clone().expect("the cover inside the file");
+        assert!(embedded.is_file());
+        let plain = &store.search_tracks("plain").unwrap()[0];
+        let beside = plain.cover.clone().expect("the cover next to the file");
+        assert!(beside.is_file() && beside != embedded);
+        assert_eq!(store.search_tracks("bare").unwrap()[0].cover, None);
+
+        // A cover nothing uses any more goes with the next scan.
+        std::fs::remove_dir_all(music.join("other")).unwrap();
+        scan(&store, std::slice::from_ref(&music), &JobHandle::detached()).unwrap();
+        assert!(embedded.is_file() && !beside.is_file());
+        std::fs::remove_dir_all(store.covers_dir()).ok();
+        std::fs::remove_dir_all(music).ok();
     }
 
     fn id_of(store: &Store, title: &str) -> i64 {

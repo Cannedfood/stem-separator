@@ -103,6 +103,12 @@ mod tests {
             duration_s: 1.0,
             missing: false,
             separated: false,
+            album_artist: String::new(),
+            track_no: 0,
+            disc_no: 0,
+            year: 0,
+            genre: String::new(),
+            cover: None,
         }
     }
 
