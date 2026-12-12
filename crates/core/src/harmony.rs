@@ -98,7 +98,7 @@ fn spell(pitch_class: i32, key_fifths: i32) -> String {
 }
 
 /// A note name at the start of `text` (`C`, `F#`, `Bb`, `E♭`): its pitch class and the rest.
-fn parse_note(text: &str) -> Option<(i32, &str)> {
+pub(crate) fn parse_note(text: &str) -> Option<(i32, &str)> {
     let mut chars = text.chars();
     let mut pitch: i32 = match chars.next()? {
         'C' => 0,
@@ -125,7 +125,7 @@ fn parse_note(text: &str) -> Option<(i32, &str)> {
 
 /// Whether what follows a root can be the quality of a chord, so that `Coda` and `Bridge`
 /// are not taken for chords.
-fn is_quality(text: &str) -> bool {
+pub(crate) fn is_quality(text: &str) -> bool {
     const WORDS: [&str; 8] = ["maj", "min", "dim", "aug", "sus", "add", "m", "M"];
     match text.chars().next() {
         None => true,

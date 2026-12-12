@@ -22,6 +22,8 @@ be wrong, what is not built, and which decisions could have gone another way.
 | Playback, metronome | `crates/audio/src/engine.rs`; speed and pitch: `stretch.rs` next to it; streaming the stems from disk: `cache.rs` and `loader.rs` |
 | Disk usage, removing stems, models | `crates/app/src/storage_view.rs`; moved files: `reattach_moved` in `crates/core/src/store/songs.rs` |
 | Tempo map and grid | `crates/core/src/tempo.rs` |
+| Chords and keys at another pitch | `crates/core/src/harmony.rs` |
+| Reading the chords against the key: Roman numerals, progressions known by name, cadences, chords from outside the key, key changes described, the scale of the sung melody | `crates/core/src/theory.rs`; shown by `render_chords_lane` and the Harmony part of `stems_dialog_body` in `crates/app/src/daw.rs` |
 | Actions and their shortcuts (keys and MIDI), how a keystroke finds its action | `crates/app/src/actions.rs`; MIDI input: `midi.rs`; the search: `search_bar.rs`; the page: `shortcuts_view.rs` |
 | Performance instrumentation, profiling with Tracy | `crates/core/src/profiler.rs` |
 | Running the app for a check, development variables | `.claude/skills/run-headless/SKILL.md` |
@@ -62,6 +64,17 @@ or by operating the app in the headless session.
   and pitch after opening another song and after a restart. Not tried: a song with key
   changes, a song without a detected key, chords with a bass note or typed by hand in
   another spelling.
+* **Reading of the chords** (Roman numerals, named progressions, cadences, borrowed chords,
+  scale of the melody): the recognition is covered by unit tests on chord lists whose
+  answer is known. In the app it was seen on the demo song only (D minor, a loop of four
+  triads): the numerals and the row of named progressions on the chords lane, the tooltip
+  of a chord, the Harmony part of the analysis dialog, the names two semitones up, and a
+  chord renamed by hand (it became a borrowed chord and ended the loop). Never run on a
+  real song, so how often detected chords and keys give a wrong or an empty reading is not
+  known. Not seen in the app: a twelve-bar blues, a circle of fifths, a secondary dominant,
+  a song with key changes, with a guessed key or without one, without sections or without
+  sung notes, and
+  the row of progressions while a chord is dragged.
 * **Storage dialog**: a download that fails, a library of thousands of song folders.
 * **Markers**: creating a section by dragging on the lane, editing the BPM, Shift to switch
   the snap off while dragging (Shift with a click that sets the playhead was tried).
@@ -104,6 +117,37 @@ or by operating the app in the headless session.
   peak, shown in dBFS instead of dBTP, until it is analysed again.
 - Songs under 30 s are zero-padded for the beat model, which the reference implementation
   does not do.
+
+**Reading of the chords** (`theory.rs`)
+
+- Everything is counted from the detected key. A key that is wrong, or the relative key of
+  the right one, gives numerals that are consistent but not what a musician would write;
+  only the key says that it is a guess (in the dialog, a guessed key is said to make the
+  whole reading one), the single numerals, progressions and cadences do not.
+- Detected chords are triads, so a dominant seventh, the `V7/IV` of a blues or a `ii7–V7–Imaj7`
+  are only read as such where the chords were typed by hand.
+- A named progression is found only if its chords come exactly in its order: a passing
+  chord, a chord detected wrongly or one swapped for another (`I–V–vi–iii`) hides it. Known
+  are I–V–vi–IV, I–vi–IV–V, Pachelbel's Canon, the Andalusian cadence, ii–V–I, the circle
+  of fifths and the twelve-bar blues, no others.
+- The twelve-bar blues needs one chord per bar of the tempo map in one of the usual
+  orders; a wrong bar grid, a blues of 8 or 16 bars or one with other substitutions is
+  not found.
+- A loop of four chords is named for the major key it is known in, also in a minor song
+  ("I–V–vi–IV in F major" over a song in D minor), which reads as if the key were another.
+- Cadences are looked for at the ends of sections only, since phrases are not known, and
+  detected sections are guesses themselves. bVII–I is called a "subtonic cadence", which
+  not every textbook has.
+- A chord from outside the key is called borrowed whenever the parallel key has it; a
+  major chord is called a secondary dominant only when the chord a fifth below follows
+  it. Diminished chords that lead to a chord, tritone substitutes and augmented sixths are
+  just "outside the key".
+- The scale of the melody is counted from the tonic of the key, not from where the melody
+  rests, and from the detected vocal notes, which are cut up and sometimes an octave or a
+  semitone off. Only the vocals are looked at.
+- The names of the row under the chords are cut off when the stretch is narrow, and the
+  full text is only in a tooltip, which the keyboard cannot reach.
+- Numerals are written with `b` and `#` instead of ♭ and ♯, as the chord names are.
 
 **Notes**
 
@@ -175,12 +219,15 @@ Roughly by value; the first group is what the app feels incomplete without.
       signature from the detected key, note values quantised to the tempo map) as further
       entries of the track's view group next to Notes and Wave. Export as MusicXML, so
       notation programs can open it (open formats).
-    * **Common chord progressions and musical concepts.** From the chords and the key:
-      Roman-numeral analysis per section, naming progressions that are known by name
-      (I–V–vi–IV, ii–V–I, 12-bar blues, Andalusian cadence, circle of fifths), cadences,
-      borrowed chords and modulations, the scale or mode a melody uses. Shown on the chords
-      lane and as a summary in the analysis dialog. Needs sevenths and other chord types
-      first; triads alone hide most of what makes a progression recognisable.
+    * **Chord progressions and musical concepts, remaining.** Built on 2026-12-12: see
+      `crates/core/src/theory.rs`. Left: chords with sevenths and other types from the
+      detection (triads alone hide most of what makes a jazz or blues progression
+      recognisable; it needs a chord model or more templates, and a way to say how sure a
+      chord is); more named progressions and ones that match with a chord missing or
+      swapped; phrases, so that cadences inside a section are found; the mode of a song
+      whose chords say more than its key (a minor song with a major IV throughout is
+      Dorian); marking a single numeral or progression as unsure; the numerals in exported
+      files.
     * Editing notes, lyrics and key markers by hand; a manual edit survives a new run.
     * Better drum hits, word times and the rest of "Candidates for further analysis" below.
 12. **GPU, remaining**:
@@ -218,7 +265,7 @@ Looked at on 2026-12-06 and not built:
 | Better word times | an alignment model (WhisperX style), or word times from Whisper's attention | | Needs an export of the decoder that also returns its attention; the published ONNX files do not. |
 | Piano notes | Transkun (MIT), MT3 (Apache-2.0) | | No ONNX export confirmed; Basic Pitch covers the piano stem for now. |
 | Section names from a model | none worth it | | `all-in-one` (MIT) needs madmom (non-commercial models); SongFormer pulls in two large foundation models with unclear weight licences. Repeated lyrics would be a cheap, strong hint for the chorus. |
-| Chord progressions and musical concepts | no model | | See "Not built". |
+| Chords with sevenths | not researched | | What the reading of the chords (`theory.rs`, built without a model) lacks most; see "Not built". |
 
 Not researched: lead/backing vocal separation. Left out on purpose: tags/similarity (CLAP;
 helps browsing, not working on a song) and song identification (Chromaprint with an online

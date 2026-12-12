@@ -9,6 +9,7 @@ pub mod settings;
 pub mod stem_layout;
 pub mod store;
 pub mod tempo;
+pub mod theory;
 
 pub use settings::Settings;
 pub use store::Store;

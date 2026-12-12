@@ -1,7 +1,8 @@
 //! DAW-style view of one song: transport, rulers (bars, tempo/signature, sections) and one
 //! track per stem.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -29,7 +30,7 @@ use stem_core::store::{
     Word,
 };
 use stem_core::tempo::{GridKind, GridLevel, GridLine, Position, TempoMap};
-use stem_core::{harmony, settings};
+use stem_core::{harmony, settings, theory};
 use stem_separation::models::CATALOG;
 
 use crate::actions::{ActionId, Step, tip};
@@ -117,6 +118,11 @@ const RULER_H: f32 = 26.0;
 const TEMPO_H: f32 = 24.0;
 const SECTION_H: f32 = 28.0;
 const CHORD_H: f32 = 24.0;
+/// Height of the row under the chords that names the progressions known by a name; only
+/// there in a song that has one.
+const PROGRESSION_H: f32 = 18.0;
+/// Chords narrower than this are drawn without their Roman numeral.
+const MIN_NUMERAL_PX: f32 = 52.0;
 const LYRICS_H: f32 = 24.0;
 /// Height of the lane that offers to transcribe the lyrics: room for a button.
 const LYRICS_PROMPT_H: f32 = 34.0;
@@ -604,6 +610,9 @@ pub struct DawView {
     chords: Vec<Chord>,
     /// Stretches in different keys; empty if the song stays in one.
     key_changes: Vec<KeyChange>,
+    /// What the chords say when read against the key (`harmony_reading`), with a
+    /// fingerprint of everything it was read from: it is read again only when that changed.
+    reading: RefCell<Option<(u64, Rc<theory::Reading>)>>,
     lyrics: Rc<Vec<Word>>,
     /// `(language, model)` of the stored lyrics.
     lyrics_info: Option<(String, String)>,
@@ -759,6 +768,7 @@ impl DawView {
             analysis: None,
             chords: Vec::new(),
             key_changes: Vec::new(),
+            reading: RefCell::new(None),
             lyrics: Rc::new(Vec::new()),
             lyrics_info: None,
             checks: Vec::new(),
@@ -1195,6 +1205,102 @@ impl DawView {
     fn parsed_key_at(&self, time_s: f64) -> Option<harmony::Key> {
         let (key, _) = self.recorded_key_at(time_s)?;
         harmony::Key::parse(key)
+    }
+
+    /// Roman numerals, named progressions, cadences and the rest of what the chords say
+    /// when read against the key (`stem_core::theory`), with names as they sound at the
+    /// pitch the song is played at. Kept until the chords, the key, the sections, the bars,
+    /// the sung notes or the pitch change, so drawing a frame only compares a fingerprint.
+    #[profiling::function]
+    fn harmony_reading(&self) -> Rc<theory::Reading> {
+        let song_key = self
+            .analysis
+            .as_ref()
+            .map(|a| a.key.as_str())
+            .filter(|key| !key.is_empty());
+        let melody = self.stems.iter().find(|s| s.name == "vocals");
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for c in &self.chords {
+            (c.start_s.to_bits(), c.end_s.to_bits(), &c.label).hash(&mut hasher);
+        }
+        for s in &self.sections {
+            (s.start_s.to_bits(), s.end_s.to_bits(), &s.name).hash(&mut hasher);
+        }
+        for k in &self.key_changes {
+            (k.start_s.to_bits(), &k.key).hash(&mut hasher);
+        }
+        (song_key, self.pitch_semitones).hash(&mut hasher);
+        self.tempo.first_downbeat_s().to_bits().hash(&mut hasher);
+        for e in self.tempo.tempos() {
+            (e.bar, e.bpm.to_bits()).hash(&mut hasher);
+        }
+        for e in self.tempo.signatures() {
+            (e.bar, e.numerator, e.denominator).hash(&mut hasher);
+        }
+        // The notes of a stem are replaced as a whole, never changed in place.
+        melody
+            .map(|s| (Rc::as_ptr(&s.notes), s.notes.len()))
+            .hash(&mut hasher);
+        let fingerprint = hasher.finish();
+        if let Some((known, reading)) = &*self.reading.borrow()
+            && *known == fingerprint
+        {
+            return reading.clone();
+        }
+
+        // Where the bars start, up to the end of the last chord.
+        let end_s = self.chords.iter().map(|c| c.end_s).fold(0.0, f64::max);
+        let mut bars = Vec::new();
+        for bar in 0..4000 {
+            let t = self.tempo.time_of_bar(bar as f64);
+            bars.push(t);
+            if t >= end_s {
+                break;
+            }
+        }
+        let melody: Vec<theory::MelodyNote> = melody
+            .map(|s| {
+                s.notes
+                    .iter()
+                    .map(|n| theory::MelodyNote {
+                        start_s: n.start_s,
+                        end_s: n.end_s,
+                        pitch: n.pitch,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let reading = Rc::new(theory::read(&theory::Input {
+            chords: &self.chords,
+            keys: &theory::Keys::new(song_key, &self.key_changes),
+            sections: &self.sections,
+            bars: &bars,
+            melody: &melody,
+            semitones: self.pitch_semitones,
+        }));
+        *self.reading.borrow_mut() = Some((fingerprint, reading.clone()));
+        reading
+    }
+
+    /// What the tooltip of a chord says: its Roman numeral and the key it is counted in,
+    /// what it is if it is not a chord of that key, and the named progressions it is part of.
+    fn chord_tooltip(&self, index: usize, reading: &theory::Reading) -> Option<String> {
+        let chord = self.chords.get(index)?;
+        let read = reading.chords.get(index)?;
+        let mut parts = Vec::new();
+        if !read.numeral.is_empty()
+            && let Some(key) = self.key_at(chord.start_s)
+        {
+            let mut text = format!("{} in {key}", read.numeral);
+            if !read.note.is_empty() {
+                text += &format!(", {}", read.note);
+            }
+            parts.push(text);
+        }
+        for p in reading.progressions_at(index) {
+            parts.push(format!("Part of {}: {}", p.label, p.detail));
+        }
+        (!parts.is_empty()).then(|| parts.join(". "))
     }
 
     fn save_stem_view(&self, i: usize) {
@@ -2328,6 +2434,44 @@ impl DawView {
             )
             .when(!has_stems, |d| d.child(div().text_xs().text_color(muted_fg).child("Separate the song first; the analysis works on its stems.")));
 
+        // ---- harmony ----
+        // Read from the chords and the key as they are now, edits by hand included.
+        let reading = self.harmony_reading();
+        let harmony_lines = reading.summary();
+        let key_is_guess = self
+            .analysis
+            .as_ref()
+            .is_some_and(|a| !a.key.is_empty() && a.key_confidence < 0.1)
+            && self.key_changes.is_empty();
+        let harmony = (!harmony_lines.is_empty()).then(|| {
+            div()
+                .v_flex()
+                .gap_2()
+                .child(div().text_sm().child("Harmony"))
+                .child(div().text_xs().text_color(muted_fg).child(format!(
+                    "What the chords say when they are counted from the key: a reading of what \
+                     was detected, not a fact. A wrong chord or key gives a wrong answer here, \
+                     and detected chords have no sevenths, which hides some of it; chords you \
+                     correct or name more exactly are read as you wrote them.{}",
+                    if key_is_guess {
+                        " The key of this song is a guess, and so is all that is counted from it."
+                    } else {
+                        ""
+                    }
+                )))
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_2()
+                        .children(harmony_lines.into_iter().map(|(heading, lines)| {
+                            div()
+                                .v_flex()
+                                .child(div().text_xs().text_color(muted_fg).child(heading))
+                                .children(lines.into_iter().map(|line| div().text_sm().child(line)))
+                        })),
+                )
+        });
+
         // ---- notes ----
         let mut note_counts: Vec<String> = Vec::new();
         for stem in &self.stems {
@@ -2505,6 +2649,7 @@ impl DawView {
                     .child(stem_format),
             )
             .child(analysis)
+            .children(harmony)
             .child(notes)
             .child(lyrics)
             .children(checks)
@@ -4261,10 +4406,61 @@ impl DawView {
         let theme = cx.theme();
         let (border, fg, muted_fg) = (theme.border, theme.foreground, theme.muted_foreground);
         let width = self.lane_width();
+        let reading = self.harmony_reading();
+        // A row under the chords for the progressions that are known by a name.
+        let lane_h = if reading.progressions.is_empty() {
+            CHORD_H
+        } else {
+            CHORD_H + PROGRESSION_H
+        };
+        let progressions: Vec<AnyElement> = reading
+            .progressions
+            .iter()
+            .enumerate()
+            .filter_map(|(n, p)| {
+                let (x0, x1) = (paint.x(p.start_s), paint.x(p.end_s));
+                if x1 < 0.0 || x0 > width || x1 - x0 < 4.0 {
+                    return None;
+                }
+                // The name stays in view while its chords are.
+                let left = x0.max(0.0);
+                let label = match p.times {
+                    1 => p.label.clone(),
+                    times => format!("{} ×{times}", p.label),
+                };
+                let detail = format!("{}: {}", p.label, p.detail);
+                Some(
+                    div()
+                        .id(("progression", n))
+                        .absolute()
+                        .left(px(left))
+                        .top(px(CHORD_H - 3.0))
+                        .w(px(x1 - left - 1.0))
+                        .h(px(PROGRESSION_H - 2.0))
+                        .overflow_hidden()
+                        .border_t_1()
+                        .border_r_1()
+                        .when(x0 >= 0.0, |d| d.border_l_1())
+                        .border_color(muted_fg.opacity(0.7))
+                        .px_1()
+                        .text_size(px(11.0))
+                        .line_height(px(PROGRESSION_H - 4.0))
+                        .text_color(muted_fg)
+                        .whitespace_nowrap()
+                        .child(label)
+                        .tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(detail.clone())
+                                .build(window, cx)
+                        })
+                        .into_any_element(),
+                )
+            })
+            .collect();
         let blocks: Vec<AnyElement> = self
             .chords
             .iter()
-            .filter_map(|c| {
+            .enumerate()
+            .filter_map(|(index, c)| {
                 let (x0, x1) = (paint.x(c.start_s), paint.x(c.end_s));
                 if x1 < 0.0 || x0 > width || x1 - x0 < 1.0 {
                     return None;
@@ -4280,7 +4476,7 @@ impl DawView {
                         div()
                             .absolute()
                             .left(px(x0))
-                            .bottom(px(4.0))
+                            .top(px(CHORD_H - 8.0))
                             .w(px(x1 - x0))
                             .h(px(4.0))
                             .bg(color.opacity(0.45))
@@ -4316,9 +4512,26 @@ impl DawView {
                             this.on_chord_mouse_down(id, e, window, cx)
                         }),
                     );
+                // The Roman numeral next to the name, where there is room for both.
+                let numeral = reading
+                    .chords
+                    .get(index)
+                    .map(|read| read.numeral.clone())
+                    .filter(|numeral| !numeral.is_empty() && x1 - x0 >= MIN_NUMERAL_PX);
+                let tooltip = self.chord_tooltip(index, &reading);
                 Some(
                     block
+                        .gap_1p5()
                         .child(label)
+                        .children(
+                            numeral.map(|numeral| div().text_color(fg.opacity(0.6)).child(numeral)),
+                        )
+                        .when_some(tooltip, |block, text| {
+                            block.tooltip(move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(text.clone())
+                                    .build(window, cx)
+                            })
+                        })
                         .children(block_handles(
                             &format!("chord-{id}"),
                             paint.x(c.start_s),
@@ -4339,7 +4552,7 @@ impl DawView {
             // The detected key sits with the chords it explains. In a song that changes key,
             // this is the key at the playhead; a "?" marks a guess.
             .child(
-                self.header_cell("Chords", CHORD_H, cx)
+                self.header_cell("Chords", lane_h, cx)
                     .id("chords-header")
                     .justify_between()
                     .gap_2()
@@ -4354,7 +4567,10 @@ impl DawView {
                         gpui_kit::component::tooltip::Tooltip::new(
                             "The detected key at the playhead; a question mark means it is a \
                              guess. With a pitch change, the key and the chords are named as \
-                             they sound. More of what was detected is in Analysis",
+                             they sound. The Roman numerals are counted from that key, and \
+                             progressions known by a name are named under the chords; both \
+                             are readings of the detected chords and key, not facts. More of \
+                             what was detected is in Analysis",
                         )
                         .build(window, cx)
                     }),
@@ -4364,7 +4580,7 @@ impl DawView {
                     .id("chords-lane")
                     .relative()
                     .flex_1()
-                    .h(px(CHORD_H))
+                    .h(px(lane_h))
                     .overflow_hidden()
                     .border_b_1()
                     .border_color(border)
@@ -4388,7 +4604,8 @@ impl DawView {
                         .absolute()
                         .size_full(),
                     )
-                    .children(blocks),
+                    .children(blocks)
+                    .children(progressions),
             )
     }
 
