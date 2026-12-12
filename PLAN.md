@@ -51,10 +51,12 @@ or by operating the app in the headless session.
   the accent on each bar of a count-in of several, the click's overtones, level and
   volume, length and frequency of a tone at other speeds and pitches); how it sounds on
   music, drums above all, is not judged, nor whether the click (a square wave since
-  2026-12-12) is heard over a dense mix at its default volume. The buttons and K,
-  Shift+K, comma, Shift+Up and Alt+Up were tried without playing; a count-in of three
-  bars was run with the click at its quietest and the stems muted (the song waited, then
-  played).
+  2026-12-12) is heard over a dense mix at its default volume of −6 dB (0 dB is the
+  loudest it goes, a peak of 0.8). The buttons and K, Shift+K, comma, Shift+Up and Alt+Up
+  were tried without playing; a count-in of three bars was run with the click at its
+  quietest and the stems muted (the song waited, then played). A settings file with the
+  metronome's volume in percent, as it was written on 2026-12-12 only, is read and comes
+  back in dB.
 * **Chords and key at another pitch**: tried on the demo song only (D minor, triads, no
   key change): the names at +2 and −1, renaming a chord while the pitch is changed, speed
   and pitch after opening another song and after a restart. Not tried: a song with key
@@ -92,27 +94,51 @@ or by operating the app in the headless session.
 
 ## Known limits
 
-Chords are triads only (a seventh is reported as its triad); section names are
-guesses and can be plainly wrong (a closing part named "Verse 3"); key detection is weak on
-modal songs (the confidence is stored and a low one is shown with a question mark); the peak
-is a sample peak, not a true peak; songs under 30 s are zero-padded for the beat model, which
-the reference implementation does not do. Notes: a voice that slides and wobbles is cut into
-more notes than were sung; Basic Pitch on the "other" stem reports many notes that are
-overtones; toms land with the kick or the snare, and a hi-hat on a snare hit is not
-reported. Key markers, notes and lyrics cannot be edited by hand yet, which the principle
-"honest about uncertainty" asks for. Lyrics: word times are an estimate from Whisper's timestamp probabilities and can
-be off by a few tenths of a second on sung words. Speed and pitch: the method (overlapping
-windows) softens drum attacks when slowed down, and is not made for more than the 50 to
-150 % and one octave offered; the stretched signal is some tens of milliseconds behind,
-so a change of a volume slider is heard that much later. A music file is recognised after
-a move only if its song has a folder (was separated or edited), since only those are
-fingerprinted; files changed by a tagger in between are not recognised.
-With a pitch change, chords are named for the key that sounds (sharps or flats as that key
-has them); the notes lane and the exported MIDI file stay at the recorded pitch, and a
-chord label that only looks like a chord ("Am I wrong") is moved too. The transport bar
-does not give way when the window is narrow: with the library shown, the metronome and the
-count-in on and a speed or pitch change, its last button is cut off at a width of 1400
-pixels.
+**Analysis**
+
+- Chords are triads only (a seventh is reported as its triad).
+- Section names are guesses and can be plainly wrong (a closing part named "Verse 3").
+- Key detection is weak on modal songs (the confidence is stored and a low one is shown
+  with a question mark).
+- A song whose levels were measured before the app measured true peaks keeps its sample
+  peak, shown in dBFS instead of dBTP, until it is analysed again.
+- Songs under 30 s are zero-padded for the beat model, which the reference implementation
+  does not do.
+
+**Notes**
+
+- A voice that slides and wobbles is cut into more notes than were sung.
+- Basic Pitch on the "other" stem reports many notes that are overtones.
+- Toms land with the kick or the snare, and a hi-hat on a snare hit is not reported.
+
+**Lyrics**
+
+- Word times are an estimate from Whisper's timestamp probabilities and can be off by a
+  few tenths of a second on sung words.
+
+**Editing**
+
+- Key markers, notes and lyrics cannot be edited by hand yet, which the principle "honest
+  about uncertainty" asks for.
+
+**Speed and pitch**
+
+- The method (overlapping windows) softens drum attacks when slowed down, and is not made
+  for more than the 50 to 150 % and one octave offered.
+- The stretched signal is some tens of milliseconds behind, so a change of a volume slider
+  is heard that much later.
+- With a pitch change, chords are named for the key that sounds (sharps or flats as that
+  key has them); the notes lane and the exported MIDI file stay at the recorded pitch. A
+  chord label that only looks like a chord ("Am I wrong") is moved too.
+- The transport bar does not give way when the window is narrow: with the library shown,
+  the metronome and the count-in on and a speed or pitch change, its last button is cut
+  off at a width of 1400 pixels.
+
+**Library**
+
+- A music file is recognised after a move only if its song has a folder (was separated or
+  edited), since only those are fingerprinted.
+- Files changed by a tagger in between are not recognised.
 
 ## Not built
 
@@ -164,9 +190,12 @@ Roughly by value; the first group is what the app feels incomplete without.
       device lost) — today that fails the job;
     * a benchmark hint in the wizard ("~40 s per song on this machine");
     * vendor providers (CUDA/TensorRT, MIGraphX) if WebGPU turns out too slow somewhere.
-13. **Packaging** — Linux package (AppImage or Flatpak) including the ONNX Runtime and Dawn
-    libraries; `libwebgpu_dawn.so` must ship next to the executable
-    (the build puts it in `target/`, binaries look in their own directory via rpath).
+13. **Packaging** — a Linux package that installs (AppImage or Flatpak). What there is: the
+    archive `tools/publish.mjs --bundle` publishes, and the Arch package
+    (`packaging/arch/PKGBUILD`). ONNX Runtime and Dawn are linked into the executable
+    (decision 31), so a package of the published build has no libraries to ship beside it.
+    Only a build with the ONNX Runtime the `ort` crate downloads, as the Arch package is,
+    has `libwebgpu_dawn.so` next to the executable (found via rpath).
 14. **Windows and macOS** — build and run there, signing/notarisation, auto-update.
     Prepared but untested: library search path for the GPU provider on macOS
     (`.cargo/config.toml`; Windows needs none), shortcuts use Cmd on macOS, the window is

@@ -240,7 +240,7 @@ pub struct LevelsFound {
     pub warnings: Vec<String>,
 }
 
-/// Measures loudness and peak of the song, finds where each stem plays, and checks the song
+/// Measures loudness and true peak of the song, finds where each stem plays, and checks the song
 /// and the stems for clipping, silence and bleed.
 #[profiling::function]
 pub fn levels(store: &Store, track_id: i64, job: &JobHandle) -> Result<LevelsFound> {
@@ -283,7 +283,7 @@ pub fn levels(store: &Store, track_id: i64, job: &JobHandle) -> Result<LevelsFou
     store.save_levels(
         track_id,
         loudness.integrated_lufs,
-        loudness.peak_db,
+        loudness.true_peak_db,
         &activity,
         &found,
     )?;

@@ -88,24 +88,40 @@ pub struct AudioSettings {
     pub output_device: String,
     /// The metronome clicks on the beats of the tempo map while a song plays.
     pub metronome: bool,
-    /// How loud the metronome is, in percent ([`METRONOME_VOLUME`]).
-    pub metronome_volume: u32,
+    /// How loud the metronome is, in dB ([`METRONOME_DB`]); 0 is the loudest it goes. Read
+    /// it with [`AudioSettings::click_db`]. `None` only while a file without it is read.
+    #[serde(default)]
+    pub metronome_db: Option<f64>,
+    /// What settings files held instead for a short while: a volume in percent, whose
+    /// square was the level. Read so that such a file keeps its volume; never written.
+    #[serde(default, rename = "metronome_volume", skip_serializing)]
+    pub metronome_percent: Option<u32>,
     /// Playback starts after a count-in of clicks.
     pub count_in: bool,
     /// How many bars are counted in ([`COUNT_IN_BARS`]).
     pub count_in_bars: u32,
 }
 
-/// The range of [`AudioSettings::metronome_volume`], and of
+/// The range of [`AudioSettings::metronome_db`] and its default, and the range of
 /// [`AudioSettings::count_in_bars`].
-pub const METRONOME_VOLUME: std::ops::RangeInclusive<u32> = 10..=100;
+pub const METRONOME_DB: std::ops::RangeInclusive<f64> = -36.0..=0.0;
+pub const DEFAULT_METRONOME_DB: f64 = -6.0;
 pub const COUNT_IN_BARS: std::ops::RangeInclusive<u32> = 1..=4;
 
 impl AudioSettings {
-    /// The volume of the metronome, within its range whatever the file says.
-    pub fn click_volume(&self) -> u32 {
-        self.metronome_volume
-            .clamp(*METRONOME_VOLUME.start(), *METRONOME_VOLUME.end())
+    /// The volume of the metronome in dB, within its range whatever the file says. A file
+    /// that holds a percent value instead gives the same loudness, to the nearest dB.
+    pub fn click_db(&self) -> f64 {
+        let from_percent = || {
+            let percent = self.metronome_percent?;
+            Some((40.0 * (percent as f64 / 100.0).log10()).round())
+        };
+        self.metronome_db
+            .or_else(from_percent)
+            // Not a number, or the logarithm of nothing.
+            .filter(|db| !db.is_nan())
+            .unwrap_or(DEFAULT_METRONOME_DB)
+            .clamp(*METRONOME_DB.start(), *METRONOME_DB.end())
     }
 
     /// The bars to count in, within their range whatever the file says.
@@ -151,7 +167,8 @@ impl Default for AudioSettings {
         Self {
             output_device: "default".into(),
             metronome: false,
-            metronome_volume: 70,
+            metronome_db: Some(DEFAULT_METRONOME_DB),
+            metronome_percent: None,
             count_in: false,
             count_in_bars: 1,
         }
@@ -173,7 +190,12 @@ impl Settings {
     pub fn load(path: &Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
             Ok(text) => {
-                toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+                let mut settings: Settings =
+                    toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+                // From here on the volume of the metronome is in dB, wherever it came from.
+                settings.audio.metronome_db = Some(settings.audio.click_db());
+                settings.audio.metronome_percent = None;
+                Ok(settings)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
@@ -246,19 +268,46 @@ mod tests {
         let partial = Settings::load(&path).unwrap();
         assert_eq!(partial.data_dir, PathBuf::from("/x"));
         assert_eq!(partial.separation.default_model, "htdemucs");
-        assert_eq!(partial.audio.metronome_volume, 70);
+        assert_eq!(partial.audio.metronome_db, Some(DEFAULT_METRONOME_DB));
         assert_eq!(partial.audio.count_in_bars, 1);
         // Numbers out of range in the file are brought into it.
-        std::fs::write(
-            &path,
-            "[audio]\nmetronome_volume = 400\ncount_in_bars = 0\n",
-        )
-        .unwrap();
+        std::fs::write(&path, "[audio]\nmetronome_db = 12.5\ncount_in_bars = 0\n").unwrap();
         let odd = Settings::load(&path).unwrap();
         assert_eq!(
-            (odd.audio.click_volume(), odd.audio.bars_counted_in()),
-            (100, 1)
+            (odd.audio.click_db(), odd.audio.bars_counted_in()),
+            (0.0, 1)
         );
+        std::fs::write(&path, "[audio]\nmetronome_db = -90\n").unwrap();
+        assert_eq!(Settings::load(&path).unwrap().audio.click_db(), -36.0);
+        std::fs::write(&path, "[audio]\nmetronome_db = nan\n").unwrap();
+        assert_eq!(Settings::load(&path).unwrap().audio.click_db(), -6.0);
+        // A file with the volume in percent, as it was for a short while, keeps its
+        // loudness (the level was the square of the percentage): 70 % is -6 dB, half is
+        // -12 dB. Nothing comes out silent or louder than full.
+        for (percent, db) in [
+            (70, -6.0),
+            (50, -12.0),
+            (100, 0.0),
+            (10, -36.0),
+            (0, -36.0),
+            (400, 0.0),
+        ] {
+            std::fs::write(&path, format!("[audio]\nmetronome_volume = {percent}\n")).unwrap();
+            let old = Settings::load(&path).unwrap();
+            assert_eq!(old.audio.click_db(), db, "{percent} %");
+            // Saved again, the file holds dB only.
+            old.save(&path).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains("metronome_db") && !text.contains("metronome_volume"));
+            assert_eq!(Settings::load(&path).unwrap().audio.click_db(), db);
+        }
+        // dB wins over a percent value left in the file.
+        std::fs::write(
+            &path,
+            "[audio]\nmetronome_volume = 100\nmetronome_db = -20.5\n",
+        )
+        .unwrap();
+        assert_eq!(Settings::load(&path).unwrap().audio.click_db(), -20.5);
         std::fs::write(&path, "data_dir = \"/x\"\n").unwrap();
         assert_eq!(
             partial.separation.models_base_url.as_deref(),

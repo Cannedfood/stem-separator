@@ -379,7 +379,7 @@ fn build() -> Vec<ActionInfo> {
         Main,
         &["alt-down"],
     )
-    .explain("By 10 percent.");
+    .explain("By 3 dB.");
     list.add(
         ClickLouder,
         "metronome-louder",
@@ -388,7 +388,7 @@ fn build() -> Vec<ActionInfo> {
         Main,
         &["alt-up"],
     )
-    .explain("By 10 percent.");
+    .explain("By 3 dB.");
     list.add(
         CountInShorter,
         "count-in-shorter",

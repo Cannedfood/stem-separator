@@ -42,8 +42,8 @@ const SPEED_RANGE: std::ops::RangeInclusive<i32> = 50..=150;
 const SPEED_STEP: i32 = 5;
 /// How far a song can be moved up or down, in semitones.
 const PITCH_RANGE: std::ops::RangeInclusive<i32> = -12..=12;
-/// The size of a step of the metronome's volume, in percent.
-const CLICK_VOLUME_STEP: i32 = 10;
+/// The size of a step of the metronome's volume, in dB.
+const CLICK_VOLUME_STEP_DB: f64 = 3.0;
 
 impl DawView {
     /// Does one of the song view's actions (see `actions.rs`); others are ignored.
@@ -2706,8 +2706,8 @@ impl DawView {
     }
 
     fn click_volume_typed(&mut self, text: &str, cx: &mut Context<Self>) {
-        if let Some(percent) = parse_whole(text, &["%", "percent"]) {
-            self.set_click_volume(percent, cx);
+        if let Some(db) = parse_gain(text) {
+            self.set_click_volume(db, cx);
         }
     }
 
@@ -2856,7 +2856,7 @@ impl DawView {
             pitch_text(self.pitch_semitones),
             format_time(pos),
             format!("{}.{}", musical.bar + 1, musical.beat.floor() as i64 + 1),
-            audio.click_volume().to_string(),
+            gain_text(audio.click_db()),
             audio.bars_counted_in().to_string(),
         ];
         for (i, (input, text)) in fields.iter().zip(texts).enumerate() {
@@ -2889,33 +2889,35 @@ impl DawView {
         cx.notify();
     }
 
-    /// The volume of the metronome in percent. Kept for all songs, like whether it is on.
+    /// The volume of the metronome in dB, 0 being the loudest. Kept for all songs, like
+    /// whether it is on.
     #[profiling::function]
-    fn set_click_volume(&mut self, percent: i32, cx: &mut Context<Self>) {
-        let range = settings::METRONOME_VOLUME;
-        let percent = percent.clamp(*range.start() as i32, *range.end() as i32) as u32;
+    fn set_click_volume(&mut self, db: f64, cx: &mut Context<Self>) {
+        let range = settings::METRONOME_DB;
+        // In tenths, as it is shown.
+        let db = (db.clamp(*range.start(), *range.end()) * 10.0).round() / 10.0;
         let changed = {
             let mut settings = self.backend.settings.borrow_mut();
-            std::mem::replace(&mut settings.audio.metronome_volume, percent) != percent
+            let before = settings.audio.click_db();
+            settings.audio.metronome_db = Some(db);
+            before != db
         };
         if changed {
             self.backend.save_settings();
-            self.backend
-                .transport
-                .set_click_volume(percent as f64 / 100.0);
+            self.backend.transport.set_click_gain_db(db);
         }
         cx.notify();
     }
 
     /// One step louder or quieter, to the next multiple of the step.
     fn step_click_volume(&mut self, steps: i32, cx: &mut Context<Self>) {
-        let now = self.backend.settings.borrow().audio.click_volume() as i32;
+        let now = self.backend.settings.borrow().audio.click_db() / CLICK_VOLUME_STEP_DB;
         let next = if steps > 0 {
-            now.div_euclid(CLICK_VOLUME_STEP) + 1
+            (now + 1e-6).floor() + 1.0
         } else {
-            (now + CLICK_VOLUME_STEP - 1).div_euclid(CLICK_VOLUME_STEP) - 1
+            (now - 1e-6).ceil() - 1.0
         };
-        self.set_click_volume(next * CLICK_VOLUME_STEP, cx);
+        self.set_click_volume(next * CLICK_VOLUME_STEP_DB, cx);
     }
 
     /// How many bars are counted in. Kept for all songs, like whether they are.
@@ -4426,7 +4428,9 @@ impl DawView {
         }
         if let Some(lufs) = a.loudness_lufs {
             out.push(("Loudness", format!("{lufs:.1} LUFS")));
-            out.push(("Peak", format!("{:.1} dBFS", a.peak_db)));
+            // A true peak, except in songs measured before the app measured those.
+            let unit = if a.peak_is_true { "dBTP" } else { "dBFS" };
+            out.push(("Peak", format!("{:.1} {unit}", a.peak_db)));
         }
         if !self.chords.is_empty() {
             out.push(("Chords", format!("{} changes", self.chords.len())));
@@ -5273,8 +5277,8 @@ impl DawView {
     #[profiling::function]
     fn render_metronome(&self, cx: &mut Context<Self>) -> Div {
         let audio = self.backend.settings.borrow().audio.clone();
-        let (volume, bars) = (audio.click_volume(), audio.bars_counted_in());
-        let (volumes, lengths) = (settings::METRONOME_VOLUME, settings::COUNT_IN_BARS);
+        let (volume, bars) = (audio.click_db(), audio.bars_counted_in());
+        let (volumes, lengths) = (settings::METRONOME_DB, settings::COUNT_IN_BARS);
         let hint = |id: &'static str, text: String, stepper: Div| {
             div()
                 .id(id)
@@ -5319,8 +5323,8 @@ impl DawView {
         );
         let volume_stepper = Self::stepper(
             &self.click_volume_input,
-            "%",
-            46.0,
+            "dB",
+            62.0,
             Button::new("click-quieter")
                 .tooltip(tip("Metronome quieter", ActionId::ClickQuieter, cx))
                 .disabled(volume <= *volumes.start())
@@ -5358,8 +5362,8 @@ impl DawView {
                         hint(
                             "click-volume-field",
                             format!(
-                                "Volume of the metronome in percent, {} to {}. Type a number and \
-                             press Enter; Escape leaves the field",
+                                "Volume of the metronome in dB, {} to {}; 0 is the loudest. Type \
+                                 a number and press Enter; Escape leaves the field",
                                 volumes.start(),
                                 volumes.end()
                             ),

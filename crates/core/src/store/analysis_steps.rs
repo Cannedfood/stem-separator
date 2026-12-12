@@ -43,21 +43,22 @@ impl Store {
         })
     }
 
-    /// Loudness and peak of the song, where each stem plays, and what the quality checks
+    /// Loudness and true peak (dBTP) of the song, where each stem plays, and what the quality checks
     /// found.
     #[profiling::function]
     pub fn save_levels(
         &self,
         track_id: i64,
         loudness_lufs: Option<f64>,
-        peak_db: f64,
+        true_peak_db: f64,
         activity: &[StemActivity],
         checks: &[Check],
     ) -> Result<()> {
         self.store_results(track_id, |song, _| {
             let a = song.analysis.get_or_insert_default();
             a.loudness_lufs = loudness_lufs;
-            a.peak_db = peak_db;
+            a.peak_db = true_peak_db;
+            a.peak_is_true = true;
             song.stem_activity = activity.to_vec();
             song.checks = checks.to_vec();
             Ok(())
@@ -172,7 +173,7 @@ mod tests {
         assert_eq!(a.tuning_cents, -12.0);
         assert_eq!(a.bpm, Some(120.0));
         assert_eq!(a.loudness_lufs, Some(-9.5));
-        assert_eq!(a.peak_db, -0.1);
+        assert_eq!((a.peak_db, a.peak_is_true), (-0.1, true));
         assert_eq!(s.beats(id).unwrap(), beats);
         assert_eq!(s.stem_activity(id).unwrap(), activity);
         assert_eq!(s.checks(id).unwrap(), checks);

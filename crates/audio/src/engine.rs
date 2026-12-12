@@ -648,14 +648,18 @@ impl Transport {
         self.shared.click_on.store(on, Ordering::Relaxed);
     }
 
-    /// How loud the metronome is, from 0 (silent) to 1 (full). The level follows the square
-    /// of it, so that the steps of a volume control sound about alike. Counts from the next
-    /// click on.
-    pub fn set_click_volume(&self, volume: f64) {
-        let volume = volume.clamp(0.0, 1.0) as f32;
+    /// How loud the metronome is, in dB below the loudest it goes (`CLICK_PEAK` on the first
+    /// beat of a bar): 0 and above is that, negative infinity is silent. Counts from the
+    /// next click on.
+    pub fn set_click_gain_db(&self, db: f64) {
+        let level = if db.is_nan() {
+            1.0
+        } else {
+            10f64.powf(db.min(0.0) / 20.0) as f32
+        };
         self.shared
             .click_level
-            .store((volume * volume).to_bits(), Ordering::Relaxed);
+            .store(level.to_bits(), Ordering::Relaxed);
     }
 
     /// Tells the metronome where the beats of the loaded song are: `(seconds, first beat of
@@ -1012,11 +1016,11 @@ mod tests {
         t.load(Some(silent));
         t.set_click_track(&[(0.1, true), (0.3, false)]);
         t.set_click(true);
-        let mut clicks = |volume: f64| {
+        let mut clicks = |db: f64| {
             t.pause();
             render(&mut m, 4800);
             t.seek(0.0);
-            t.set_click_volume(volume);
+            t.set_click_gain_db(db);
             t.play();
             let out = render(&mut m, sr as usize / 2);
             let at = |s: f64| (s * sr as f64) as usize;
@@ -1026,21 +1030,24 @@ mod tests {
                 peak(&out[at(0.2)..at(0.3)]),
             )
         };
-        // At full volume: the peak named, on the first beat; the others are quieter.
-        let (accent, beat, between) = clicks(1.0);
+        // At 0 dB: the peak named, on the first beat; the others are quieter.
+        let (accent, beat, between) = clicks(0.0);
         assert!(
             accent <= CLICK_PEAK && accent > CLICK_PEAK * 0.9,
             "{accent}"
         );
         assert!((beat / accent - CLICK_BEAT_RATIO).abs() < 0.05, "{beat}");
         assert_eq!(between, 0.0);
-        // Half the volume is a quarter of the level, for both.
-        let (half_accent, half_beat, _) = clicks(0.5);
-        assert!((half_accent / accent - 0.25).abs() < 0.01);
-        assert!((half_beat / beat - 0.25).abs() < 0.01);
-        // More than full is full; nothing is nothing.
-        assert_eq!(clicks(3.0).0, accent);
-        assert_eq!(clicks(0.0), (0.0, 0.0, 0.0));
+        // 6 dB down is half the level and 20 dB down a tenth, for both.
+        let (half_accent, half_beat, _) = clicks(-6.0);
+        assert!((half_accent / accent - 0.501).abs() < 0.005);
+        assert!((half_beat / beat - 0.501).abs() < 0.005);
+        let (tenth_accent, tenth_beat, _) = clicks(-20.0);
+        assert!((tenth_accent / accent - 0.1).abs() < 0.001);
+        assert!((tenth_beat / beat - 0.1).abs() < 0.001);
+        // More than 0 dB is 0 dB; minus infinity is silence.
+        assert_eq!(clicks(9.0).0, accent);
+        assert_eq!(clicks(f64::NEG_INFINITY), (0.0, 0.0, 0.0));
     }
 
     #[test]

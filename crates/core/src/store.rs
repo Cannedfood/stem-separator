@@ -237,8 +237,12 @@ pub struct Analysis {
     pub tuning_cents: f64,
     /// Integrated loudness (EBU R 128); `None` for silence.
     pub loudness_lufs: Option<f64>,
-    /// Sample peak in dBFS.
+    /// Peak of the song: its true peak in dBTP (the highest value of the signal on or between
+    /// its samples) if `peak_is_true`, else its highest sample in dBFS.
     pub peak_db: f64,
+    /// Whether `peak_db` is a true peak. Songs whose levels were measured before the app
+    /// measured true peaks have a sample peak, until their levels are measured again.
+    pub peak_is_true: bool,
     /// Main tempo; `None` if no beats were detected.
     pub bpm: Option<f64>,
 }

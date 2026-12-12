@@ -256,7 +256,7 @@ fn main() -> Result<()> {
                 a.tuning_cents
             );
             match a.loudness_lufs {
-                Some(l) => println!("  loudness  {l:.1} LUFS, peak {:.1} dBFS", a.peak_db),
+                Some(l) => println!("  loudness  {l:.1} LUFS, true peak {:.1} dBTP", a.peak_db),
                 None => println!("  loudness  silent"),
             }
             println!(
