@@ -1096,6 +1096,8 @@ impl DawView {
         let busy = job.as_ref().is_some_and(|j| j.is_active());
 
         let mut rows = div().v_flex().border_1().border_color(border).rounded_md();
+        // The rows of the models with as many tracks as the one being added.
+        let mut group = Vec::new();
         for (i, m) in CATALOG.iter().enumerate() {
             let name = m.name;
             let has_stems = self.separated_models.iter().any(|s| s == name);
@@ -1154,13 +1156,19 @@ impl DawView {
                 if has_stems { b } else { b.primary() }
             };
 
-            rows = rows.child(
+            // A table: the number of tracks, written once for the models that share it and
+            // centred next to them, then what each of those is the choice for, then the
+            // model itself. The line between two models with as many tracks stops short of
+            // the first column.
+            let new_group = i == 0 || CATALOG[i - 1].tracks != m.tracks;
+            group.push(
                 div()
                     .h_flex()
                     .gap_3()
-                    .px_3()
+                    .pr_3()
                     .py_2()
-                    .when(i > 0, |d| d.border_t_1().border_color(border))
+                    .when(!new_group, |d| d.border_t_1().border_color(border))
+                    .child(div().w(px(56.0)).flex_shrink_0().text_sm().child(m.focus))
                     .child(
                         div()
                             .v_flex()
@@ -1173,6 +1181,34 @@ impl DawView {
                     .children(show)
                     .child(separate),
             );
+            let last_of_group = CATALOG
+                .get(i + 1)
+                .is_none_or(|next| next.tracks != m.tracks);
+            if last_of_group {
+                let first_group = group.len() == i + 1;
+                rows = rows.child(
+                    div()
+                        .flex()
+                        .when(!first_group, |d| d.border_t_1().border_color(border))
+                        .child(
+                            div()
+                                .w(px(84.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .px_3()
+                                .text_sm()
+                                .child(format!("{} tracks", m.tracks)),
+                        )
+                        .child(
+                            div()
+                                .v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .children(std::mem::take(&mut group)),
+                        ),
+                );
+            }
         }
 
         // ---- analysis ----

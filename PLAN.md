@@ -539,8 +539,10 @@ independent of song length. The peaks are cached next to each stem as `<name>.pe
 (written by the separation, or by the first load of older stems) and shown before any audio
 is decoded.
 
-**Analysis dialog** (one button in the transport bar, Ctrl+R). Stems: the separations of
-this song per model, "Show" to switch between them, "Separate (again)". Analysis: the
+**Analysis dialog** (one button in the transport bar, Ctrl+R). Stems: a table of the
+models, by number of tracks (4 or 6) and, among the 4-track models, by what each is the
+choice for (speed or quality), with this song's separation per model, "Show" to switch
+between them and "Separate (again)". Analysis: the
 detected values, "Analyse (again)", and whether a new run may replace the tempo map. Notes:
 how many per stem, "Export MIDI…". Lyrics: state, language, "Transcribe (again)". Checks:
 what the quality checks found. New detection or separation features get a section here

@@ -117,6 +117,11 @@ pub struct CatalogEntry {
     pub description: &'static str,
     /// Approximate download size in bytes.
     pub approx_size: u64,
+    /// How many stems a separation model makes; 0 for a model that separates nothing.
+    pub tracks: u8,
+    /// What the model is the choice for among those with as many tracks ("Speed",
+    /// "Quality"), or empty if it is the only one.
+    pub focus: &'static str,
 }
 
 pub const CATALOG: &[CatalogEntry] = &[
@@ -124,16 +129,22 @@ pub const CATALOG: &[CatalogEntry] = &[
         name: "htdemucs",
         description: "Drums, bass, vocals, other. Fast; the default.",
         approx_size: 175_000_000,
+        tracks: 4,
+        focus: "Speed",
     },
     CatalogEntry {
         name: "htdemucs_ft",
         description: "Same four stems, fine-tuned. Better quality, about 4× slower.",
         approx_size: 700_000_000,
+        tracks: 4,
+        focus: "Quality",
     },
     CatalogEntry {
         name: "htdemucs_6s",
         description: "Adds guitar and piano stems (piano quality is limited).",
         approx_size: 115_000_000,
+        tracks: 6,
+        focus: "",
     },
 ];
 
@@ -144,11 +155,15 @@ pub const ANALYSIS_MODELS: &[CatalogEntry] = &[
         name: "beat_this",
         description: "Beat tracking, for the detected tempo map. Used by the song analysis.",
         approx_size: 85_000_000,
+        tracks: 0,
+        focus: "",
     },
     CatalogEntry {
         name: "whisper",
         description: "Lyrics with word timing, read from the vocal stem. Large; only needed for lyrics.",
         approx_size: 575_000_000,
+        tracks: 0,
+        focus: "",
     },
 ];
 
