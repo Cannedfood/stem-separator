@@ -412,17 +412,19 @@ impl Render for QueuePanel {
         }
 
         // The keys as they are set on the shortcuts page.
+        let key = |id| hint(id, cx);
+        let select = match (key(ActionId::QueuePrevious), key(ActionId::QueueNext)) {
+            (Some(up), Some(down)) => Some(format!("{up} and {down} select")),
+            _ => None,
+        };
         let hints = [
-            (ActionId::QueuePrevious, "up"),
-            (ActionId::QueueNext, "down"),
-            (
-                ActionId::QueueCancel,
-                "cancels a task and what waits for it",
-            ),
-            (ActionId::QueueClose, "leaves"),
+            select,
+            key(ActionId::QueueCancel)
+                .map(|key| format!("{key} cancels a task and what waits for it")),
+            key(ActionId::QueueClose).map(|key| format!("{key} leaves")),
         ]
         .into_iter()
-        .filter_map(|(id, what)| hint(id, cx).map(|key| format!("{key} {what}")))
+        .flatten()
         .collect::<Vec<_>>()
         .join(" · ");
         div()
