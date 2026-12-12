@@ -248,7 +248,7 @@ impl SettingsView {
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (bg, fg, border, muted_fg, danger, warning) = (
             theme.background,
@@ -350,6 +350,24 @@ impl Render for SettingsView {
                     )
             })
             .collect();
+
+        // Room below the last section: exactly as much as it takes for the top of that section
+        // to reach the top of the scroll area, whatever the height of the window. The sizes
+        // are those of the previous frame; before the first one, the window's height stands
+        // in and another frame is asked for.
+        let viewport = self.scroll.bounds().size.height;
+        let last = self
+            .scroll
+            .bounds_for_item(SECTIONS.len() - 1)
+            .map(|b| b.size.height);
+        let bottom_room = match last {
+            // Less the gap above the spacer (`gap_8`) and the padding below it (`py_4`).
+            Some(last) if viewport > px(0.0) => (viewport - last - px(48.0)).max(px(0.0)),
+            _ => {
+                window.request_animation_frame();
+                window.viewport_size().height
+            }
+        };
 
         let body = div()
             .id("settings-body")
@@ -546,7 +564,7 @@ impl Render for SettingsView {
                     })
             )
             // Room below the last section, so every section can be scrolled to the top.
-            .child(div().flex_shrink_0().h(px(360.0)));
+            .child(div().flex_shrink_0().h(bottom_room));
 
         let current = self.scroll.top_item().min(SECTIONS.len() - 1);
         let toc = div()
