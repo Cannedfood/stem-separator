@@ -266,9 +266,17 @@ nav a:hover {
   color: var(--dim);
 }
 
+/* One below the other and as wide as the card, so every card is arranged alike whatever
+   the buttons say. */
 .os .btn {
-  margin: 1.1rem 8px 0 0;
+  display: block;
+  margin-top: 0.5rem;
   font-size: 0.95rem;
+  text-align: center;
+}
+
+.os p + .btn {
+  margin-top: 1.1rem;
 }
 
 /* The heading of a part of a section, centred like the section's own. */
