@@ -12,7 +12,10 @@ hex = "0.4.3"
 ort = { version = "2.0.0-rc.15", features = ["webgpu"] }
 parking_lot = "0.13.0"
 realfft = "3.5.1"
-reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "rustls"] }
+# Model downloads are plain blocking GETs: no async runtime and no HTTP/2 stack are needed.
+# TLS with ring rather than rustls's default aws-lc: half the size, and no cmake to build it.
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.3"

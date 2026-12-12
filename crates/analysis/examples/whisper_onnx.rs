@@ -1,6 +1,6 @@
 //! Transcribes a vocal stem the way the app's lyrics step does and prints the lines, without
 //! a library: for trying the lyrics model on a file. Needs the model in the models folder
-//! (`tools/export/fetch_whisper.py`). `WORD_TIMES=1` also prints every word with its times,
+//! (`tools/export/export_whisper.py --install`). `WORD_TIMES=1` also prints every word with its times,
 //! `WHISPER_DEBUG=1` what the model wrote for every window.
 //!
 //!     cargo run --release -p stem-analysis --example whisper_onnx -- <models folder> <vocals file> [language] [--gpu]

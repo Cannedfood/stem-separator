@@ -1,9 +1,14 @@
 //! Whisper (OpenAI, MIT) through ONNX Runtime, the runtime of the app's other models.
 //!
-//! The model is three files: the encoder and the decoder of a Hugging Face ONNX export
-//! (`encoder_model*.onnx` and `decoder_model_merged*.onnx` of `onnx-community/whisper-*`) and
-//! a token file that `tools/export/fetch_whisper.py` puts together from the export's
-//! `vocab.json`, `added_tokens.json` and `generation_config.json`.
+//! The model is three files: the encoder and the decoder as `tools/export/export_whisper.py`
+//! exports them, and a token file that the same script puts together from
+//! the `vocab.json`, `added_tokens.json` and `generation_config.json` of the model.
+//!
+//! The export is made for a beam search on a graphics card. The encoder returns what the
+//! decoder's cross-attention needs (`cross.*`), the decoder takes and returns the cache of
+//! its self-attention (`past.*`, `present.*`) and reorders it itself by `beam_idx`: text
+//! `i` goes on from text `beam_idx[i]`. So all of these stay where the model runs, and
+//! only the logits of the next token come back for every step.
 //!
 //! Everything around the two networks happens here: the log-mel spectrogram, the 30 s
 //! windows, language detection, the rules for timestamp tokens, the beam search with a
@@ -16,14 +21,13 @@
 //! by Georgi Gerganov and contributors (MIT, https://github.com/ggml-org/whisper.cpp).
 //! No code was copied from either; both must stay credited where the app credits its models.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
 use ort::memory::{AllocationDevice, AllocatorType, MemoryInfo, MemoryType};
-use ort::session::{Session, SessionInputValue};
-use ort::value::{DynValue, Tensor, TensorRef};
+use ort::session::Session;
+use ort::value::{DynValue, Tensor};
 use realfft::RealFftPlanner;
 use stem_separation::demucs::load_session_on;
 
@@ -52,6 +56,8 @@ const SPARSE_TOKENS_PER_S: f64 = 1.5;
 const SPARSE_MIN_S: f64 = 5.0;
 /// Singing is what is at most this much quieter than the loud parts of the audio.
 const SUNG_BELOW_LOUD_DB: f32 = 25.0;
+/// Encoded windows kept from telling the language, about 60 MB each.
+const KEPT_WINDOWS: usize = 3;
 /// A timestamp guess of a token is trusted from this probability on (whisper.cpp's values).
 const GUESS_MIN_P: f32 = 0.01;
 
@@ -87,13 +93,17 @@ pub struct Whisper {
     begin_suppress: Vec<i64>,
     mels: usize,
     mel_filters: Vec<f32>,
-    /// Names of the decoder's cache inputs, `past_key_values.*`.
+    /// Names of the decoder's cache inputs `past.*`, of the outputs `present.*` that
+    /// replace them, and of what the encoder hands to the decoder, `cross.*`.
     past_names: Vec<String>,
+    present_names: Vec<String>,
+    cross_names: Vec<String>,
     /// Attention heads and their width, for the empty cache of the first step.
     heads: usize,
     head_dim: usize,
-    /// Width of the encoder's output, known after the first window.
-    state_width: usize,
+    /// What the encoder made of the windows the language was told from, by the
+    /// fingerprint of their audio.
+    encoded: Vec<(u64, Vec<DynValue>)>,
     pub on_gpu: bool,
 }
 
@@ -152,6 +162,17 @@ impl Random {
         self.0 ^= self.0 >> 27;
         (self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 40) as f32 / (1u64 << 24) as f32
     }
+}
+
+/// Tells one window of audio from another.
+fn fingerprint(samples: &[f32]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    samples.len().hash(&mut hasher);
+    for x in samples {
+        x.to_bits().hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 fn read_json(path: &Path) -> Result<serde_json::Value> {
@@ -300,15 +321,25 @@ impl Whisper {
             .inputs()
             .iter()
             .map(|i| i.name().to_string())
-            .filter(|n| n.starts_with("past_key_values."))
+            .filter(|n| n.starts_with("past."))
             .collect();
-        if past_names.is_empty() {
-            bail!("the decoder has no cache inputs; a decoder_model_merged file is needed");
+        let cross_names: Vec<String> = encoder
+            .outputs()
+            .iter()
+            .map(|o| o.name().to_string())
+            .filter(|n| n.starts_with("cross."))
+            .collect();
+        if past_names.is_empty() || cross_names.is_empty() {
+            bail!("the lyrics model is not one this version of the app can run");
         }
+        let present_names = past_names
+            .iter()
+            .map(|n| n.replacen("past", "present", 1))
+            .collect();
         // The first Whisper with 128 mel bands was large-v3; its vocabulary is one longer.
         let mels = if special.ts_begin >= 50365 { 128 } else { 80 };
         // Every Whisper has heads 64 wide; their number follows from the size.
-        let layers = past_names.len() / 4;
+        let layers = past_names.len() / 2;
         let heads = match layers {
             l if l <= 4 && mels == 128 => 20, // large-v3-turbo: four layers of a large decoder
             4 => 6,
@@ -327,9 +358,11 @@ impl Whisper {
             mels,
             mel_filters: mel_filters(mels),
             past_names,
+            present_names,
+            cross_names,
             heads,
             head_dim: 64,
-            state_width: 0,
+            encoded: Vec::new(),
             on_gpu: gpu,
         })
     }
@@ -382,145 +415,119 @@ impl Whisper {
         out
     }
 
-    fn encode(&mut self, samples: &[f32]) -> Result<DynValue> {
+    /// Where the encoder's output and the decoder's cache are kept: where the model runs.
+    fn device(on_gpu: bool) -> Result<MemoryInfo<'static>> {
+        if !on_gpu {
+            return Ok(MemoryInfo::default());
+        }
+        MemoryInfo::new(
+            AllocationDevice::WEBGPU_BUFFER,
+            0,
+            AllocatorType::Device,
+            MemoryType::Default,
+        )
+        .map_err(err)
+    }
+
+    /// What the decoder needs to know of one window of audio.
+    fn encode(&mut self, samples: &[f32]) -> Result<Vec<DynValue>> {
+        // A window the language was told from is not encoded a second time.
+        let key = fingerprint(samples);
+        if let Some(i) = self.encoded.iter().position(|(k, _)| *k == key) {
+            return Ok(self.encoded.swap_remove(i).1);
+        }
         let mel = self.log_mel(samples);
-        let input = TensorRef::from_array_view(([1usize, self.mels, WINDOW_FRAMES], &mel[..]))
-            .map_err(err)?;
+        let input =
+            Tensor::<f32>::from_array(([1usize, self.mels, WINDOW_FRAMES], mel)).map_err(err)?;
+        let device = Self::device(self.on_gpu)?;
+        let mut binding = self.encoder.create_binding().map_err(err)?;
+        binding.bind_input("input_features", &input).map_err(err)?;
+        for name in &self.cross_names {
+            binding
+                .bind_output_to_device(name.as_str(), &device)
+                .map_err(err)?;
+        }
         let mut outputs = self
             .encoder
-            .run(ort::inputs!["input_features" => input])
+            .run_binding(&binding)
             .map_err(|e| anyhow!("the encoder failed: {e}"))?;
-        let state = outputs
-            .remove("last_hidden_state")
-            .ok_or_else(|| anyhow!("the encoder returned nothing"))?;
-        drop(outputs);
-        self.state_width = state.shape().last().copied().unwrap_or(0) as usize;
-        Ok(state)
+        self.cross_names
+            .iter()
+            .map(|name| {
+                outputs
+                    .remove(name.as_str())
+                    .ok_or_else(|| anyhow!("the encoder returned no {name}"))
+            })
+            .collect()
     }
 
     /// Runs the decoder on a batch of texts and returns, for each, what it expects next as
     /// logits. `ids` holds the same number of tokens for every text, one text after the
     /// other. An empty `cache` starts the texts: then `ids` are all tokens so far. With a
-    /// filled cache `ids` is the one new token of each. `audio` is the encoder's output,
-    /// once per text.
+    /// filled cache `ids` is the one new token of each, and text `i` goes on from what
+    /// text `sources[i]` was. `audio` is what [`Self::encode`] returned.
     fn decode(
         &mut self,
-        audio: &DynValue,
+        audio: &[DynValue],
         ids: &[i64],
-        batch: usize,
-        cache: &mut HashMap<String, DynValue>,
+        sources: &[i64],
+        cache: &mut Vec<DynValue>,
     ) -> Result<Vec<Vec<f32>>> {
-        let cached = !cache.is_empty();
-        let mut empty = Vec::new();
-        if !cached {
+        let batch = sources.len();
+        let len = ids.len() / batch;
+        if cache.is_empty() {
             for _ in &self.past_names {
                 let shape = [batch, self.heads, 0, self.head_dim];
-                empty.push(Tensor::<f32>::from_array((shape, Vec::<f32>::new())).map_err(err)?);
+                let empty = Tensor::<f32>::from_array((shape, Vec::<f32>::new())).map_err(err)?;
+                cache.push(empty.into_dyn());
             }
         }
-        let use_cache = [cached];
-        let len = ids.len() / batch;
-        // With a cache the decoder does not look at the encoder's output again, only at
-        // what it derived from it at the start. A stand-in of one frame saves handing
-        // over tens of megabytes for every token.
-        let stand_in = Tensor::<f32>::from_array((
-            [batch, 1, self.state_width],
-            vec![0f32; batch * self.state_width],
-        ))
-        .map_err(err)?
-        .into_dyn();
-        let audio = if cached { &stand_in } else { audio };
-        let mut binding = None;
-        let mut outputs = if self.on_gpu && !cached {
-            // On the graphics card, what the decoder derives from the audio stays there:
-            // it is by far the largest part of the cache and never changes. The rest comes
-            // back to main memory, where the beams are reordered.
-            let gpu = MemoryInfo::new(
-                AllocationDevice::WEBGPU_BUFFER,
-                0,
-                AllocatorType::Device,
-                MemoryType::Default,
-            )
+        let ids = Tensor::<i64>::from_array(([batch, len], ids.to_vec())).map_err(err)?;
+        let sources = Tensor::<i64>::from_array(([batch], sources.to_vec())).map_err(err)?;
+        let device = Self::device(self.on_gpu)?;
+        let mut binding = self.decoder.create_binding().map_err(err)?;
+        binding.bind_input("input_ids", &ids).map_err(err)?;
+        binding.bind_input("beam_idx", &sources).map_err(err)?;
+        for (name, value) in self.past_names.iter().zip(cache.iter()) {
+            binding.bind_input(name.as_str(), value).map_err(err)?;
+        }
+        for (name, value) in self.cross_names.iter().zip(audio) {
+            binding.bind_input(name.as_str(), value).map_err(err)?;
+        }
+        binding
+            .bind_output_to_device("logits", &MemoryInfo::default())
             .map_err(err)?;
-            let cpu = MemoryInfo::default();
-            let ids = Tensor::<i64>::from_array(([batch, len], ids.to_vec())).map_err(err)?;
-            let flag = Tensor::<bool>::from_array(([1usize], vec![cached])).map_err(err)?;
-            let binding = binding.insert(self.decoder.create_binding().map_err(err)?);
-            binding.bind_input("input_ids", &ids).map_err(err)?;
+        for name in &self.present_names {
             binding
-                .bind_input("encoder_hidden_states", audio)
+                .bind_output_to_device(name.as_str(), &device)
                 .map_err(err)?;
-            binding.bind_input("use_cache_branch", &flag).map_err(err)?;
-            for (name, value) in self.past_names.iter().zip(&empty) {
-                binding.bind_input(name.as_str(), value).map_err(err)?;
-            }
-            let names: Vec<String> = self
-                .decoder
-                .outputs()
-                .iter()
-                .map(|o| o.name().to_string())
-                .collect();
-            for name in names {
-                let to = if name.contains(".encoder.") {
-                    &gpu
-                } else {
-                    &cpu
-                };
-                binding.bind_output_to_device(name, to).map_err(err)?;
-            }
-            self.decoder
-                .run_binding(binding)
-                .map_err(|e| anyhow!("the decoder failed: {e}"))?
-        } else {
-            let mut inputs: Vec<(Cow<str>, SessionInputValue)> = ort::inputs![
-                "input_ids" => TensorRef::from_array_view(([batch, len], ids)).map_err(err)?,
-                "encoder_hidden_states" => audio,
-                "use_cache_branch" => TensorRef::from_array_view(([1usize], &use_cache[..])).map_err(err)?,
-            ];
-            for (i, name) in self.past_names.iter().enumerate() {
-                let value: SessionInputValue = match cache.get(name) {
-                    Some(value) => value.into(),
-                    None => (&empty[i]).into(),
-                };
-                inputs.push((name.as_str().into(), value));
-            }
-            self.decoder
-                .run(inputs)
-                .map_err(|e| anyhow!("the decoder failed: {e}"))?
-        };
+        }
+        let mut outputs = self
+            .decoder
+            .run_binding(&binding)
+            .map_err(|e| anyhow!("the decoder failed: {e}"))?;
         let logits = {
             let (shape, data) = outputs["logits"].try_extract_tensor::<f32>().map_err(err)?;
             let vocab = *shape.last().unwrap_or(&0) as usize;
-            if vocab == 0 || data.len() != batch * len * vocab {
+            if vocab == 0 || data.len() != batch * vocab {
                 bail!("the decoder returned no logits");
             }
-            // The last position of every text.
-            (0..batch)
-                .map(|b| data[(b * len + len - 1) * vocab..][..vocab].to_vec())
-                .collect()
+            data.chunks(vocab).map(|row| row.to_vec()).collect()
         };
-        let mut fresh = Vec::new();
-        for name in &self.past_names {
-            // What the decoder derived from the audio stays the same for the whole window;
-            // with a cache it returns a placeholder for it.
-            if cached && name.contains(".encoder.") {
-                continue;
-            }
-            let out_name = name.replacen("past_key_values", "present", 1);
+        cache.clear();
+        for name in &self.present_names {
             let value = outputs
-                .remove(&out_name)
-                .ok_or_else(|| anyhow!("the decoder returned no {out_name}"))?;
-            fresh.push((name.clone(), value));
+                .remove(name.as_str())
+                .ok_or_else(|| anyhow!("the decoder returned no {name}"))?;
+            cache.push(value);
         }
-        drop(outputs);
-        cache.extend(fresh);
         Ok(logits)
     }
 
     /// How likely each language is for a window, as Whisper's codes.
-    fn language_odds(&mut self, audio: &DynValue) -> Result<Vec<(String, f32)>> {
+    fn language_odds(&mut self, audio: &[DynValue]) -> Result<Vec<(String, f32)>> {
         let logits = self
-            .decode(audio, &[self.special.sot], 1, &mut HashMap::new())?
+            .decode(audio, &[self.special.sot], &[0], &mut Vec::new())?
             .remove(0);
         let mut odds: Vec<(String, f32)> = self
             .special
@@ -542,10 +549,14 @@ impl Whisper {
     pub fn detect_language(&mut self, passages: &[&[f32]]) -> Result<String> {
         let mut total: HashMap<String, f32> = HashMap::new();
         for samples in passages {
-            let audio = self.encode(&samples[..samples.len().min(WINDOW_SAMPLES)])?;
+            let window = &samples[..samples.len().min(WINDOW_SAMPLES)];
+            let audio = self.encode(window)?;
             for (code, p) in self.language_odds(&audio)? {
                 *total.entry(code).or_default() += p;
             }
+            // Kept for the transcription, which starts with the same windows.
+            self.encoded.truncate(KEPT_WINDOWS - 1);
+            self.encoded.insert(0, (fingerprint(window), audio));
         }
         total
             .into_iter()
@@ -606,47 +617,15 @@ impl Whisper {
         guess_s
     }
 
-    /// The encoder's output once for every text of a batch.
-    fn repeat(audio: &DynValue, batch: usize) -> Result<DynValue> {
-        let (shape, data) = audio.try_extract_tensor::<f32>().map_err(err)?;
-        let mut shape: Vec<i64> = shape.iter().copied().collect();
-        shape[0] = batch as i64;
-        Ok(Tensor::from_array((shape, data.repeat(batch)))
-            .map_err(err)?
-            .into_dyn())
-    }
-
-    /// Lets the texts of a batch go on from other texts of the batch: text `i` continues
-    /// what text `sources[i]` was.
-    fn reorder(cache: &mut HashMap<String, DynValue>, sources: &[usize]) -> Result<()> {
-        if sources.iter().enumerate().all(|(i, s)| i == *s) {
-            return Ok(());
-        }
-        for (name, value) in cache.iter_mut() {
-            // What came from the audio is the same for every text.
-            if name.contains(".encoder.") {
-                continue;
-            }
-            let (shape, data) = value.try_extract_tensor::<f32>().map_err(err)?;
-            let row = data.len() / sources.len();
-            let mut moved = Vec::with_capacity(data.len());
-            for s in sources {
-                moved.extend_from_slice(&data[s * row..(s + 1) * row]);
-            }
-            let shape: Vec<i64> = shape.iter().copied().collect();
-            *value = Tensor::from_array((shape, moved)).map_err(err)?.into_dyn();
-        }
-        Ok(())
-    }
-
     /// The most likely text of one window by a beam search: [`BEAMS`] texts are written
     /// side by side, and after every token the most likely [`BEAMS`] continuations of all
-    /// of them go on. `audio` holds the encoder's output [`BEAMS`] times.
-    fn beam_search(&mut self, audio: &DynValue, language: i64) -> Result<Attempt> {
+    /// of them go on.
+    fn beam_search(&mut self, audio: &[DynValue], language: i64) -> Result<Attempt> {
         let eot = self.special.eot;
         let prompt = [self.special.sot, language, self.special.transcribe].repeat(BEAMS);
-        let mut cache = HashMap::new();
-        let mut logits = self.decode(audio, &prompt, BEAMS, &mut cache)?;
+        let own: Vec<i64> = (0..BEAMS as i64).collect();
+        let mut cache = Vec::new();
+        let mut logits = self.decode(audio, &prompt, &own, &mut cache)?;
         let mut beams: Vec<Attempt> = (0..BEAMS).map(|_| Attempt::default()).collect();
         let mut finished: Vec<Attempt> = Vec::new();
         loop {
@@ -683,7 +662,7 @@ impl Whisper {
                 } else if grown.len() < BEAMS {
                     tokens.push(Sampled { id, guess_s });
                     grown.push(Attempt { tokens, sum });
-                    sources.push(b);
+                    sources.push(b as i64);
                 }
             }
             if finished.len() >= BEAMS || grown.is_empty() {
@@ -695,12 +674,11 @@ impl Whisper {
                 sources.push(sources[sources.len() - 1]);
             }
             beams = grown;
-            Self::reorder(&mut cache, &sources)?;
             let ids: Vec<i64> = beams
                 .iter()
                 .map(|b| b.tokens[b.tokens.len() - 1].id)
                 .collect();
-            logits = self.decode(audio, &ids, BEAMS, &mut cache)?;
+            logits = self.decode(audio, &ids, &sources, &mut cache)?;
         }
         finished
             .into_iter()
@@ -708,19 +686,24 @@ impl Whisper {
             .ok_or_else(|| anyhow!("the beam search found no text"))
     }
 
-    /// [`BEAMS`] texts of one window, each written by drawing every token by its
-    /// probability; a higher `temperature` makes unlikely tokens likelier.
+    /// Up to [`BEAMS`] texts of one window, each written by drawing every token by its
+    /// probability; a higher `temperature` makes unlikely tokens likelier. All are written
+    /// side by side, and writing stops when the first `sound` one is finished: the ones
+    /// still going then are mostly stuck in a loop and would run to the limit. Texts that
+    /// did not get to their end are only returned if none did.
     fn sample(
         &mut self,
-        audio: &DynValue,
+        audio: &[DynValue],
         language: i64,
         temperature: f32,
         random: &mut Random,
+        sound: &dyn Fn(&Attempt) -> bool,
     ) -> Result<Vec<Attempt>> {
         let eot = self.special.eot;
         let prompt = [self.special.sot, language, self.special.transcribe].repeat(BEAMS);
-        let mut cache = HashMap::new();
-        let mut logits = self.decode(audio, &prompt, BEAMS, &mut cache)?;
+        let own: Vec<i64> = (0..BEAMS as i64).collect();
+        let mut cache = Vec::new();
+        let mut logits = self.decode(audio, &prompt, &own, &mut cache)?;
         let mut texts: Vec<Attempt> = (0..BEAMS).map(|_| Attempt::default()).collect();
         let mut done = [false; BEAMS];
         for _ in 0..MAX_TOKENS {
@@ -750,10 +733,18 @@ impl Whisper {
                     ids[b] = id as i64;
                 }
             }
-            if done.iter().all(|d| *d) {
+            let finished = |b: usize| done[b] && sound(&texts[b]);
+            if done.iter().all(|d| *d) || (0..BEAMS).any(finished) {
                 break;
             }
-            logits = self.decode(audio, &ids, BEAMS, &mut cache)?;
+            logits = self.decode(audio, &ids, &own, &mut cache)?;
+        }
+        if done.iter().any(|d| *d) {
+            let mut b = 0;
+            texts.retain(|_| {
+                b += 1;
+                done[b - 1]
+            });
         }
         Ok(texts)
     }
@@ -768,7 +759,7 @@ impl Whisper {
     /// up, and neither of the other two signs shows that.
     fn decode_window(
         &mut self,
-        audio: &DynValue,
+        audio: &[DynValue],
         language: i64,
         sung: &dyn Fn(f64) -> f64,
     ) -> Result<Vec<Sampled>> {
@@ -791,14 +782,15 @@ impl Whisper {
                 a.mean() < MIN_MEAN_LOGPROB,
             )
         };
-        let audio = Self::repeat(audio, BEAMS)?;
         // The same numbers every time: a song is transcribed the same way twice.
         let mut random = Random(0x9e37_79b9_7f4a_7c15);
         let mut fallback: Option<Attempt> = None;
         for step in 0..=5 {
             let attempts = match step {
-                0 => vec![self.beam_search(&audio, language)?],
-                _ => self.sample(&audio, language, 0.2 * step as f32, &mut random)?,
+                0 => vec![self.beam_search(audio, language)?],
+                _ => self.sample(audio, language, 0.2 * step as f32, &mut random, &|a| {
+                    faults(a) == (false, false, false)
+                })?,
             };
             let better = |a: &Attempt, b: &Attempt| a.mean().total_cmp(&b.mean());
             let sound = |a: &&Attempt| faults(a) == (false, false, false);

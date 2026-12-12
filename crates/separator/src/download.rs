@@ -8,12 +8,24 @@ use stem_core::jobs::JobHandle;
 
 use crate::models::{ModelManifest, sha256_file};
 
-fn client() -> Result<reqwest::blocking::Client> {
-    Ok(reqwest::blocking::Client::builder()
+/// No overall time limit: a model takes as long as the connection needs. A status that is
+/// not a success is an error.
+// rustls marks ring as deprecated because it has no post-quantum key exchange; for fetching
+// public model files that are checked against a checksum, that is no loss.
+#[allow(deprecated)]
+fn client() -> ureq::Agent {
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::Rustls)
+        .unversioned_rustls_crypto_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .build();
+    ureq::Agent::config_builder()
+        .tls_config(tls)
         .user_agent("stem-separator")
-        .connect_timeout(std::time::Duration::from_secs(20))
-        .timeout(None)
-        .build()?)
+        .timeout_connect(Some(std::time::Duration::from_secs(20)))
+        .build()
+        .into()
 }
 
 /// Downloads `<base_url>/<name>.json` and the files it lists into `models_dir`.
@@ -26,15 +38,14 @@ pub fn download_model(
 ) -> Result<ModelManifest> {
     std::fs::create_dir_all(models_dir)?;
     let base = base_url.trim_end_matches('/');
-    let client = client()?;
+    let client = client();
 
     job.set_message(format!("Fetching {name} manifest"));
     let text = client
         .get(format!("{base}/{name}.json"))
-        .send()
-        .and_then(|r| r.error_for_status())
-        .with_context(|| format!("downloading manifest for {name}"))?
-        .text()?;
+        .call()
+        .and_then(|mut r| r.body_mut().read_to_string())
+        .with_context(|| format!("downloading manifest for {name}"))?;
     let manifest: ModelManifest = serde_json::from_str(&text).context("parsing model manifest")?;
 
     job.set_total(manifest.total_size());
@@ -60,13 +71,14 @@ pub fn download_model(
                 if have > 0 {
                     req = req.header("Range", format!("bytes={have}-"));
                 }
-                let mut resp = req
-                    .send()
-                    .and_then(|r| r.error_for_status())
+                let resp = req
+                    .call()
                     .with_context(|| format!("downloading {}", f.file))?;
-                if have > 0 && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+                if have > 0 && resp.status().as_u16() != 206 {
                     have = 0; // server ignored the range: start over
                 }
+                // Without this, a body is cut off at ureq's limit of 10 MB.
+                let mut resp = resp.into_body().into_with_config().limit(u64::MAX).reader();
                 let mut out = std::fs::OpenOptions::new()
                     .create(true)
                     .write(true)

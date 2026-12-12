@@ -10,6 +10,12 @@ version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 
+# The names of all functions are a fifth of the executable and are only read to name the
+# functions in the backtrace of a crash. Panics still unwind: a job that panics fails alone
+# (`stem_core::jobs`) instead of taking the app and the song being played with it.
+[profile.release]
+strip = true
+
 [profile.dev]
 opt-level = 1
 

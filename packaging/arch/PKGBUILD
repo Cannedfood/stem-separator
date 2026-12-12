@@ -22,8 +22,7 @@ license=('GPL-3.0-or-later')
 # for the window and the graphics card; the executable itself does not link it).
 depends=('gcc-libs' 'glibc' 'alsa-lib' 'vulkan-icd-loader' 'libxcb' 'libxkbcommon'
          'libxkbcommon-x11' 'wayland' 'fontconfig')
-# cmake builds aws-lc, the TLS code of the model download.
-makedepends=('git' 'cargo' 'cmake' 'pkgconf')
+makedepends=('git' 'cargo' 'pkgconf')
 optdepends=('vulkan-driver: separation and lyrics on the graphics card')
 provides=('stem-separator')
 conflicts=('stem-separator')

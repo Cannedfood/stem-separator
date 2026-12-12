@@ -13,6 +13,7 @@ dependencies = [
     "numpy",
     "soundfile",
     "beat-this",
+    "transformers>=5.27.1",
 ]
 
 [tool.uv.sources]
