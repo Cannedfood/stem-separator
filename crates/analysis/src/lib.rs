@@ -13,6 +13,7 @@ pub mod basic_pitch;
 pub mod beats;
 pub mod checks;
 pub mod chords;
+pub mod drum_beats;
 pub mod drums;
 pub mod key;
 pub mod loudness;
@@ -28,7 +29,9 @@ pub mod whisper_onnx;
 use anyhow::{Context, Result, anyhow, bail};
 use stem_audio::{AudioBuffer, decode, resample};
 use stem_core::jobs::JobHandle;
-use stem_core::store::{Analysis, AutoSection, Beat, Check, Chord, KeyChange, Note, StemActivity};
+use stem_core::store::{
+    Analysis, AutoSection, Beat, Check, Chord, DrumBeat, KeyChange, Note, StemActivity,
+};
 use stem_core::tempo::TempoMap;
 use stem_core::{Settings, Store};
 use stem_separation::pipeline::ensure_model;

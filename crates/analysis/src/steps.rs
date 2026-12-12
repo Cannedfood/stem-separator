@@ -10,7 +10,8 @@
 //! | [`levels`] | nothing |
 //! | [`key`], [`chords`], [`key_changes`], [`sections`] | [`beats`]: the beats and the bar grid |
 //! | [`notes`] of bass and vocals | [`key`]: the tuning |
-//! | [`notes`] of other stems (and drum hits) | nothing |
+//! | [`notes`] of the drums (the hits and the beats they are close to) | [`beats`]: the bar grid |
+//! | [`notes`] of other stems | nothing |
 //!
 //! All but [`beats`] work on the stems where the song has some, so they also need the
 //! separation to be finished.
@@ -610,6 +611,34 @@ pub fn notes(store: &Store, track_id: i64, stem: &str, job: &JobHandle) -> Resul
     };
     job.check_cancelled()?;
     store.save_stem_notes(track_id, stem, &found)?;
+    if stem == "drums" {
+        // The beats the drums are close to; without a bar grid there is nothing to lay
+        // them on.
+        let beats = match grid(store, track_id)? {
+            Some(map) => {
+                let lines = bar_lines(&map, duration_s);
+                let bars: Vec<(f64, f64, bool)> = (0..lines.len())
+                    .map(|i| {
+                        let end = lines.get(i + 1).copied().unwrap_or(duration_s);
+                        let bar = map.bar_at((lines[i] + end) / 2.0).floor() as i64;
+                        (lines[i], end, map.signature_at_bar(bar).numerator == 4)
+                    })
+                    .collect();
+                drum_beats::name_beats(&found, &bars)
+            }
+            None => Vec::new(),
+        };
+        let beats: Vec<DrumBeat> = beats
+            .into_iter()
+            .map(|b| DrumBeat {
+                start_s: b.start_s,
+                end_s: b.end_s,
+                name: b.name,
+                similarity: b.similarity as f64,
+            })
+            .collect();
+        store.save_drum_beats(track_id, &beats)?;
+    }
     done(job);
     Ok(found.len())
 }

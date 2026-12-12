@@ -295,12 +295,25 @@ pub struct Note {
 pub const DRUM_KICK: u8 = 36;
 pub const DRUM_SNARE: u8 = 38;
 pub const DRUM_HAT: u8 = 42;
+/// An open hi-hat and a crash cymbal: kinds of [`DRUM_HAT`] that ring.
+pub const DRUM_OPEN_HAT: u8 = 46;
+pub const DRUM_CRASH: u8 = 49;
 
 /// From `start_s` on (until the next change) the song is in `key`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct KeyChange {
     pub start_s: f64,
     pub key: String,
+}
+
+/// From `start_s` to `end_s` the drums play something close to the beat called `name`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DrumBeat {
+    pub start_s: f64,
+    pub end_s: f64,
+    pub name: String,
+    /// How close, from 0 (not at all) to 1 (exactly that beat).
+    pub similarity: f64,
 }
 
 /// Something a quality check found. `stem` is empty for a finding about the whole song.

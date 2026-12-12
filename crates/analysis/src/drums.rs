@@ -1,12 +1,13 @@
 //! Drum hits without a model: sudden rises of energy in the drum stem, told apart by where
 //! in the spectrum they happen.
 //!
-//! A kick is a rise in the lows, a snare a rise in the low mids together with noise in the
-//! upper mids, a hi-hat or cymbal a rise at the very top with no snare under it. This is a
-//! rough sorting: toms land with the kick or the snare, and a hi-hat that falls on a snare is
-//! not reported.
+//! A kick is a rise in the lows; a snare a rise in the mids that lasts a moment, together
+//! with its body below; a hi-hat or cymbal a rise at the very top, told apart by how long
+//! it rings (closed hi-hat, open hi-hat, crash). Drums hit together are each reported,
+//! except a hi-hat on a snare. This is a rough sorting: toms land with the kick or the
+//! snare, and a ride is a hi-hat.
 
-use stem_core::store::{DRUM_HAT, DRUM_KICK, DRUM_SNARE, Note};
+use stem_core::store::{DRUM_CRASH, DRUM_HAT, DRUM_KICK, DRUM_OPEN_HAT, DRUM_SNARE, Note};
 
 use crate::spectral::{Spectrogram, spectrogram};
 
@@ -84,8 +85,55 @@ fn energy(spec: &Spectrogram, t: usize, lo_hz: f64, hi_hz: f64) -> f32 {
         .sum()
 }
 
-/// Kick, snare and hi-hat hits in the drum stem (mono). Notes carry the General MIDI drum
-/// numbers and are ordered by time.
+/// How much louder a band is in the few frames after `t` than in those before it, in the
+/// units of [`flux`] before scaling (summed over the bins from `lo_hz` to `hi_hz`).
+fn lasting_rise(spec: &Spectrogram, t: usize, lo_hz: f64, hi_hz: f64) -> f32 {
+    let lo = ((lo_hz / spec.bin_hz).round() as usize).clamp(1, spec.bins - 1);
+    let hi = ((hi_hz / spec.bin_hz).round() as usize).clamp(lo + 1, spec.bins);
+    let level = |from: usize, to: usize| -> f32 {
+        let (from, to) = (from.min(spec.frames), to.min(spec.frames));
+        if from >= to {
+            return 0.0;
+        }
+        (from..to)
+            .map(|u| {
+                spec.frame(u)[lo..hi]
+                    .iter()
+                    .map(|m| (1.0 + 1000.0 * m).ln())
+                    .sum::<f32>()
+            })
+            .sum::<f32>()
+            / (to - from) as f32
+    };
+    (level(t + 2, t + 7) - level(t.saturating_sub(6), t.saturating_sub(1))) / (hi - lo) as f32
+}
+
+/// How long the band from `lo_hz` up stays loud after a hit at `t`: the time until its
+/// energy has fallen to a fifth of what it was right after the hit, in seconds.
+fn ring_s(spec: &Spectrogram, t: usize, lo_hz: f64, hi_hz: f64) -> f64 {
+    let lo = ((lo_hz / spec.bin_hz).round() as usize).clamp(1, spec.bins - 1);
+    let hi = ((hi_hz / spec.bin_hz).round() as usize).clamp(lo + 1, spec.bins);
+    let at = |u: usize| -> f32 { spec.frame(u)[lo..hi].iter().map(|m| m * m).sum() };
+    let start = (t + 1).min(spec.frames - 1);
+    let peak = at(start).max(at(t));
+    let longest = (1.5 / spec.hop_s) as usize;
+    let mut u = start;
+    while u + 1 < spec.frames && u - start < longest && at(u) > 0.2 * peak {
+        u += 1;
+    }
+    (u - start) as f64 * spec.hop_s
+}
+
+/// A snare sounds for a moment in the mids, where a kick only clicks and a hi-hat is not.
+const SNARE_MIDS_HZ: (f64, f64) = (700.0, 3000.0);
+/// A hi-hat that rings at least this long is an open one; a cymbal that rings this long
+/// and reaches down into the mids is a crash.
+const OPEN_HAT_S: f64 = 0.16;
+const CRASH_S: f64 = 0.45;
+
+/// Kick, snare, hi-hat (closed and open) and crash hits in the drum stem (mono). Notes
+/// carry the General MIDI drum numbers and are ordered by time. Drums that are hit together
+/// are each reported.
 #[profiling::function]
 pub fn detect_hits(samples: &[f32], sample_rate: u32, stem: &str) -> Vec<Note> {
     if samples.len() < NFFT * 4 {
@@ -95,12 +143,12 @@ pub fn detect_hits(samples: &[f32], sample_rate: u32, stem: &str) -> Vec<Note> {
     let hop_s = spec.hop_s;
     let reach = (SAME_STROKE_S / hop_s).ceil() as usize;
     let low = flux(&spec, 30.0, 130.0);
-    let body = flux(&spec, 160.0, 600.0);
-    let noise = flux(&spec, 2000.0, 7000.0);
+    let body = flux(&spec, 150.0, 400.0);
+    let mids = flux(&spec, SNARE_MIDS_HZ.0, SNARE_MIDS_HZ.1);
     let top = flux(&spec, 7500.0, 11000.0);
 
-    // Every stroke moves the whole spectrum a little. What tells a kick from a snare is
-    // where the energy is: below the body of the snare, or in it.
+    // Every stroke moves the whole spectrum a little. A kick is where the lows rise and
+    // outweigh the body of a snare or tom right above them.
     let low_heavy = |t: usize| energy(&spec, t, 30.0, 130.0) > energy(&spec, t, 160.0, 600.0);
     let mut hits: Vec<(usize, u8, f32)> = Vec::new();
     for (t, v) in peaks(&low, hop_s) {
@@ -108,19 +156,40 @@ pub fn detect_hits(samples: &[f32], sample_rate: u32, stem: &str) -> Vec<Note> {
             hits.push((t, DRUM_KICK, v));
         }
     }
+    // A snare is where the mids rise together with its body below them, and stay up for a
+    // moment: the click of a kick is over at once, and a hi-hat has no body. How much the
+    // mids have to stay up is judged against the strongest hits of the song.
+    let candidates = peaks(&mids, hop_s);
+    let mut rises: Vec<f32> = candidates
+        .iter()
+        .map(|(t, _)| lasting_rise(&spec, *t, SNARE_MIDS_HZ.0, SNARE_MIDS_HZ.1))
+        .collect();
+    rises.sort_by(|a, b| a.total_cmp(b));
+    let strong_rise = rises
+        .get((rises.len() as f64 * 0.9) as usize)
+        .copied()
+        .unwrap_or(0.0);
     let mut snares: Vec<usize> = Vec::new();
-    for (t, v) in peaks(&body, hop_s) {
-        let rattle = near(&noise, t, reach);
-        // A kick also moves the low mids; it is a snare only if the noise is there and the
-        // lows do not outweigh the body.
-        if rattle >= 0.3 && !low_heavy(t) {
+    for (t, v) in candidates {
+        let lasts = lasting_rise(&spec, t, SNARE_MIDS_HZ.0, SNARE_MIDS_HZ.1);
+        if near(&body, t, reach) >= 0.25 && lasts > 0.0 && lasts >= 0.35 * strong_rise {
             snares.push(t);
-            hits.push((t, DRUM_SNARE, v.max(rattle)));
+            hits.push((t, DRUM_SNARE, v));
         }
     }
     for (t, v) in peaks(&top, hop_s) {
-        if !snares.iter().any(|s| s.abs_diff(t) <= reach) {
-            hits.push((t, DRUM_HAT, v));
+        let on_snare = snares.iter().any(|s| s.abs_diff(t) <= reach);
+        let rings = ring_s(&spec, t, 7500.0, 11000.0);
+        if rings >= CRASH_S && ring_s(&spec, t, 3000.0, 7000.0) >= CRASH_S && v >= 0.5 {
+            hits.push((t, DRUM_CRASH, v));
+        } else if !on_snare {
+            // The top of a snare is not a hi-hat; one played with it cannot be told.
+            let pitch = if rings >= OPEN_HAT_S {
+                DRUM_OPEN_HAT
+            } else {
+                DRUM_HAT
+            };
+            hits.push((t, pitch, v));
         }
     }
     hits.sort_by_key(|h| (h.0, h.1));

@@ -350,7 +350,7 @@ impl Backend {
         };
         // Filled in below, for the separation to queue the notes of stems it was the first
         // to know of.
-        let late_notes: Arc<Mutex<Option<(u64, u64)>>> = Arc::default();
+        let late_notes: Arc<Mutex<Option<(u64, (u64, u64))>>> = Arc::default();
 
         let store = self.store.clone();
         let model_name = model.to_string();
@@ -366,22 +366,23 @@ impl Backend {
                 let separation =
                     pipeline::separate_track(&store, &settings, track_id, &model_name, job)?;
                 let late = late.lock().unwrap_or_else(|e| e.into_inner()).take();
-                if let Some((separation_task, key_task)) = late {
+                if let Some((separation_task, (key_task, beats_task))) = late {
                     let stems: Vec<String> =
                         separation.stems.iter().map(|s| s.name.clone()).collect();
-                    late_plan.notes(&stems, Some(separation_task), key_task);
+                    late_plan.notes(&stems, Some(separation_task), key_task, beats_task);
                 }
                 Ok(())
             },
         );
         if analyse {
             let beat_model = self.model_task(stem_analysis::beats::MODEL_NAME, batch);
-            let key_task = plan.all_but_notes(Overwrite::NONE, Some(separation), beat_model);
+            let (key_task, beats_task) =
+                plan.all_but_notes(Overwrite::NONE, Some(separation), beat_model);
             match stems {
-                Some(stems) => plan.notes(&stems, Some(separation), key_task),
+                Some(stems) => plan.notes(&stems, Some(separation), key_task, beats_task),
                 None => {
                     *late_notes.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some((separation, key_task))
+                        Some((separation, (key_task, beats_task)))
                 }
             }
         }
@@ -447,7 +448,7 @@ impl Backend {
             .filter(|j| j.is_active())
             .map(|j| j.id);
         let beat_model = self.model_task(stem_analysis::beats::MODEL_NAME, batch);
-        let key_task = plan.all_but_notes(overwrite, separation, beat_model);
+        let (key_task, beats_task) = plan.all_but_notes(overwrite, separation, beat_model);
         let stems: Vec<String> = self
             .store
             .separation_for_track(track_id)
@@ -455,7 +456,7 @@ impl Backend {
             .flatten()
             .map(|s| s.stems.into_iter().map(|s| s.name).collect())
             .unwrap_or_default();
-        plan.notes(&stems, separation, key_task);
+        plan.notes(&stems, separation, key_task, beats_task);
     }
 
     pub fn lyrics_key(track_id: i64) -> String {
@@ -648,8 +649,8 @@ impl AnalysisPlan {
         }
     }
 
-    /// Queues every step except the notes and returns the id of the key step, which the
-    /// notes of some stems wait for. `separation` is a separation of the song that is still
+    /// Queues every step except the notes and returns the ids of the key step and of the
+    /// beat step, which the notes of some stems wait for. `separation` is a separation of the song that is still
     /// in the queue, `beat_model` the download of the beat model if it is needed. The beat
     /// step does not wait for the separation: beats are found in the song, not the stems.
     fn all_but_notes(
@@ -657,7 +658,7 @@ impl AnalysisPlan {
         overwrite: Overwrite,
         separation: Option<u64>,
         beat_model: Option<u64>,
-    ) -> u64 {
+    ) -> (u64, u64) {
         let id = self.track_id;
         let me = self.clone();
         let beats = self.add(
@@ -711,12 +712,13 @@ impl AnalysisPlan {
                 Ok(())
             },
         );
-        key
+        (key, beats)
     }
 
     /// Queues the notes of each stem. They wait for `separation` (one that is still in the
-    /// queue); the stems whose notes are tuned to the song also wait for the key step.
-    fn notes(&self, stems: &[String], separation: Option<u64>, key: u64) {
+    /// queue); the stems whose notes are tuned to the song also wait for the key step, and
+    /// the drums, whose beats are laid on the bar grid, for the beats.
+    fn notes(&self, stems: &[String], separation: Option<u64>, key: u64, beats: u64) {
         let id = self.track_id;
         for stem in stems {
             let title = match stem.as_str() {
@@ -724,7 +726,8 @@ impl AnalysisPlan {
                 name => format!("Notes: {name}"),
             };
             let tuning = steps::notes_need_tuning(stem).then_some(key);
-            let after = separation.into_iter().chain(tuning);
+            let grid = (stem == "drums").then_some(beats);
+            let after = separation.into_iter().chain(tuning).chain(grid);
             let name = stem.clone();
             self.add(
                 &format!("notes:{stem}"),
@@ -866,9 +869,9 @@ mod tests {
             priority: Priority::Normal,
             batch: jobs.new_batch(),
         };
-        let key = plan.all_but_notes(Overwrite::NONE, Some(separation), None);
+        let (key, beats_task) = plan.all_but_notes(Overwrite::NONE, Some(separation), None);
         let stems = ["drums", "bass", "other", "vocals"].map(String::from);
-        plan.notes(&stems, Some(separation), key);
+        plan.notes(&stems, Some(separation), key, beats_task);
 
         let tasks = jobs.snapshot();
         let id = |step: &str| {
@@ -892,10 +895,10 @@ mod tests {
         assert_eq!(id("key"), key);
         // Beats are found in the song itself: they do not wait for the stems.
         assert!(deps("beats").is_empty());
-        for step in ["levels", "notes:drums", "notes:other"] {
+        for step in ["levels", "notes:other"] {
             assert_eq!(deps(step), [separation], "{step}");
         }
-        for step in ["key", "chords", "keys", "sections"] {
+        for step in ["key", "chords", "keys", "sections", "notes:drums"] {
             assert_eq!(deps(step), [separation, beats], "{step}");
         }
         for step in ["notes:bass", "notes:vocals"] {
