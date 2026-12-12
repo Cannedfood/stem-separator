@@ -21,7 +21,7 @@ be wrong, what is not built, and which decisions could have gone another way.
 | Playback, metronome | `crates/audio/src/engine.rs`; speed and pitch: `stretch.rs` next to it |
 | Disk usage, removing stems, models | `crates/app/src/storage_view.rs`; moved files: `reattach_moved` in `crates/core/src/store/songs.rs` |
 | Tempo map and grid | `crates/core/src/tempo.rs` |
-| Keyboard shortcuts | the `bind_keys` calls in `crates/app/src` |
+| Actions and their shortcuts (keys and MIDI), how a keystroke finds its action | `crates/app/src/actions.rs`; MIDI input: `midi.rs`; the search: `search_bar.rs`; the page: `shortcuts_view.rs` |
 | Running the app for a check, development variables | `.claude/skills/run-headless/SKILL.md` |
 
 ## Not yet checked
@@ -57,7 +57,15 @@ or by operating the app in the headless session.
   while its tasks run, a queue with more than two songs.
 * **Keyboard shortcuts**: most of them; tried are Space, Esc, Ctrl+R, Ctrl+Shift+R, Ctrl+J,
   Ctrl+B, Ctrl+F with Up, Down and Enter, Shift+S, Shift+T, Shift+C, Alt+Left and Alt+Right
-  on markers, and Up, Down and Delete in the queue.
+  on markers, Up, Down and Delete in the queue, K, comma, full stop, Shift+Up and F1.
+* **Shortcuts page and search**: keyboard layouts other than the test session's (a shortcut is stored as
+  the key gpui names, so one recorded on one layout may sit elsewhere on another); `+` by
+  Shift with `=`; "Reset" and "Reset all"; a shortcut for the queue or the settings
+  screen changed; the settings file edited by hand.
+* **MIDI**: tried with a virtual device on Linux only (found after it appeared, a
+  controller recorded as a shortcut and then used). No real pedal or keyboard, no note or
+  program change through the app, nothing on Windows or macOS, a device unplugged while
+  the app runs.
 * **Website** (`website/`): not deployed; the download and source links are placeholders
   (`website/src/data/site.ts`).
 
@@ -98,11 +106,16 @@ Roughly by value; the first group is what the app feels incomplete without.
    metronome, a count-in of more than one bar, transposing the shown chords and key with
    the pitch.
 8. **Per-track pan and a master meter/limiter** — summed stems can clip when boosted.
-9. **Snap settings and keyboard navigation** — jump by bar/section, nudge selection,
+9. **Shortcuts and search, remaining** — MIDI controllers as values (a knob or expression
+   pedal for volume or speed) and telling devices or channels apart; shortcuts of two
+   keys in a row; actions with a choice in the search ("separate with htdemucs_ft",
+   "show the stems of …", "export"); the search finding sections, chords and lyrics of
+   the open song.
+10. **Snap settings and keyboard navigation** — jump by bar/section, nudge selection,
     loop next/previous section.
-10. **Section names and colours** — presets for naming sections by hand; the detected names
+11. **Section names and colours** — presets for naming sections by hand; the detected names
     are guesses.
-11. **More analysis and ways to read it**:
+12. **More analysis and ways to read it**:
     * **Tabs and notation.** The notes are shown as a piano roll, which is not what a
       bassist or a singer reads. Add tablature for bass (and guitar: string and fret chosen
       for playability, tuning as a setting) and regular notation (staff with clef, key
@@ -117,28 +130,28 @@ Roughly by value; the first group is what the app feels incomplete without.
       first; triads alone hide most of what makes a progression recognisable.
     * Editing notes, lyrics and key markers by hand; a manual edit survives a new run.
     * Better drum hits, word times and the rest of "Candidates for further analysis" below.
-12. **Cover art and richer metadata** in the library; sorting and grouping by artist/album.
-13. **GPU, remaining**:
+13. **Cover art and richer metadata** in the library; sorting and grouping by artist/album.
+14. **GPU, remaining**:
     * picking the adapter on machines with several GPUs (Dawn chooses; it took the discrete
       card here);
     * falling back to the CPU when the GPU fails in the middle of a song (out of memory,
       device lost) — today that fails the job;
     * a benchmark hint in the wizard ("~40 s per song on this machine");
     * vendor providers (CUDA/TensorRT, MIGraphX) if WebGPU turns out too slow somewhere.
-14. **Packaging** — Linux package (AppImage or Flatpak) including the ONNX Runtime and Dawn
+15. **Packaging** — Linux package (AppImage or Flatpak) including the ONNX Runtime and Dawn
     libraries; the Vulkan loader must be a dependency of the
     package (ship `vulkan-1.dll` on Windows), or the app does not start without it (whisper.cpp links it); `libwebgpu_dawn.so` must ship next to the executable
     (the build puts it in `target/`, binaries look in their own directory via rpath).
-15. **Windows and macOS** — build and run there, signing/notarisation, auto-update.
+16. **Windows and macOS** — build and run there, signing/notarisation, auto-update.
     Prepared but untested: library search path for the GPU provider on macOS
     (`.cargo/config.toml`; Windows needs none), shortcuts use Cmd on macOS, the window is
     only see-through on Linux, no console window on Windows release builds. Known gaps:
     ONNX Runtime ships a GPU-capable prebuilt only for x64 Windows, x64 Linux and Apple
     Silicon (Intel Macs and ARM Windows would run on the CPU, if the build finds a binary
     at all); Alt+1–9 for solo may type characters on macOS keyboards.
-16. **Licences/attribution screen** — the app is GPL-3.0-or-later; credit Demucs (MIT), Beat
+17. **Licences/attribution screen** — the app is GPL-3.0-or-later; credit Demucs (MIT), Beat
     This! (MIT), the model weights, ONNX Runtime and the other dependencies.
-17. **Other separation models** (e.g. MDX / Roformer families, DrumSep).
+18. **Other separation models** (e.g. MDX / Roformer families, DrumSep).
 
 ## Candidates for further analysis
 
@@ -195,4 +208,5 @@ Choices where there is more than one sensible answer. All are implemented as sta
 | 23 | **Lyrics run on the graphics card through Vulkan** (Metal on macOS), following `separation.device` | CPU only | About 4 s instead of a minute for a 4:14 song on the dev machine. The price: the program links the system's Vulkan loader (`libvulkan.so.1`, `vulkan-1.dll`) and does not start where that is missing, and building needs the Vulkan headers and `glslc` (on Windows the Vulkan SDK). |
 | 24 | **Vocal passages more than 15 dB quieter than the loudest one are not transcribed** | Transcribe everything | Whisper makes up text for what leaked in there ("Musik", subtitle credits); a whispered passage is lost with them. |
 | 25 | **Own time-stretcher for speed and pitch** (WSOLA, then resampling; `crates/audio/src/stretch.rs`), run in the audio callback | Rubber Band (GPL, C++), SoundTouch (LGPL, C++), signalsmith-stretch (MIT, C++), a phase vocoder in Rust | No further C++ library to build on three systems, about 1 % of a core, 300 lines. A library made for it sounds better on drums and at extreme settings; worth hearing the difference before deciding it is good enough. |
+| 26 | **The app's shortcuts are looked up by the app, not by gpui's key bindings**: the window root sees every keystroke gpui resolved without an action (`observe_keystrokes`) and asks `Shortcuts` | gpui key bindings, rebuilt on every change | gpui's bindings cannot be removed one by one (only all at once, which would take the text fields' and dialogs' bindings with them), and MIDI events needed a lookup of their own anyway. One table for both, changeable while the app runs. The price: gpui features built on its bindings (key sequences, showing a binding in a menu) are not available to the app's actions, and precedence rests on text fields, lists and dialogs binding the keys they use. |
 
