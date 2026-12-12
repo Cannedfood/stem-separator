@@ -7,8 +7,8 @@
 //! | Step | Needs |
 //! |---|---|
 //! | [`beats`] | the beat model; works on the song itself, not on the stems |
-//! | [`levels`], [`key`] | nothing |
-//! | [`chords`], [`key_changes`], [`sections`] | [`beats`]: the beats and the bar grid |
+//! | [`levels`] | nothing |
+//! | [`key`], [`chords`], [`key_changes`], [`sections`] | [`beats`]: the beats and the bar grid |
 //! | [`notes`] of bass and vocals | [`key`]: the tuning |
 //! | [`notes`] of other stems (and drum hits) | nothing |
 //!
@@ -100,7 +100,36 @@ struct Harmony {
     mix: Mix,
     stems: Vec<StemSignal>,
     tuning_cents: f64,
+    /// Everything pitched: all stems but the drums, or the song where it has no stems.
     chroma: Chroma,
+    /// What plays the chords: the same without the singing, which is often on notes that
+    /// are not in the chord. The same as `chroma` where there is nothing else.
+    accompaniment: Option<Chroma>,
+}
+
+impl Harmony {
+    /// The chords of the song as they are detected now (not as they are stored: those may
+    /// have been edited, or be from an earlier run), one per beat at the finest: on the
+    /// detected beats, without those on the beats of the tempo map, without either in
+    /// half-second steps.
+    #[profiling::function]
+    fn chords(&self, store: &Store, track_id: i64) -> Result<Vec<chords::ChordSpan>> {
+        let bass = self.stems.iter().find(|s| s.name == "bass").map(|s| {
+            let spec = spectral::spectrogram(&s.samples, ANALYSIS_RATE, 8192, 1024);
+            spectral::chroma(&spec, 40.0, 300.0, self.tuning_cents)
+        });
+        let beat_times: Vec<f64> = store.beats(track_id)?.iter().map(|b| b.time_s).collect();
+        let boundaries = chord_boundaries(
+            &beat_times,
+            grid(store, track_id)?.as_ref(),
+            self.mix.duration_s,
+        );
+        Ok(chords::detect_chords(
+            self.accompaniment.as_ref().unwrap_or(&self.chroma),
+            bass.as_ref(),
+            &boundaries,
+        ))
+    }
 }
 
 #[profiling::function]
@@ -135,12 +164,33 @@ fn read_harmony(
     let tuning_cents = spectral::estimate_tuning(&spec, 100.0, 2000.0);
     let chroma = spectral::chroma(&spec, 100.0, 2000.0, tuning_cents);
     job.check_cancelled()?;
+    // Without the singing, where something else is left that is not next to silent.
+    let playing: Vec<&StemSignal> = pitched
+        .iter()
+        .copied()
+        .filter(|s| s.name != "vocals")
+        .collect();
+    let power = |stems: &[&StemSignal]| -> f32 {
+        stems.iter().map(|s| s.envelope.iter().sum::<f32>()).sum()
+    };
+    let accompaniment = (playing.len() < pitched.len() && power(&playing) > 0.01 * power(&pitched))
+        .then(|| {
+            let len = playing.iter().map(|s| s.samples.len()).max().unwrap_or(0);
+            let mut sum = vec![0f32; len];
+            for s in &playing {
+                sum.iter_mut().zip(&s.samples).for_each(|(o, v)| *o += v);
+            }
+            let spec = spectral::spectrogram(&sum, ANALYSIS_RATE, 4096, 1024);
+            spectral::chroma(&spec, 100.0, 2000.0, tuning_cents)
+        });
+    job.check_cancelled()?;
     job.set_fraction(0.8);
     Ok(Harmony {
         mix,
         stems,
         tuning_cents,
         chroma,
+        accompaniment,
     })
 }
 
@@ -303,7 +353,8 @@ pub fn key(store: &Store, track_id: i64, job: &JobHandle) -> Result<Vec<String>>
     let mut warnings = Vec::new();
     let harmony = read_harmony(store, track_id, job, &mut warnings)?;
     job.set_message("Detecting the key");
-    let detected = key::detect_key(&harmony.chroma.sum(0.0, harmony.mix.duration_s));
+    let chords = harmony.chords(store, track_id)?;
+    let detected = key::detect_key_with_chords(&harmony.chroma, &chords, harmony.mix.duration_s);
     job.check_cancelled()?;
     store.save_key(
         track_id,
@@ -324,8 +375,7 @@ pub struct ChordsFound {
     pub warnings: Vec<String>,
 }
 
-/// Detects the chords, one per beat at the finest: on the detected beats, without those on
-/// the beats of the tempo map, without either in half-second steps.
+/// Detects the chords (see [`Harmony::chords`]).
 ///
 /// Chords are only written if the song has none yet, or with `overwrite.chords`: then the
 /// detected ones replace all of them.
@@ -339,18 +389,8 @@ pub fn chords(
     let mut warnings = Vec::new();
     let harmony = read_harmony(store, track_id, job, &mut warnings)?;
     job.set_message("Detecting chords");
-    let bass = harmony.stems.iter().find(|s| s.name == "bass").map(|s| {
-        let spec = spectral::spectrogram(&s.samples, ANALYSIS_RATE, 8192, 1024);
-        spectral::chroma(&spec, 40.0, 300.0, harmony.tuning_cents)
-    });
-    job.check_cancelled()?;
-    let beat_times: Vec<f64> = store.beats(track_id)?.iter().map(|b| b.time_s).collect();
-    let boundaries = chord_boundaries(
-        &beat_times,
-        grid(store, track_id)?.as_ref(),
-        harmony.mix.duration_s,
-    );
-    let chords: Vec<Chord> = chords::detect_chords(&harmony.chroma, bass.as_ref(), &boundaries)
+    let chords: Vec<Chord> = harmony
+        .chords(store, track_id)?
         .into_iter()
         .map(|c| Chord {
             id: 0,
@@ -380,16 +420,13 @@ pub fn key_changes(store: &Store, track_id: i64, job: &JobHandle) -> Result<(usi
     let key_changes: Vec<KeyChange> = match grid(store, track_id)? {
         Some(map) => {
             let lines = bar_lines(&map, duration_s);
-            let bars: Vec<[f32; 12]> = (0..lines.len())
-                .map(|i| {
-                    harmony
-                        .chroma
-                        .sum(lines[i], lines.get(i + 1).copied().unwrap_or(duration_s))
-                })
+            let bars: Vec<(f64, f64)> = (0..lines.len())
+                .map(|i| (lines[i], lines.get(i + 1).copied().unwrap_or(duration_s)))
                 .collect();
+            let chords = harmony.chords(store, track_id)?;
             // The key of the whole song, as the `key` step finds it.
-            let song_key = key::detect_key(&harmony.chroma.sum(0.0, duration_s));
-            key::detect_key_changes(&bars, song_key)
+            let song_key = key::detect_key_with_chords(&harmony.chroma, &chords, duration_s);
+            key::detect_key_changes(&bars, &harmony.chroma, &chords, song_key)
                 .into_iter()
                 .map(|(bar, k)| KeyChange {
                     start_s: if bar == 0 { 0.0 } else { lines[bar] },

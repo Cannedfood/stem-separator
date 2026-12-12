@@ -1,4 +1,12 @@
-//! Musical key from the overall pitch-class distribution (Krumhansl-Schmuckler).
+//! Musical key, from two things: the chords that were detected, and the overall
+//! pitch-class distribution (Krumhansl-Schmuckler).
+//!
+//! The distribution alone is easily fooled by music made of power chords and riffs, where
+//! the fifth of the tonic is as loud as the tonic. The chords say more: a key is one whose
+//! scale the chords are built on, and its tonic is the chord the song keeps coming back to.
+
+use crate::chords::ChordSpan;
+use crate::spectral::Chroma;
 
 pub const NOTE_NAMES: [&str; 12] = [
     "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B",
@@ -68,13 +76,125 @@ pub fn detect_key(chroma: &[f32; 12]) -> Option<Key> {
     })
 }
 
+/// What the chords count for next to the pitch-class distribution, which counts 1.
+const CHORD_WEIGHT: f32 = 2.0;
+/// What a chord on the tonic adds to the fit of a key, on top of being in its scale.
+const TONIC_BONUS: f32 = 0.5;
+
+/// The chords built on each step of a major and of a natural minor scale: whether the step
+/// is in the scale, and whether its chord is minor (`None`: diminished, or both are common,
+/// as on the fifth step of a minor key).
+const MAJOR_CHORDS: [Option<Option<bool>>; 12] = [
+    Some(Some(false)),
+    None,
+    Some(Some(true)),
+    None,
+    Some(Some(true)),
+    Some(Some(false)),
+    None,
+    Some(Some(false)),
+    None,
+    Some(Some(true)),
+    None,
+    Some(None),
+];
+const MINOR_CHORDS: [Option<Option<bool>>; 12] = [
+    Some(Some(true)),
+    None,
+    Some(None),
+    Some(Some(false)),
+    None,
+    Some(Some(true)),
+    None,
+    Some(None),
+    Some(Some(false)),
+    None,
+    Some(Some(false)),
+    None,
+];
+
+/// How well each key fits the music between two times: `[tonic * 2 + minor]`, each about
+/// −1 (not at all) to 3 (every chord in the scale, most of them the tonic). `chroma` is the
+/// pitch-class energy of that stretch; without chords in it, only that counts.
+pub fn key_fit(chroma: &[f32; 12], chords: &[ChordSpan], start_s: f64, end_s: f64) -> [f32; 24] {
+    let mut fit = [0f32; 24];
+    let silent = chroma.iter().sum::<f32>() <= 1e-9;
+    let heard: Vec<(f32, &ChordSpan)> = chords
+        .iter()
+        .map(|c| ((c.end_s.min(end_s) - c.start_s.max(start_s)) as f32, c))
+        .filter(|(seconds, _)| *seconds > 0.0)
+        .collect();
+    let total: f32 = heard.iter().map(|(s, _)| s).sum();
+    for (k, slot) in fit.iter_mut().enumerate() {
+        let (tonic, minor) = (k / 2, k % 2 == 1);
+        if !silent {
+            *slot = correlation(chroma, if minor { &MINOR } else { &MAJOR }, tonic);
+        }
+        if total <= 0.0 {
+            continue;
+        }
+        let steps = if minor { &MINOR_CHORDS } else { &MAJOR_CHORDS };
+        let mut sum = 0f32;
+        for (seconds, chord) in &heard {
+            let step = (chord.root + 12 - tonic) % 12;
+            let Some(expected) = steps[step] else {
+                continue;
+            };
+            // A chord of the scale counts in full if its third is the scale's, or if it
+            // has none or the step takes either; with the other third, for a little.
+            let fits = match (expected, chord.minor) {
+                (Some(e), Some(m)) => e == m,
+                _ => true,
+            };
+            let mut value = if fits { 1.0 } else { 0.4 };
+            if step == 0 {
+                value += if fits { TONIC_BONUS } else { TONIC_BONUS / 2.0 };
+            }
+            sum += seconds * value;
+        }
+        *slot += CHORD_WEIGHT * sum / total;
+    }
+    fit
+}
+
+/// The key that fits best, with how far ahead of the next it is as confidence. `None` if
+/// nothing fits (silence).
+fn best_key(fit: &[f32; 24]) -> Option<Key> {
+    let mut order: Vec<usize> = (0..24).collect();
+    order.sort_by(|a, b| fit[*b].total_cmp(&fit[*a]));
+    if fit[order[0]] <= 0.0 {
+        return None;
+    }
+    Some(Key {
+        confidence: fit[order[0]] - fit[order[1]],
+        ..key_at(order[0])
+    })
+}
+
+/// The key of the whole song from its pitch-class energy and its chords. `None` for
+/// silence.
+#[profiling::function]
+pub fn detect_key_with_chords(
+    chroma: &Chroma,
+    chords: &[ChordSpan],
+    duration_s: f64,
+) -> Option<Key> {
+    let sum = chroma.sum(0.0, duration_s);
+    if sum.iter().sum::<f32>() <= 1e-9 {
+        return None;
+    }
+    best_key(&key_fit(&sum, chords, 0.0, duration_s))
+}
+
 /// Bars around a bar that its key is judged from.
-const WINDOW_BARS: usize = 4;
-/// What a change of key costs, in units of profile correlation summed over bars: the new
-/// key has to fit better for a good dozen bars before a change is reported.
-const SWITCH_PENALTY: f32 = 4.0;
+const WINDOW_BARS: usize = 8;
+/// What a change of key costs, in units of [`key_fit`] summed over bars: the new key has
+/// to fit clearly better for some bars before a change is reported.
+const SWITCH_PENALTY: f32 = 6.0;
 /// A stretch in another key shorter than this is not reported.
 const MIN_KEY_BARS: usize = 8;
+/// Nor is one shorter than this many seconds, however many bars it has.
+const MIN_KEY_S: f64 = 16.0;
 
 fn key_at(index: usize) -> Key {
     Key {
@@ -94,14 +214,20 @@ fn signature(key: &Key) -> usize {
 }
 
 /// Stretches of the song in different keys, as `(first bar, key)`; empty if the song stays
-/// in one key. `bars` holds the pitch-class energy of every bar, `global` the key of the
-/// whole song.
+/// in one key. `bars` are the bars as `(start, end)` in seconds, `chroma` and `chords` what
+/// was heard in them, `global` the key of the whole song.
 ///
 /// Deliberately slow to report a change: the best path through the keys pays
 /// [`SWITCH_PENALTY`] for every change, a move between a major key and its relative minor
-/// does not count, and short stretches are absorbed.
+/// does not count, neither does one to the parallel key of the song's key (same tonic),
+/// and short stretches are absorbed.
 #[profiling::function]
-pub fn detect_key_changes(bars: &[[f32; 12]], global: Option<Key>) -> Vec<(usize, Key)> {
+pub fn detect_key_changes(
+    bars: &[(f64, f64)],
+    chroma: &Chroma,
+    chords: &[ChordSpan],
+    global: Option<Key>,
+) -> Vec<(usize, Key)> {
     let n = bars.len();
     if n < 2 * MIN_KEY_BARS {
         return Vec::new();
@@ -109,19 +235,9 @@ pub fn detect_key_changes(bars: &[[f32; 12]], global: Option<Key>) -> Vec<(usize
     // How well each key fits around each bar.
     let mut fit = vec![[0f32; 24]; n];
     for (b, row) in fit.iter_mut().enumerate() {
-        let from = b.saturating_sub(WINDOW_BARS / 2 - 1);
-        let to = (b + WINDOW_BARS / 2 + 1).min(n);
-        let mut sum = [0f32; 12];
-        for bar in &bars[from..to] {
-            sum.iter_mut().zip(bar).for_each(|(s, v)| *s += v);
-        }
-        if sum.iter().sum::<f32>() <= 1e-9 {
-            continue;
-        }
-        for (k, slot) in row.iter_mut().enumerate() {
-            let profile = if k % 2 == 1 { &MINOR } else { &MAJOR };
-            *slot = correlation(&sum, profile, k / 2);
-        }
+        let from = bars[b.saturating_sub(WINDOW_BARS / 2 - 1)].0;
+        let to = bars[(b + WINDOW_BARS / 2).min(n - 1)].1;
+        *row = key_fit(&chroma.sum(from, to), chords, from, to);
     }
     // Best path (Viterbi).
     let mut score = fit[0];
@@ -157,6 +273,16 @@ pub fn detect_key_changes(bars: &[[f32; 12]], global: Option<Key>) -> Vec<(usize
         k = back[b][k] as usize;
     }
 
+    // A stretch in the parallel key of the song (D minor in a song in D major) is not
+    // told apart from the song's key: where the chords have no thirds, as in riffs of
+    // power chords, the two look alike, and it would be reported far too often.
+    if let Some(g) = global {
+        for k in path.iter_mut() {
+            if key_at(*k).tonic == g.tonic {
+                *k = g.tonic * 2 + usize::from(g.minor);
+            }
+        }
+    }
     // Runs of one signature; the relative major or minor is the same stretch.
     let mut runs: Vec<(usize, usize, Vec<usize>)> = Vec::new(); // start, signature, keys per bar
     for (b, k) in path.iter().enumerate() {
@@ -169,7 +295,11 @@ pub fn detect_key_changes(bars: &[[f32; 12]], global: Option<Key>) -> Vec<(usize
     // Absorb short runs into their longer neighbour, then join equal neighbours.
     while runs.len() > 1 {
         let Some(i) = (0..runs.len())
-            .filter(|i| runs[*i].2.len() < MIN_KEY_BARS)
+            .filter(|i| {
+                let (start, _, keys) = &runs[*i];
+                let seconds = bars[start + keys.len() - 1].1 - bars[*start].0;
+                keys.len() < MIN_KEY_BARS || seconds < MIN_KEY_S
+            })
             .min_by_key(|i| runs[*i].2.len())
         else {
             break;
@@ -237,6 +367,17 @@ mod tests {
         let mut bars: Vec<[f32; 12]> = (0..24).map(|i| bar(0, i)).collect();
         bars.extend((0..20).map(|i| bar(2, i)));
         let global = detect_key(&scale_chroma(0, &major, &w));
+        // One frame of chroma per bar, a second long each; no chords.
+        let detect_key_changes = |bars: &[[f32; 12]], global| {
+            let chroma = Chroma {
+                hop_s: 1.0,
+                frames: bars.to_vec(),
+            };
+            let lines: Vec<(f64, f64)> = (0..bars.len())
+                .map(|i| (i as f64, i as f64 + 1.0))
+                .collect();
+            super::detect_key_changes(&lines, &chroma, &[], global)
+        };
         let changes = detect_key_changes(&bars, global);
         let got: Vec<(usize, String)> = changes.iter().map(|(b, k)| (*b, k.name())).collect();
         assert_eq!(got.len(), 2, "{got:?}");
@@ -267,6 +408,43 @@ mod tests {
             c[(tonic + s) % 12] = *w;
         }
         c
+    }
+
+    #[test]
+    fn the_chords_settle_what_the_notes_leave_open() {
+        // A riff of power chords on C#, A, E and B, where the fifths (G#, E, B, F#) are as
+        // loud as the roots: in C# minor, with C# the chord it keeps coming back to.
+        let chord = |i: usize, root: usize| ChordSpan {
+            start_s: i as f64,
+            end_s: i as f64 + 1.0,
+            label: String::new(),
+            root,
+            minor: None,
+        };
+        let roots = [1, 9, 4, 11, 1, 1, 9, 4];
+        let chords: Vec<ChordSpan> = roots
+            .iter()
+            .enumerate()
+            .map(|(i, r)| chord(i, *r))
+            .collect();
+        let frames: Vec<[f32; 12]> = roots
+            .iter()
+            .map(|r| {
+                let mut c = [0f32; 12];
+                c[*r] = 1.0;
+                c[(r + 7) % 12] = 1.0;
+                c
+            })
+            .collect();
+        let chroma = Chroma { hop_s: 1.0, frames };
+        let key = detect_key_with_chords(&chroma, &chords, 8.0).unwrap();
+        assert_eq!(key.name(), "C# minor");
+        // Without anything heard there is no key.
+        let silence = Chroma {
+            hop_s: 1.0,
+            frames: vec![[0.0; 12]; 8],
+        };
+        assert!(detect_key_with_chords(&silence, &[], 8.0).is_none());
     }
 
     #[test]

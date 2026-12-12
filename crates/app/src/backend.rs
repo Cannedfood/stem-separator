@@ -681,11 +681,16 @@ impl AnalysisPlan {
             },
         );
         let me = self.clone();
-        let key = self.add("key", "Key and tuning", separation, move |store, _, job| {
-            me.warn(&steps::key(store, id, job)?);
-            Ok(())
-        });
         let with_beats = || separation.into_iter().chain([beats]);
+        let key = self.add(
+            "key",
+            "Key and tuning",
+            with_beats(),
+            move |store, _, job| {
+                me.warn(&steps::key(store, id, job)?);
+                Ok(())
+            },
+        );
         let me = self.clone();
         self.add("chords", "Chords", with_beats(), move |store, _, job| {
             me.warn(&steps::chords(store, id, overwrite, job)?.warnings);
@@ -887,10 +892,10 @@ mod tests {
         assert_eq!(id("key"), key);
         // Beats are found in the song itself: they do not wait for the stems.
         assert!(deps("beats").is_empty());
-        for step in ["levels", "key", "notes:drums", "notes:other"] {
+        for step in ["levels", "notes:drums", "notes:other"] {
             assert_eq!(deps(step), [separation], "{step}");
         }
-        for step in ["chords", "keys", "sections"] {
+        for step in ["key", "chords", "keys", "sections"] {
             assert_eq!(deps(step), [separation, beats], "{step}");
         }
         for step in ["notes:bass", "notes:vocals"] {
