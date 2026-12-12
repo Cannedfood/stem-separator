@@ -8,8 +8,8 @@
 //!
 //!   cargo run -p stem-cli --example demo_library -- <folder>
 //!
-//! writes `<folder>/config/settings.toml` (for `STEMSEP_CONFIG_DIR`), `<folder>/music` and
-//! `<folder>/data`, and prints the id of the song that has stems (for `STEMSEP_OPEN_TRACK`).
+//! writes `<folder>/config/settings.toml` and the library database in `<folder>/config/cache`
+//! (for `STEMSEP_CONFIG_DIR`), and `<folder>/music` with the stems in `<folder>/music/stems`, and prints the id of the song that has stems (for `STEMSEP_OPEN_TRACK`).
 
 use std::f32::consts::TAU;
 use std::path::{Path, PathBuf};
@@ -135,8 +135,9 @@ fn main() -> Result<()> {
     let music = root.join("music");
 
     let settings = Settings {
-        data_dir: root.join("data"),
-        library_folders: vec![music.clone()],
+        // Where the app looks when it is started with `STEMSEP_CONFIG_DIR=<folder>/config`.
+        cache_dir: Some(root.join("config/cache")),
+        library_folders: vec![music.clone().into()],
         setup_completed: true,
         ..Default::default()
     };
@@ -152,7 +153,7 @@ fn main() -> Result<()> {
         write_album(&music, n, album)?;
     }
 
-    let store = Store::open(&settings.db_path(), &settings.stems_dir())?;
+    let store = Store::open(&settings.db_path(), &settings.library_folders)?;
     scanner::scan(&store, &[music], &JobHandle::detached())?;
     let track = store
         .search_tracks(SONG)?

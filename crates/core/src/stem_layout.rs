@@ -1,10 +1,11 @@
-//! How the folder of a song in the stems dir is named.
+//! How the folder of a song in a stems dir is named, and the files exported from a song.
 //!
-//! The folder of a song is named so that a person browsing the stems folder can tell which
-//! song it is, and the name is valid on Windows, macOS and Linux. The name is only chosen
-//! when the folder is made: after that the folder is the song's because its `song.json` says
-//! so (see [`crate::store::song_files`]), so retagging a song does not move its folder, and
-//! a folder that a person renamed is still found.
+//! The folder of a song is named after its music file ("Song.mp3.stems"), and is made in
+//! the stems dir where the music file is in its library folder. So a person browsing the
+//! stems dir finds a song where they find it in their music, and the folder can be next to
+//! the music file itself. The name is only chosen when the folder is made: after that the
+//! folder is the song's because its `song.json` says so (see [`crate::store::song_files`]),
+//! so a folder that a person renamed or moved within the stems dir is still found.
 
 use std::path::PathBuf;
 
@@ -15,6 +16,28 @@ use crate::store::Track;
 /// the file name within the 260 characters Windows allows a whole path by default.
 const MAX_NAME_CHARS: usize = 100;
 const MAX_NAME_BYTES: usize = 180;
+
+/// What the name of a song folder ends in. With it the folder is never taken for the music
+/// file, which may be in the same folder.
+pub const SONG_FOLDER_SUFFIX: &str = ".stems";
+
+/// Longest name of a file or folder on most file systems, in bytes.
+const MAX_FILE_NAME_BYTES: usize = 255;
+
+/// The name of the song folder of the music file called `file`: "Song.mp3.stems", and
+/// "Song.mp3 (2).stems" and so on for the `n`th folder where that name is taken. The name
+/// of the file is cut where the whole would be longer than a name may be.
+pub fn song_folder_name(file: &str, n: usize) -> String {
+    let end = match n {
+        0 | 1 => SONG_FOLDER_SUFFIX.to_string(),
+        n => format!(" ({n}){SONG_FOLDER_SUFFIX}"),
+    };
+    let mut cut = file.len().min(MAX_FILE_NAME_BYTES - end.len());
+    while !file.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}{end}", &file[..cut])
+}
 
 /// Names Windows keeps for devices, with or without an extension, in any letter case.
 const RESERVED: &[&str] = &[
@@ -60,7 +83,7 @@ pub fn sanitize(text: &str) -> String {
     name
 }
 
-/// The folder name a song gets from its tags: "Artist - Title", the title alone without an
+/// What a song is called in the names of files exported from it: "Artist - Title", the title alone without an
 /// artist, the name of the music file without a title, and "Track <id>" if all else fails.
 pub fn folder_name(track: &Track) -> String {
     let title = track.title.trim();
@@ -190,6 +213,19 @@ mod tests {
             genre: String::new(),
             cover: None,
         }
+    }
+
+    #[test]
+    fn a_song_folder_is_named_after_its_music_file() {
+        assert_eq!(song_folder_name("Da Funk.mp3", 1), "Da Funk.mp3.stems");
+        assert_eq!(song_folder_name("Da Funk.mp3", 2), "Da Funk.mp3 (2).stems");
+        // The same song as two files gets two folders.
+        assert_ne!(
+            song_folder_name("Da Funk.mp3", 1),
+            song_folder_name("Da Funk.flac", 1)
+        );
+        let long = song_folder_name(&format!("{}.mp3", "丸".repeat(100)), 3);
+        assert!(long.len() <= 255 && long.ends_with(" (3).stems"), "{long}");
     }
 
     #[test]

@@ -13,7 +13,7 @@ use gpui_kit::*;
 use stem_core::jobs::{JobStatus, format_eta};
 use stem_core::store::{Track, TrackOrder};
 
-use crate::backend::{Backend, format_duration};
+use crate::backend::{Backend, BulkWork, format_duration};
 
 /// Height of a line of the list and side of a cover in it.
 const ROW_PX: f32 = 46.0;
@@ -250,14 +250,11 @@ impl LibraryPanel {
                     {
                         let mut settings = this.backend.settings.borrow_mut();
                         for p in paths {
-                            if !settings.library_folders.contains(&p) {
-                                settings.library_folders.push(p);
-                            }
+                            settings.add_library_folder(p);
                         }
                     }
                     this.backend.save_settings();
-                    this.backend.scan_library();
-                    this.backend.watch_library();
+                    this.backend.library_folders_changed();
                     cx.notify();
                 })
                 .ok();
@@ -491,6 +488,7 @@ impl Render for LibraryPanel {
             }
             _ => format!("{count} songs"),
         };
+        let not_separated = self.tracks.iter().filter(|t| !t.separated).count();
 
         div()
             .v_flex()
@@ -578,6 +576,41 @@ impl Render for LibraryPanel {
                             .text_xs()
                             .text_color(muted_fg)
                             .child(footer_text),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("separate-all")
+                                    .small()
+                                    .label("Separate all")
+                                    .tooltip(
+                                        "Separate every song that has no stems yet with the default \
+                                         model, one after another. The analysis follows each \
+                                         separation unless it is turned off in the settings. \
+                                         They are tasks of the queue, and are cancelled there.",
+                                    )
+                                    .disabled(not_separated == 0)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.backend.work_through_library(BulkWork::Separate);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("analyse-all")
+                                    .small()
+                                    .label("Analyse all")
+                                    .tooltip(
+                                        "Detect tempo, key, chords, sections and notes for every \
+                                         song that has stems and was never analysed.",
+                                    )
+                                    .disabled(not_separated == count)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.backend.work_through_library(BulkWork::Analyse);
+                                        cx.notify();
+                                    })),
+                            ),
                     )
                     .child(
                         div()

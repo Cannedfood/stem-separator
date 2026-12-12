@@ -1,7 +1,14 @@
-//! The song folders in the stems dir, and everything the store reads from and writes to them.
+//! The song folders in the stems dirs, and everything the store reads from and writes to them.
 //!
-//! Which folder is whose is remembered in memory only, from looking at the stems dir: a
-//! folder belongs to the song whose music file its `song.json` names. Every access checks
+//! Every library folder has a stems dir (`<library folder>/stems` unless the settings name
+//! another), whose content mirrors the folders of the library folder: the song folder of
+//! `<library folder>/Album/Song.mp3` is made at `<stems dir>/Album/Song.mp3.stems`. The
+//! stems dir may be the library folder itself; the song folder is then next to the music
+//! file.
+//!
+//! Which folder is whose is remembered in memory only, from looking at the stems dirs: a
+//! folder belongs to the song whose music file its `song.json` names, wherever it is and
+//! whatever it is called. Every access checks
 //! that the folder is still there, so a folder that was deleted (with the app closed or
 //! running) is at once a song that was never opened.
 //!
@@ -26,7 +33,8 @@ use super::{
     Analysis, AutoSection, Beat, Check, Chord, KeyChange, Note, Section, Separation, Stem,
     StemActivity, Store, Track, Word,
 };
-use crate::stem_layout::folder_name;
+use crate::settings::LibraryFolder;
+use crate::stem_layout::song_folder_name;
 use crate::tempo::TempoMap;
 
 /// Modification time and size of a `song.json`: changed means someone wrote to it.
@@ -40,8 +48,8 @@ fn stamp(path: &Path) -> Stamp {
 
 #[derive(Clone, Debug, PartialEq)]
 struct Entry {
-    /// Name of the song's folder in the stems dir.
-    folder: String,
+    /// The song's folder.
+    folder: PathBuf,
     /// The models it has a separation of, by name.
     models: Vec<String>,
     stamp: Stamp,
@@ -53,24 +61,26 @@ struct Found {
     entry: Entry,
 }
 
-/// What the stems dir was last seen to hold.
+/// What the stems dirs were last seen to hold.
 pub(super) struct Songs {
-    pub(super) root: PathBuf,
+    /// The library folders, each with its stems dir.
+    pub(super) folders: Vec<LibraryFolder>,
+    /// Where the folders of songs outside every library folder are made: only a store
+    /// that is gone when it is dropped has one, and it is removed with the store.
+    pub(super) temporary: Option<PathBuf>,
     /// Music file → its folder.
     entries: HashMap<PathBuf, Entry>,
     /// Folders this store wrote to while a look at the stems dir was under way: what that
     /// look saw of them may be out of date.
-    touched: HashSet<String>,
+    touched: HashSet<PathBuf>,
     /// Music files whose folder was found deleted, until someone asks ([`Store::take_reset_songs`]).
     reset: Vec<PathBuf>,
-    /// Remove `root` when the store goes.
-    temporary: bool,
 }
 
 impl Drop for Songs {
     fn drop(&mut self) {
-        if self.temporary {
-            std::fs::remove_dir_all(&self.root).ok();
+        if let Some(root) = &self.temporary {
+            std::fs::remove_dir_all(root).ok();
         }
     }
 }
@@ -119,38 +129,64 @@ fn models_in(dir: &Path) -> Vec<String> {
     models
 }
 
-/// Looks at every folder in the stems dir. `known` says whose a folder was the last time,
-/// which saves reading a `song.json` that has not changed.
-fn scan(root: &Path, known: &HashMap<String, (Stamp, PathBuf)>) -> Vec<Found> {
+/// Looks at every folder below the stems dirs `roots`, however deep, for song folders.
+/// `known` says whose a folder was the last time, which saves reading a `song.json` that
+/// has not changed.
+fn scan(roots: &[PathBuf], known: &HashMap<PathBuf, (Stamp, PathBuf)>) -> Vec<Found> {
     let mut found = Vec::new();
-    for dir in std::fs::read_dir(root).into_iter().flatten().flatten() {
-        let folder = dir.file_name().to_string_lossy().into_owned();
-        let file = dir.path().join(SONG_FILE);
-        let stamp = stamp(&file);
-        if stamp.is_none() {
-            continue;
+    let mut seen_folders = HashSet::new();
+    for root in roots {
+        let mut walk = walkdir::WalkDir::new(root).into_iter();
+        while let Some(entry) = walk.next() {
+            let Ok(entry) = entry else { continue };
+            if !entry.file_type().is_dir() {
+                continue;
+            }
+            let file = entry.path().join(SONG_FILE);
+            let stamp = stamp(&file);
+            if stamp.is_none() {
+                continue;
+            }
+            // Nothing below a song folder is another song's.
+            walk.skip_current_dir();
+            let folder = entry.into_path();
+            // One stems dir inside another: seen once.
+            if !seen_folders.insert(folder.clone()) {
+                continue;
+            }
+            let source = match known.get(&folder) {
+                Some((seen, source)) if *seen == stamp => source.clone(),
+                // A file that cannot be read says nothing: the folder is nobody's.
+                _ => match song_files::read::<Header>(&file) {
+                    Ok(Some(h)) if !h.source.path.is_empty() => PathBuf::from(h.source.path),
+                    _ => continue,
+                },
+            };
+            let models = models_in(&folder);
+            found.push(Found {
+                source,
+                entry: Entry {
+                    folder,
+                    models,
+                    stamp,
+                },
+            });
         }
-        let source = match known.get(&folder) {
-            Some((seen, source)) if *seen == stamp => source.clone(),
-            // A file that cannot be read says nothing: the folder is nobody's.
-            _ => match song_files::read::<Header>(&file) {
-                Ok(Some(h)) if !h.source.path.is_empty() => PathBuf::from(h.source.path),
-                _ => continue,
-            },
-        };
-        let models = models_in(&dir.path());
-        found.push(Found {
-            source,
-            entry: Entry {
-                folder,
-                models,
-                stamp,
-            },
-        });
     }
-    // Two folders that name the same music file: the first by name is the song's.
+    // Two folders that name the same music file: the first by path is the song's.
     found.sort_by(|a, b| a.entry.folder.cmp(&b.entry.folder));
     found
+}
+
+/// Removes the folders from `dir` upwards that are empty, as far as below `root`: what a
+/// song folder that was moved or deleted leaves behind.
+fn remove_empty_folders(mut dir: &Path, root: &Path) {
+    while dir != root && dir.starts_with(root) && std::fs::remove_dir(dir).is_ok() {
+        match dir.parent() {
+            Some(parent) => dir = parent,
+            None => break,
+        }
+    }
 }
 
 /// A name is free for a new folder if nothing is there, or only an empty folder.
@@ -168,14 +204,52 @@ fn now_ms() -> u64 {
 }
 
 impl Songs {
-    pub(super) fn new(root: PathBuf, temporary: bool) -> Self {
+    pub(super) fn new(folders: Vec<LibraryFolder>, temporary: Option<PathBuf>) -> Self {
         Self {
-            root,
+            folders,
+            temporary,
             entries: HashMap::new(),
             touched: HashSet::new(),
             reset: Vec::new(),
-            temporary,
         }
+    }
+
+    /// The stems dirs, each once.
+    pub(super) fn roots(&self) -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> = self.folders.iter().map(|f| f.stems_dir()).collect();
+        roots.extend(self.temporary.clone());
+        roots.sort();
+        roots.dedup();
+        roots
+    }
+
+    /// The stems dir a song's folder belongs in and the place of its music file in the
+    /// library folder: the library folder the file is in (the innermost, if one is inside
+    /// another). `None` for a file outside every library folder.
+    fn home(&self, source: &Path) -> Option<(PathBuf, PathBuf)> {
+        let library = self
+            .folders
+            .iter()
+            .filter(|f| source.starts_with(&f.path))
+            .max_by_key(|f| f.path.components().count());
+        if let Some(library) = library {
+            let rest = source.strip_prefix(&library.path).ok()?;
+            return Some((library.stems_dir(), rest.to_path_buf()));
+        }
+        let root = self.temporary.clone()?;
+        let rest = source
+            .components()
+            .filter(|c| matches!(c, std::path::Component::Normal(_)))
+            .collect();
+        Some((root, rest))
+    }
+
+    /// The stems dir a song folder is in and may be tidied up in: not one that is, or
+    /// holds, a library folder, where every folder is the user's.
+    fn tidy_root(&self, folder: &Path) -> Option<PathBuf> {
+        self.roots().into_iter().find(|root| {
+            folder.starts_with(root) && !self.folders.iter().any(|f| f.path.starts_with(root))
+        })
     }
 
     pub(super) fn temporary() -> Self {
@@ -186,7 +260,7 @@ impl Songs {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::remove_dir_all(&root).ok();
-        Self::new(root, true)
+        Self::new(Vec::new(), Some(root))
     }
 
     /// What a store knows that was just opened, before its first look at the stems dir.
@@ -206,7 +280,7 @@ impl Songs {
         let Some(entry) = self.entries.get(source) else {
             return Lookup::None;
         };
-        let dir = self.root.join(&entry.folder);
+        let dir = entry.folder.clone();
         if dir.join(SONG_FILE).is_file() {
             return Lookup::Found(dir);
         }
@@ -236,28 +310,76 @@ impl Songs {
         changed
     }
 
-    /// A folder name for `track` that no song has and nothing unknown is using. Names that
-    /// differ only in letter case are the same folder on Windows and macOS.
-    fn free_name(&self, track: &Track) -> String {
-        let wanted = folder_name(track);
+    /// A folder for the song of the music file `source`, where it belongs in the stems dir
+    /// of its library folder, that no song has and nothing unknown is using. Names that
+    /// differ only in letter case are the same folder on Windows and macOS. `None` for a
+    /// file outside every library folder.
+    fn free_dir(&self, source: &Path) -> Option<PathBuf> {
+        let (root, rest) = self.home(source)?;
+        let parent = match rest.parent() {
+            Some(parent) => root.join(parent),
+            None => root,
+        };
+        let file = rest.file_name()?.to_string_lossy().into_owned();
         let used: HashSet<String> = self
             .entries
             .values()
-            .map(|e| e.folder.to_lowercase())
+            .map(|e| e.folder.to_string_lossy().to_lowercase())
             .collect();
         (1..)
-            .map(|n| match n {
-                1 => wanted.clone(),
-                n => format!("{wanted} ({n})"),
-            })
-            .find(|name| !used.contains(&name.to_lowercase()) && is_free(&self.root.join(name)))
-            .expect("an endless range")
+            .map(|n| parent.join(song_folder_name(&file, n)))
+            .find(|dir| !used.contains(&dir.to_string_lossy().to_lowercase()) && is_free(dir))
+    }
+
+    /// Whether `folder` is where the song folder of `source` is made, or one of the names
+    /// it gets there when that one is taken.
+    fn is_at_home(&self, source: &Path, folder: &Path) -> bool {
+        let Some((root, rest)) = self.home(source) else {
+            return true;
+        };
+        let parent = match rest.parent() {
+            Some(parent) => root.join(parent),
+            None => root,
+        };
+        let file = rest.file_name().unwrap_or_default().to_string_lossy();
+        folder.parent() == Some(&parent)
+            && (1..10).any(|n| folder.file_name() == Some(song_folder_name(&file, n).as_ref()))
+    }
+
+    /// Moves the folder of a song to where it belongs now that its music file is
+    /// `source`, so that the stems dir goes on mirroring the library folder. Returns where
+    /// the folder is afterwards: where it was, if it could not be moved (another disk, no
+    /// permission). It is the song's either way.
+    fn move_home(&self, source: &Path, folder: &Path) -> PathBuf {
+        if self.is_at_home(source, folder) {
+            return folder.to_path_buf();
+        }
+        let Some(target) = self.free_dir(source) else {
+            return folder.to_path_buf();
+        };
+        let moved = target
+            .parent()
+            .is_some_and(|parent| std::fs::create_dir_all(parent).is_ok())
+            // An empty folder may be in the way; nothing else is (`free_dir`).
+            && (std::fs::remove_dir(&target).is_ok() || !target.exists())
+            && std::fs::rename(folder, &target).is_ok();
+        if !moved {
+            return folder.to_path_buf();
+        }
+        if let (Some(root), Some(parent)) = (self.tidy_root(folder), folder.parent()) {
+            remove_empty_folders(parent, &root);
+        }
+        target
     }
 
     /// Makes the folder of a song that has none, with a `song.json` that says whose it is.
     fn create(&mut self, track: &Track) -> Result<PathBuf> {
-        let name = self.free_name(track);
-        let dir = self.root.join(&name);
+        let dir = self.free_dir(&track.path).ok_or_else(|| {
+            anyhow!(
+                "'{}' is not in a library folder, so there is no stems folder for it",
+                track.path.display()
+            )
+        })?;
         std::fs::create_dir_all(&dir)?;
         let mut source = source_of(track);
         if let Some((size, sha256)) = fingerprint(&track.path) {
@@ -268,22 +390,21 @@ impl Songs {
             ..Default::default()
         };
         song_files::write(&dir.join(SONG_FILE), &song)?;
-        self.adopt(&track.path, &name);
+        self.adopt(&track.path, &dir);
         Ok(dir)
     }
 
     /// Records a folder this store made or wrote to as the song's.
-    fn adopt(&mut self, source: &Path, folder: &str) {
-        let dir = self.root.join(folder);
+    fn adopt(&mut self, source: &Path, folder: &Path) {
         self.entries.insert(
             source.to_path_buf(),
             Entry {
-                folder: folder.to_string(),
-                models: models_in(&dir),
-                stamp: stamp(&dir.join(SONG_FILE)),
+                folder: folder.to_path_buf(),
+                models: models_in(folder),
+                stamp: stamp(&folder.join(SONG_FILE)),
             },
         );
-        self.touched.insert(folder.to_string());
+        self.touched.insert(folder.to_path_buf());
     }
 
     /// After a write to a song's folder: what is known of it is what is there now.
@@ -297,13 +418,10 @@ impl Songs {
     fn dir_for_write(&mut self, track: &Track, mode: Mode) -> Result<PathBuf> {
         match self.lookup(&track.path) {
             Lookup::Found(dir) => Ok(dir),
-            Lookup::Deleted => Err(anyhow!(
-                "the folder of '{}' in the stems folder was deleted",
-                track.title
-            )),
+            Lookup::Deleted => Err(anyhow!("the song folder of '{}' was deleted", track.title)),
             Lookup::None if mode == Mode::Create => self.create(track),
             Lookup::None => Err(anyhow!(
-                "'{}' has no folder in the stems folder (it was deleted, or the song was never opened)",
+                "'{}' has no song folder (it was deleted, or the song was never opened)",
                 track.title
             )),
         }
@@ -426,18 +544,17 @@ impl Store {
     #[profiling::function]
     pub fn disk_usage(&self) -> Result<Vec<SongUsage>> {
         self.rescan_songs();
-        let (root, entries): (PathBuf, Vec<(PathBuf, Entry)>) = {
+        let entries: Vec<(PathBuf, Entry)> = {
             let songs = self.songs.lock();
-            let entries = songs
+            songs
                 .entries
                 .iter()
                 .map(|(source, e)| (source.clone(), e.clone()))
-                .collect();
-            (songs.root.clone(), entries)
+                .collect()
         };
         let mut usage = Vec::new();
         for (source, entry) in entries {
-            let folder = root.join(&entry.folder);
+            let folder = entry.folder.clone();
             let track_id: Option<i64> =
                 rusqlite::OptionalExtension::optional(self.conn.lock().query_row(
                     "SELECT id FROM tracks WHERE path = ?1 AND missing = 0",
@@ -452,7 +569,11 @@ impl Store {
                         format!("{} - {}", song.source.artist, song.source.title)
                     }
                 }
-                _ => entry.folder.clone(),
+                _ => folder
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
             };
             let separations: Vec<(String, u64)> = entry
                 .models
@@ -510,23 +631,22 @@ impl Store {
 
     /// Deletes a song folder with everything in it: stems, analysis and what was edited by
     /// hand. For the folders of songs that are not in the library any more. Refuses
-    /// anything that is not a song folder in the stems dir.
+    /// anything that is not a song folder in a stems dir.
     #[profiling::function]
     pub fn remove_song_folder(&self, folder: &Path) -> Result<()> {
         let mut songs = self.songs.lock();
-        let name = folder
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
         let source = songs
             .entries
             .iter()
-            .find(|(_, e)| e.folder == name)
+            .find(|(_, e)| e.folder == folder)
             .map(|(source, _)| source.clone());
-        let Some(source) = source.filter(|_| folder == songs.root.join(&name)) else {
+        let Some(source) = source else {
             bail!("{} is not a song folder", folder.display());
         };
         std::fs::remove_dir_all(folder)?;
+        if let (Some(root), Some(parent)) = (songs.tidy_root(folder), folder.parent()) {
+            remove_empty_folders(parent, &root);
+        }
         songs.entries.remove(&source);
         songs.reset.push(source);
         self.songs_generation.fetch_add(1, Ordering::Relaxed);
@@ -535,17 +655,33 @@ impl Store {
 
     // ---- the folders ----------------------------------------------------------------------
 
-    /// The stems dir this store keeps the song folders in.
-    pub fn stems_dir(&self) -> PathBuf {
-        self.songs.lock().root.clone()
+    /// The stems dirs this store keeps the song folders in: one for each library folder,
+    /// each once.
+    pub fn stems_dirs(&self) -> Vec<PathBuf> {
+        self.songs.lock().roots()
     }
 
-    /// Looks at the stems dir again: folders that were deleted, added, renamed or edited by
+    /// The library folders and where each keeps its song folders, as the settings have
+    /// them now. The song folders are looked at again: those in a stems dir that is no
+    /// longer one are songs that were never opened, and nothing is moved or deleted.
+    #[profiling::function]
+    pub fn set_library_folders(&self, folders: &[LibraryFolder]) {
+        {
+            let mut songs = self.songs.lock();
+            if songs.folders == folders {
+                return;
+            }
+            songs.folders = folders.to_vec();
+        }
+        self.rescan_songs();
+    }
+
+    /// Looks at the stems dirs again: folders that were deleted, added, renamed or edited by
     /// someone else since the last look. Reading the disk happens without holding up other
     /// users of the store. True if anything changed.
     #[profiling::function]
     pub fn rescan_songs(&self) -> bool {
-        let (root, known) = {
+        let (roots, known) = {
             let mut songs = self.songs.lock();
             songs.touched.clear();
             let known = songs
@@ -553,9 +689,9 @@ impl Store {
                 .iter()
                 .map(|(source, e)| (e.folder.clone(), (e.stamp, source.clone())))
                 .collect();
-            (songs.root.clone(), known)
+            (songs.roots(), known)
         };
-        let found = scan(&root, &known);
+        let found = scan(&roots, &known);
         let changed = self.songs.lock().apply(found);
         if changed {
             self.songs_generation.fetch_add(1, Ordering::Relaxed);
@@ -592,7 +728,8 @@ impl Store {
     /// Gives the folders of songs whose music file is gone to the file they belong to now:
     /// one of `candidates` (files the library has just seen for the first time) with the
     /// size and content the folder remembers. So a music file that was moved or renamed
-    /// keeps its stems, its analysis and what was edited. Returns how many were found.
+    /// keeps its stems, its analysis and what was edited, and its folder moves to where the
+    /// file is now in the library folder. Returns how many were found.
     ///
     /// The old place of the file is a song that was never opened from then on; if a file
     /// with other content appears there, it is a new song.
@@ -600,22 +737,21 @@ impl Store {
     pub fn reattach_moved(&self, candidates: &[PathBuf]) -> Result<usize> {
         // Folders whose file is gone, by the size of that file. Reading the disk happens
         // without holding up other users of the store.
-        let (root, entries): (PathBuf, Vec<(PathBuf, String)>) = {
+        let entries: Vec<(PathBuf, PathBuf)> = {
             let songs = self.songs.lock();
-            let entries = songs
+            songs
                 .entries
                 .iter()
                 .map(|(source, e)| (source.clone(), e.folder.clone()))
-                .collect();
-            (songs.root.clone(), entries)
+                .collect()
         };
         let has_folder: HashSet<&PathBuf> = entries.iter().map(|(source, _)| source).collect();
-        let mut orphans: HashMap<u64, Vec<(PathBuf, String, String)>> = HashMap::new();
+        let mut orphans: HashMap<u64, Vec<(PathBuf, PathBuf, String)>> = HashMap::new();
         for (source, folder) in &entries {
             if source.is_file() {
                 continue;
             }
-            let file = root.join(folder).join(SONG_FILE);
+            let file = folder.join(SONG_FILE);
             let Ok(Some(song)) = song_files::read::<SongFile>(&file) else {
                 continue;
             };
@@ -659,7 +795,7 @@ impl Store {
             {
                 continue;
             }
-            let file = songs.root.join(&folder).join(SONG_FILE);
+            let file = folder.join(SONG_FILE);
             let Some(mut song) = song_files::read::<SongFile>(&file)? else {
                 continue;
             };
@@ -667,6 +803,7 @@ impl Store {
             song_files::write(&file, &song)?;
             songs.entries.remove(&old);
             songs.reset.push(old);
+            let folder = songs.move_home(&new, &folder);
             songs.adopt(&new, &folder);
             moved += 1;
         }
@@ -681,18 +818,17 @@ impl Store {
     /// expect it. Returns how many did.
     #[profiling::function]
     pub fn fingerprint_songs(&self) -> Result<usize> {
-        let (root, entries): (PathBuf, Vec<(PathBuf, String)>) = {
+        let entries: Vec<(PathBuf, PathBuf)> = {
             let songs = self.songs.lock();
-            let entries = songs
+            songs
                 .entries
                 .iter()
                 .map(|(source, e)| (source.clone(), e.folder.clone()))
-                .collect();
-            (songs.root.clone(), entries)
+                .collect()
         };
         let mut done = 0;
         for (source, folder) in entries {
-            let file = root.join(&folder).join(SONG_FILE);
+            let file = folder.join(SONG_FILE);
             let known = matches!(
                 song_files::read::<SongFile>(&file),
                 Ok(Some(song)) if !song.source.sha256.is_empty()

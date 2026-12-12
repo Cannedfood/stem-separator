@@ -92,7 +92,7 @@ fn bench(models_dir: &Path, name: &str, device: Device, seconds: f64) -> Result<
 
 fn open() -> Result<(Settings, Arc<Store>)> {
     let settings = Settings::load(&Settings::default_path())?;
-    let store = Arc::new(Store::open(&settings.db_path(), &settings.stems_dir())?);
+    let store = Arc::new(Store::open(&settings.db_path(), &settings.library_folders)?);
     Ok((settings, store))
 }
 
@@ -175,10 +175,25 @@ fn main() -> Result<()> {
             println!("installed {name} into {}", settings.models_dir().display());
             Ok(())
         }
-        ["scan", folder] => {
-            let (_, store) = open()?;
-            let folder = std::fs::canonicalize(folder)?;
-            let report = with_progress(move |job| scanner::scan(&store, &[folder], job))?;
+        // Scans the library folders; a folder that is named becomes one of them first, since
+        // a song keeps its stems in the stems folder of its library folder.
+        ["scan", rest @ ..] => {
+            let path = Settings::default_path();
+            let mut settings = Settings::load(&path)?;
+            for folder in rest {
+                let folder = std::fs::canonicalize(folder)?;
+                let inside = settings
+                    .library_folders
+                    .iter()
+                    .any(|f| folder.starts_with(&f.path));
+                if !inside && settings.add_library_folder(folder.clone()) {
+                    settings.save(&path)?;
+                    println!("added {} to the library", folder.display());
+                }
+            }
+            let (settings, store) = open()?;
+            let folders = settings.library_paths();
+            let report = with_progress(move |job| scanner::scan(&store, &folders, job))?;
             println!(
                 "found {}, added/updated {}, unchanged {}, missing {}, skipped {}",
                 report.found,
@@ -205,6 +220,63 @@ fn main() -> Result<()> {
                     t.duration_s as u64 % 60
                 );
             }
+            Ok(())
+        }
+        // Every song of the library that has no stems yet, one after another.
+        ["separate", "--all", rest @ ..] => {
+            let (settings, store) = open()?;
+            let model = rest
+                .first()
+                .map(|m| m.to_string())
+                .unwrap_or_else(|| settings.separation.default_model.clone());
+            let todo: Vec<_> = store
+                .search_tracks("")?
+                .into_iter()
+                .filter(|t| !t.separated)
+                .collect();
+            let mut failed = 0;
+            for (i, track) in todo.iter().enumerate() {
+                eprintln!("{} of {}: {}", i + 1, todo.len(), track.title);
+                let (store, settings, model, id) =
+                    (store.clone(), settings.clone(), model.clone(), track.id);
+                let done = with_progress(move |job| {
+                    pipeline::separate_track(&store, &settings, id, &model, job)
+                });
+                if let Err(e) = done {
+                    failed += 1;
+                    eprintln!("  failed: {e:#}");
+                }
+            }
+            println!("separated {} of {} songs", todo.len() - failed, todo.len());
+            Ok(())
+        }
+        // Every song that has stems and was never analysed.
+        ["analyze", "--all"] => {
+            let (settings, store) = open()?;
+            let todo: Vec<_> = store
+                .search_tracks("")?
+                .into_iter()
+                .filter(|t| t.separated && !matches!(store.analysis(t.id), Ok(Some(_))))
+                .collect();
+            let mut failed = 0;
+            for (i, track) in todo.iter().enumerate() {
+                eprintln!("{} of {}: {}", i + 1, todo.len(), track.title);
+                let (store, settings, id) = (store.clone(), settings.clone(), track.id);
+                let done = with_progress(move |job| {
+                    stem_analysis::analyze_track(
+                        &store,
+                        &settings,
+                        id,
+                        stem_analysis::Overwrite::NONE,
+                        job,
+                    )
+                });
+                if let Err(e) = done {
+                    failed += 1;
+                    eprintln!("  failed: {e:#}");
+                }
+            }
+            println!("analysed {} of {} songs", todo.len() - failed, todo.len());
             Ok(())
         }
         ["separate", id, rest @ ..] => {
@@ -448,8 +520,8 @@ fn main() -> Result<()> {
             eprintln!(
                 "usage:\n  stem-cli parity <models_dir> <model> [auto|cpu|gpu]\n  stem-cli bench <models_dir> <model> [auto|cpu|gpu] [seconds]\n  \
                  stem-cli install-model <export_dir> <model>\n  stem-cli load-models <folder>...\n  \
-                 stem-cli scan <folder>\n  stem-cli list [query]\n  stem-cli separate <track_id> [model]\n  \
-                 stem-cli analyze <track_id> [--overwrite[=tempo,sections,chords]]\n  stem-cli midi <track_id> <file.mid>\n  \
+                 stem-cli scan [folder]\n  stem-cli list [query]\n  stem-cli separate <track_id> [model]\n  stem-cli separate --all [model]\n  \
+                 stem-cli analyze <track_id> [--overwrite[=tempo,sections,chords]]\n  stem-cli analyze --all\n  stem-cli midi <track_id> <file.mid>\n  \
                  stem-cli lyrics <track_id> [language]\n  stem-cli play <track_id> [loop_start_s loop_end_s]"
             );
             Ok(())

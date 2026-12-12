@@ -15,7 +15,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use stem_audio::encode::StemFormat;
 use stem_core::jobs::format_eta;
-use stem_core::settings::free_space;
+use stem_core::settings::{LibraryFolder, STEMS_FOLDER, default_models_dir, free_space};
 use stem_core::{Settings, scanner};
 use stem_separation::models::{ANALYSIS_MODELS, ModelManifest, all_models, is_url};
 use stem_separation::setup::{self, Analyzer, RunState, SetupPlan, SetupRun, StepStatus};
@@ -34,9 +34,10 @@ pub struct Wizard {
     folders: Vec<PathBuf>,
     /// Audio files per folder; `None` while counting.
     counts: HashMap<PathBuf, Option<usize>>,
-    data_dir: PathBuf,
-    /// `None` = inside the data folder.
-    stems_dir: Option<PathBuf>,
+    /// Where a library folder keeps its stems, if not in its folder "stems".
+    stems_dirs: HashMap<PathBuf, PathBuf>,
+    /// `None`: the default folder.
+    models_dir: Option<PathBuf>,
     models_now: BTreeSet<String>,
     source: Entity<InputState>,
     separate_library: bool,
@@ -156,8 +157,12 @@ impl Wizard {
             settings_path,
             folders: Vec::new(),
             counts: HashMap::new(),
-            data_dir: base.data_dir.clone(),
-            stems_dir: base.stems_dir.clone(),
+            stems_dirs: base
+                .library_folders
+                .iter()
+                .filter_map(|f| Some((f.path.clone(), f.stems_dir.clone()?)))
+                .collect(),
+            models_dir: base.models_dir.clone(),
             models_now,
             source,
             separate_library: false,
@@ -165,7 +170,7 @@ impl Wizard {
             page: 0,
             base,
         };
-        for folder in this.base.library_folders.clone() {
+        for folder in this.base.library_paths() {
             this.add_folder(folder, cx);
         }
         // Development aid: `STEMSEP_WIZARD=page=3`, `STEMSEP_WIZARD=start` or `=start,all`.
@@ -246,13 +251,47 @@ impl Wizard {
     }
 
     fn models_dir(&self) -> PathBuf {
-        self.data_dir.join("models")
+        self.models_dir.clone().unwrap_or_else(default_models_dir)
     }
 
-    fn stems_dir(&self) -> PathBuf {
-        self.stems_dir
-            .clone()
-            .unwrap_or_else(|| self.data_dir.join("stems"))
+    /// The library folders with where each keeps its stems.
+    fn library_folders(&self) -> Vec<LibraryFolder> {
+        self.folders
+            .iter()
+            .map(|path| LibraryFolder {
+                path: path.clone(),
+                stems_dir: self.stems_dirs.get(path).cloned(),
+            })
+            .collect()
+    }
+
+    /// Asks for the folder the library folder `library` keeps its stems in.
+    fn pick_stems_dir(&mut self, library: PathBuf, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Keep stems here".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(mut paths))) = rx.await {
+                this.update(cx, |this, cx| {
+                    match paths.pop() {
+                        // The default place is not written down as a choice.
+                        Some(chosen) if chosen != library.join(STEMS_FOLDER) => {
+                            this.stems_dirs.insert(library, chosen);
+                        }
+                        Some(_) => {
+                            this.stems_dirs.remove(&library);
+                        }
+                        None => {}
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
     }
 
     fn is_installed(&self, model: &str) -> bool {
@@ -276,9 +315,17 @@ impl Wizard {
         (STEMS_PER_SONG as f64 * self.stem_format().relative_size()) as u64
     }
 
+    /// Roughly what the stems of all songs take, if the library is separated now.
     fn stems_bytes(&self) -> u64 {
+        self.folders.iter().map(|f| self.stems_bytes_of(f)).sum()
+    }
+
+    /// Roughly what the stems of the songs of one library folder take, if the library is
+    /// separated now.
+    fn stems_bytes_of(&self, library: &Path) -> u64 {
+        let songs = self.counts.get(library).copied().flatten().unwrap_or(0);
         if self.separate_library {
-            self.song_count() as u64 * self.stems_per_song()
+            songs as u64 * self.stems_per_song()
         } else {
             0
         }
@@ -287,21 +334,21 @@ impl Wizard {
     /// Things that would make the run fail or ask later. Start stays disabled while any exist.
     fn problems(&self, cx: &App) -> Vec<String> {
         let mut out = Vec::new();
-        for f in &self.folders {
-            if !f.is_dir() {
-                out.push(format!("Library folder not found: {}", f.display()));
+        for f in self.library_folders() {
+            if !f.path.is_dir() {
+                out.push(format!("Library folder not found: {}", f.path.display()));
+            } else if !can_create_in(&f.stems_dir()) {
+                out.push(format!(
+                    "Cannot write to the stems folder of {}: {}. Choose another folder for its stems.",
+                    f.path.display(),
+                    f.stems_dir().display()
+                ));
             }
         }
-        if !can_create_in(&self.data_dir) {
+        if !can_create_in(&self.models_dir()) {
             out.push(format!(
-                "Cannot write to the data folder: {}",
-                self.data_dir.display()
-            ));
-        }
-        if self.stems_dir.is_some() && !can_create_in(&self.stems_dir()) {
-            out.push(format!(
-                "Cannot write to the stems folder: {}",
-                self.stems_dir().display()
+                "Cannot write to the models folder: {}",
+                self.models_dir().display()
             ));
         }
         let source = self.source_text(cx);
@@ -331,35 +378,37 @@ impl Wizard {
                 "Separating the library needs the {default_model} model installed now."
             ));
         }
-        let same_disk = self.stems_dir.is_none();
-        if let Some(free) = free_space(&self.data_dir) {
-            let need = self.model_bytes() + if same_disk { self.stems_bytes() } else { 0 };
-            if need > free {
+        if let Some(free) = free_space(&self.models_dir())
+            && self.model_bytes() > free
+        {
+            out.push(format!(
+                "Not enough space in the models folder: {} needed, {} free.",
+                format_size(self.model_bytes()),
+                format_size(free)
+            ));
+        }
+        // Each stems folder against the songs of its own library folder: two on one disk
+        // are not added up.
+        for f in self.library_folders() {
+            let need = self.stems_bytes_of(&f.path);
+            if let Some(free) = free_space(&f.stems_dir())
+                && need > free
+            {
                 out.push(format!(
-                    "Not enough space in the data folder: {} needed, {} free.",
+                    "Not enough space in the stems folder {}: about {} needed, {} free.",
+                    f.stems_dir().display(),
                     format_size(need),
                     format_size(free)
                 ));
             }
-        }
-        if !same_disk
-            && let Some(free) = free_space(&self.stems_dir())
-            && self.stems_bytes() > free
-        {
-            out.push(format!(
-                "Not enough space in the stems folder: about {} needed, {} free.",
-                format_size(self.stems_bytes()),
-                format_size(free)
-            ));
         }
         out
     }
 
     fn plan(&self, cx: &App) -> SetupPlan {
         let mut settings = self.base.clone();
-        settings.library_folders = self.folders.clone();
-        settings.data_dir = self.data_dir.clone();
-        settings.stems_dir = self.stems_dir.clone();
+        settings.library_folders = self.library_folders();
+        settings.models_dir = self.models_dir.clone();
         let source = self.source_text(cx);
         settings.separation.models_base_url = (!source.is_empty()).then_some(source);
         settings.separation.download_models = if self.models_now.len() == all_models().count() {
@@ -506,6 +555,7 @@ impl Wizard {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.folders.retain(|f| f != &folder);
                                 this.counts.remove(&folder);
+                                this.stems_dirs.remove(&folder);
                                 cx.notify();
                             })),
                     )
@@ -559,45 +609,108 @@ impl Wizard {
                 .map(|b| format!("{} free", format_size(b)))
                 .unwrap_or_else(|| "free space unknown".into())
         };
-        let data_note = format!("Library database and models. {}.", free(&self.data_dir));
-        let stems_note = format!(
-            "Separated stems, roughly {} per song. {}.",
-            format_size(self.stems_per_song()),
-            free(&self.stems_dir())
+        let models_note = format!(
+            "The separation and analysis models. It can be on a network drive that several computers share. {}.",
+            free(&self.models_dir())
         );
-        let custom = self.stems_dir.is_some();
+        let (border, muted_fg) = (cx.theme().border, cx.theme().muted_foreground);
+        let stems_rows: Vec<_> = self
+            .library_folders()
+            .into_iter()
+            .enumerate()
+            .map(|(i, folder)| {
+                let stems = folder.stems_dir();
+                let place = if stems == folder.path {
+                    "Next to each music file".to_string()
+                } else {
+                    stems.display().to_string()
+                };
+                let (library, reset) = (folder.path.clone(), folder.path.clone());
+                div()
+                    .v_flex()
+                    .gap_1()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .truncate()
+                            .child(format!("Stems of {}", folder.path.display())),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().truncate().text_sm().child(place))
+                            .child(div().text_xs().text_color(muted_fg).child(free(&stems)))
+                            .when(folder.stems_dir.is_some(), |d| {
+                                d.child(
+                                    Button::new(("stems-default", i))
+                                        .xsmall()
+                                        .label("Use the default folder")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.stems_dirs.remove(&reset);
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new(("stems-change", i))
+                                    .xsmall()
+                                    .label("Change…")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.pick_stems_dir(library.clone(), cx);
+                                    })),
+                            ),
+                    )
+            })
+            .collect();
+        let custom = self.models_dir.is_some();
         div()
             .v_flex()
             .gap_5()
             .child(Self::heading(
                 "Where should the app keep its data?",
-                "Stems take the most space; put them on a larger disk if you like.",
+                "Each library folder keeps the stems of its songs in a stems folder of its own, laid out like the \
+                 library folder. Stems take the most space; put them on a larger disk if you like.",
                 cx,
             ))
+            .child(
+                div()
+                    .v_flex()
+                    .gap_1()
+                    .child(div().text_sm().child("Stems folders"))
+                    .child(
+                        div()
+                            .v_flex()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(border)
+                            .children(stems_rows)
+                            .when(self.folders.is_empty(), |d| {
+                                d.child(div().p_3().text_sm().text_color(muted_fg).child(
+                                    "No library folders yet. A folder added later keeps its stems in its folder \"stems\".",
+                                ))
+                            }),
+                    )
+                    .child(div().text_xs().text_color(muted_fg).child(format!(
+                        "Roughly {} per song.",
+                        format_size(self.stems_per_song())
+                    ))),
+            )
             .child(self.path_row(
-                "change-data",
-                "Data folder",
-                &self.data_dir.clone(),
-                data_note,
+                "change-models",
+                "Models folder",
+                &self.models_dir(),
+                models_note,
                 cx,
                 |this, _, _, cx| {
-                    this.pick_folders("Use as data folder", false, cx, |this, mut paths, _| {
+                    this.pick_folders("Use as models folder", false, cx, |this, mut paths, _| {
                         if let Some(p) = paths.pop() {
-                            this.data_dir = p;
-                        }
-                    });
-                },
-            ))
-            .child(self.path_row(
-                "change-stems",
-                "Stems folder",
-                &self.stems_dir(),
-                stems_note,
-                cx,
-                |this, _, _, cx| {
-                    this.pick_folders("Use as stems folder", false, cx, |this, mut paths, _| {
-                        if let Some(p) = paths.pop() {
-                            this.stems_dir = Some(p);
+                            this.models_dir = (p != default_models_dir()).then_some(p);
                         }
                     });
                 },
@@ -605,11 +718,11 @@ impl Wizard {
             .when(custom, |d| {
                 d.child(
                     div().h_flex().child(
-                        Button::new("stems-default")
+                        Button::new("models-default")
                             .small()
-                            .label("Keep stems inside the data folder")
+                            .label("Use the default models folder")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.stems_dir = None;
+                                this.models_dir = None;
                                 cx.notify();
                             })),
                     ),
@@ -846,12 +959,19 @@ impl Wizard {
                 },
             ),
             (
-                "Data folder".to_string(),
-                self.data_dir.display().to_string(),
+                "Stems".to_string(),
+                match self.library_folders().as_slice() {
+                    [] => "In the folder \"stems\" of each library folder".to_string(),
+                    folders => folders
+                        .iter()
+                        .map(|f| f.stems_dir().display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                },
             ),
             (
-                "Stems folder".to_string(),
-                self.stems_dir().display().to_string(),
+                "Models folder".to_string(),
+                self.models_dir().display().to_string(),
             ),
             (
                 "Stem format".to_string(),

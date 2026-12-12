@@ -11,7 +11,7 @@ use walkdir::WalkDir;
 
 use crate::covers;
 use crate::jobs::JobHandle;
-use crate::store::{NewTrack, Store};
+use crate::store::{NewTrack, Store, song_files};
 
 pub const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "flac", "wav", "ogg", "oga", "m4a", "aac", "aiff", "aif", "opus",
@@ -37,10 +37,16 @@ pub fn is_audio_file(path: &Path) -> bool {
 }
 
 /// Lists audio files below `folder` (follows no symlinks, ignores unreadable directories).
+/// Song folders are passed over: the stems in them are not music of the library, wherever
+/// the stems dir is (by default it is in the library folder, and it may be the library
+/// folder itself).
 #[profiling::function]
 pub fn find_audio_files(folder: &Path, mut on_found: impl FnMut(usize)) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    for entry in WalkDir::new(folder).into_iter().filter_map(|e| e.ok()) {
+    let walk = WalkDir::new(folder)
+        .into_iter()
+        .filter_entry(|e| !(e.file_type().is_dir() && song_files::is_song_folder(e.path())));
+    for entry in walk.filter_map(|e| e.ok()) {
         if entry.file_type().is_file() && is_audio_file(entry.path()) {
             files.push(entry.into_path());
             on_found(files.len());
@@ -294,6 +300,82 @@ mod tests {
     }
 
     #[test]
+    fn stems_in_a_library_folder_are_not_music_of_the_library() {
+        use crate::settings::LibraryFolder;
+        let dir = library("stems-inside");
+        // The stems dir in the library folder, as it is by default, and a library folder
+        // that is its own stems dir.
+        let (inside, same) = (dir.join("inside"), dir.join("same"));
+        let folders = [
+            LibraryFolder::new(&inside),
+            LibraryFolder {
+                path: same.clone(),
+                stems_dir: Some(same.clone()),
+            },
+        ];
+        let store = Store::open(&dir.join("cache/library.db"), &folders).unwrap();
+        let job = JobHandle::detached();
+        for (library, seed) in [(&inside, 1), (&same, 2)] {
+            std::fs::create_dir_all(library.join("album")).unwrap();
+            write_wav(&library.join("album/song.wav"), seed);
+        }
+        let paths = [inside.clone(), same.clone()];
+        assert_eq!(scan(&store, &paths, &job).unwrap().found, 2);
+        let tracks = store.search_tracks("").unwrap();
+        let mut stems = Vec::new();
+        for (i, track) in tracks.iter().enumerate() {
+            let folder = store.separation_dir(track.id, "htdemucs").unwrap();
+            std::fs::create_dir_all(&folder).unwrap();
+            let stem = folder.join("drums.wav");
+            write_wav(&stem, 10 + i as u8);
+            store
+                .save_separation(track.id, "htdemucs", &[("drums".to_string(), stem.clone())])
+                .unwrap();
+            stems.push(stem);
+        }
+        assert!(
+            stems
+                .iter()
+                .any(|s| s.starts_with(inside.join("stems/album")))
+        );
+        assert!(
+            stems
+                .iter()
+                .any(|s| s.starts_with(same.join("album/song.wav.stems")))
+        );
+        let report = scan(&store, &paths, &job).unwrap();
+        assert_eq!((report.found, report.unchanged), (2, 2));
+        assert_eq!(store.search_tracks("").unwrap().len(), 2);
+
+        // A music file that moves takes its folder along, in either kind of stems dir.
+        for library in [&inside, &same] {
+            std::fs::create_dir_all(library.join("live")).unwrap();
+            std::fs::rename(
+                library.join("album/song.wav"),
+                library.join("live/song.wav"),
+            )
+            .unwrap();
+        }
+        assert_eq!(scan(&store, &paths, &job).unwrap().moved, 2);
+        assert!(
+            inside
+                .join("stems/live/song.wav.stems/htdemucs/drums.wav")
+                .is_file()
+        );
+        assert!(
+            same.join("live/song.wav.stems/htdemucs/drums.wav")
+                .is_file()
+        );
+        // What the move left empty is tidied up in a stems dir, and left alone in the
+        // library folder.
+        assert!(!inside.join("stems/album").exists());
+        assert!(same.join("album").is_dir());
+        assert!(store.search_tracks("").unwrap().iter().all(|t| t.separated));
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn a_moved_file_keeps_its_song_folder() {
         let dir = library("moved");
         let store = Store::open_in_memory().unwrap();
@@ -319,7 +401,10 @@ mod tests {
         assert_eq!((report.missing, report.moved), (1, 1));
         assert!(store.search_tracks("one").unwrap().is_empty());
         let uno = id_of(&store, "uno");
-        assert_eq!(store.song_folder(uno).unwrap(), Some(folder));
+        // The folder went with it, to where the file is now.
+        let moved = folder.parent().unwrap().join("sub/uno.wav.stems");
+        assert_eq!(store.song_folder(uno).unwrap(), Some(moved));
+        assert!(!folder.exists());
         assert_eq!(store.sections(uno).unwrap()[0].name, "Intro");
 
         // A file with other content at the old place is a new song without a folder.
@@ -360,7 +445,7 @@ mod tests {
         assert_eq!(report.moved, 1);
         assert_eq!(
             store.song_folder(id_of(&store, "new")).unwrap(),
-            Some(folder)
+            Some(folder.with_file_name("new.wav.stems"))
         );
         std::fs::remove_dir_all(&dir).ok();
     }

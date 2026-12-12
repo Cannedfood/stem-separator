@@ -78,8 +78,10 @@ happened. Never assume a click landed: look.
 ## Rules
 
 - **Always use a sandbox library**, never the user's real one: point `STEMSEP_CONFIG_DIR` at a
-  config folder of your own (in your scratchpad) whose `settings.toml` sets `data_dir` there
-  too. Without the variable the app opens the user's real library and settings, and what you
+  config folder of your own (in your scratchpad). With it the library database is in
+  `<config folder>/cache` and the models in `<config folder>/models` (a symlink to the
+  repository's `models` works); the stems are in `stems` in each library folder of its
+  `settings.toml`, so those folders have to be yours too. Without the variable the app opens the user's real library and settings, and what you
   click changes their data.
 - Save screenshots and other scratch files in your scratchpad, not in the repository.
 - Stop the session when you are finished (`$H stop`). It does not show up anywhere, so a
@@ -94,7 +96,7 @@ than clicking there:
 
 | Variable | Effect |
 |---|---|
-| `STEMSEP_CONFIG_DIR=<dir>` | Use `<dir>/settings.toml` instead of the user's settings |
+| `STEMSEP_CONFIG_DIR=<dir>` | Use `<dir>/settings.toml`, `<dir>/cache` and `<dir>/models` instead of the user's settings, cache and models |
 | `STEMSEP_OPEN_TRACK=<id>` | Open that song on start |
 | `STEMSEP_OPEN_STEMS_DIALOG=1` | With `STEMSEP_OPEN_TRACK`: open the analysis dialog |
 | `STEMSEP_EXPORT_TO=<dir>` | "Export…" in the export dialog writes into `<dir>` without asking where: the session has no file dialogs |

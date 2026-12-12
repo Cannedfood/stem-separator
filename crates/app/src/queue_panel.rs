@@ -343,6 +343,18 @@ impl Render for QueuePanel {
             .overflow_y_scroll()
             .pb_1()
             .v_flex();
+        // One button cancels everything that runs or waits; it is on the first heading of
+        // such tasks.
+        let is_ended = |section: Section| matches!(section, Section::Failed | Section::Done);
+        let active: Vec<u64> = sections
+            .iter()
+            .filter(|(section, _)| !is_ended(*section))
+            .flat_map(|(_, tasks)| tasks.iter().map(|t| t.id))
+            .collect();
+        let cancel_all_at = sections
+            .iter()
+            .map(|(section, _)| *section)
+            .find(|section| !is_ended(*section));
         for (section, tasks) in &sections {
             let section = *section;
             let collapsed = self.is_collapsed(section);
@@ -352,7 +364,8 @@ impl Render for QueuePanel {
                 section.title(),
                 tasks.len()
             );
-            let ended = matches!(section, Section::Failed | Section::Done);
+            let ended = is_ended(section);
+            let active = active.clone();
             let ids: Vec<u64> = tasks.iter().map(|t| t.id).collect();
             list = list.child(
                 div()
@@ -390,19 +403,14 @@ impl Render for QueuePanel {
                                 })),
                         )
                     })
-                    .when(!ended && ids.len() > 1, |d| {
+                    .when(cancel_all_at == Some(section) && active.len() > 1, |d| {
                         d.child(
-                            Button::new(("queue-cancel-section", section as usize))
+                            Button::new("queue-cancel-all")
                                 .xsmall()
                                 .label("Cancel all")
-                                .tooltip(match section {
-                                    Section::Running => {
-                                        "Cancels every task that runs, and what waits for them"
-                                    }
-                                    _ => "Cancels every task that waits",
-                                })
+                                .tooltip("Cancels every task that runs or waits")
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.backend.jobs.cancel_many(&ids);
+                                    this.backend.jobs.cancel_many(&active);
                                     cx.notify();
                                 })),
                         )

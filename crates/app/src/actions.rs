@@ -113,6 +113,8 @@ pub enum ActionId {
     // Library
     FocusSearch,
     RescanLibrary,
+    SeparateLibrary,
+    AnalyseLibrary,
     AddFolder,
     OpenStorage,
     SortLibrary(TrackOrder),
@@ -658,6 +660,28 @@ fn build() -> Vec<ActionInfo> {
         &[],
     )
     .explain("Finds the songs that were added, changed or removed in the folders of the library.");
+    list.add(
+        SeparateLibrary,
+        "separate-library",
+        "Separate all songs that have no stems",
+        g,
+        Main,
+        &[],
+    )
+    .explain(
+        "Puts every song without stems into the queue, to be separated with the default model \
+         one after another; the analysis follows each separation unless it is turned off in \
+         the settings. The tasks are cancelled in the queue.",
+    );
+    list.add(
+        AnalyseLibrary,
+        "analyse-library",
+        "Analyse all songs that have stems and were never analysed",
+        g,
+        Main,
+        &[],
+    )
+    .explain("Detects tempo, key, chords, sections and notes for every separated song that has none yet.");
     list.add(
         AddFolder,
         "add-folder",

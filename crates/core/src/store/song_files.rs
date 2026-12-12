@@ -1,7 +1,7 @@
 //! The files in a song's folder that hold what the app knows about the song, as JSON.
 //!
 //! ```text
-//! <stems dir>/<Artist - Title>/
+//! <stems dir>/<folders as in the library folder>/<Song.mp3>.stems/
 //!     song.json                 which music file this is; tempo map, sections, chords, key,
 //!                               loudness, key changes, where each stem plays, check findings,
 //!                               the speed and pitch the song is practised at, how the
@@ -36,6 +36,16 @@ pub const NOTES_FILE: &str = "notes.json";
 pub const LYRICS_FILE: &str = "lyrics.json";
 pub const SEPARATION_FILE: &str = "separation.json";
 pub const ORIGINAL_PEAKS_FILE: &str = "original.peaks";
+
+/// Whether `dir` is a song folder: it has a `song.json`.
+pub fn is_song_folder(dir: &Path) -> bool {
+    dir.join(SONG_FILE).is_file()
+}
+
+/// Whether `path` is a song folder or something in one.
+pub fn is_in_song_folder(path: &Path) -> bool {
+    path.ancestors().any(is_song_folder)
+}
 
 /// Version of the layout of these files; written into each of them.
 pub const FORMAT: u32 = 1;

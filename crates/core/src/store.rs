@@ -1,7 +1,8 @@
 //! The library: which songs there are (SQLite), and what is known about each of them (files
-//! in the song's folder in the stems dir, see [`song_files`]).
+//! in the song's folder in the stems dir of its library folder, see [`song_files`]).
 //!
-//! The database only lists the music files that were scanned. Everything the app makes for a
+//! The database only lists the music files that were scanned; it is a cache, which a scan
+//! of the library folders makes again. Everything the app makes for a
 //! song or the user edits (stems, mixer state, tempo map, sections, chords, analysis results,
 //! notes, lyrics) is in the song's folder, and the folders are what is looked at: the
 //! database holds no reference to them. A song whose folder is deleted is a song that was
@@ -19,6 +20,7 @@ mod analysis_steps;
 pub mod song_files;
 mod songs;
 
+use crate::settings::LibraryFolder;
 use songs::Songs;
 pub use songs::{SongUsage, dir_size};
 
@@ -359,9 +361,10 @@ fn track_from_row(row: &rusqlite::Row) -> rusqlite::Result<Track> {
 }
 
 impl Store {
-    /// Opens the library: the database at `path`, and the song folders in `stems_dir`.
+    /// Opens the library: the database at `path`, and the song folders in the stems dirs of
+    /// the library folders.
     #[profiling::function]
-    pub fn open(path: &Path, stems_dir: &Path) -> Result<Self> {
+    pub fn open(path: &Path, folders: &[LibraryFolder]) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -386,7 +389,7 @@ impl Store {
             .parent()
             .map(|dir| dir.join("covers"))
             .unwrap_or_else(|| PathBuf::from("covers"));
-        Self::init(conn, Songs::new(stems_dir.to_path_buf(), false), covers)
+        Self::init(conn, Songs::new(folders.to_vec(), None), covers)
     }
 
     fn version(conn: &Connection) -> Result<i64> {
@@ -649,6 +652,17 @@ mod tests {
     use super::*;
     use crate::tempo::TempoMap;
 
+    impl Store {
+        /// Where a store that is gone when it is dropped keeps its song folders.
+        fn stems_dir(&self) -> PathBuf {
+            self.songs
+                .lock()
+                .temporary
+                .clone()
+                .expect("a temporary store")
+        }
+    }
+
     fn track(path: &str, title: &str, artist: &str) -> NewTrack {
         NewTrack {
             path: path.into(),
@@ -818,7 +832,7 @@ mod tests {
         let (s, id) = one_song();
         fill(&s, id);
         let dir = s.song_folder(id).unwrap().unwrap();
-        assert_eq!(dir, s.stems_dir().join("Queen - Under Pressure"));
+        assert_eq!(dir, s.stems_dir().join("m/a.mp3.stems"));
         let mut files: Vec<String> = walkdir::WalkDir::new(&dir)
             .into_iter()
             .map(|e| e.unwrap())
@@ -855,7 +869,7 @@ mod tests {
 
         // A second store on the same folders (the app, started again) reads the same.
         let again = Store::open_in_memory().unwrap();
-        again.songs.lock().root = s.stems_dir();
+        again.songs.lock().temporary = Some(s.stems_dir());
         let id2 = again
             .upsert_track(&track("/m/other.mp3", "Other", ""))
             .unwrap();
@@ -886,7 +900,7 @@ mod tests {
         assert_eq!(again.stem_activity(id1).unwrap()[0].stem, "bass");
         let bass = &again.separation_for_track(id1).unwrap().unwrap().stems[1];
         assert_eq!((bass.gain_db, bass.muted, bass.soloed), (-6.0, true, false));
-        again.songs.lock().root = PathBuf::from("/nowhere"); // the folder is `s`'s to remove
+        again.songs.lock().temporary = Some(PathBuf::from("/nowhere")); // the folder is `s`'s to remove
     }
 
     #[test]
@@ -945,19 +959,19 @@ mod tests {
     }
 
     #[test]
-    fn one_folder_per_song_named_after_it() {
+    fn one_folder_per_song_where_its_music_file_is() {
         let s = Store::open_in_memory().unwrap();
         let root = s.stems_dir();
         let a = s
-            .upsert_track(&track("/m/a.mp3", "Under Pressure", "Queen"))
+            .upsert_track(&track("/m/Queen/a.mp3", "Under Pressure", "Queen"))
             .unwrap();
         let b = s
-            .upsert_track(&track("/m/b.mp3", "Under Pressure", "Queen"))
+            .upsert_track(&track("/m/Queen/a.flac", "Under Pressure", "Queen"))
             .unwrap();
         let c = s
-            .upsert_track(&track("/m/c.mp3", "under pressure", "QUEEN"))
+            .upsert_track(&track("/m/a.mp3", "Under Pressure", "Queen"))
             .unwrap();
-        let folder = root.join("Queen - Under Pressure");
+        let folder = root.join("m/Queen/a.mp3.stems");
         assert_eq!(
             separate(&s, a, "htdemucs", &["drums"]),
             folder.join("htdemucs")
@@ -971,14 +985,14 @@ mod tests {
             separate(&s, a, "htdemucs_6s", &["drums"]),
             folder.join("htdemucs_6s")
         );
-        // Another song with the same tags, and one that differs only in letter case.
+        // The same song as another file, and a file of the same name in another folder.
         assert_eq!(
             separate(&s, b, "htdemucs", &["drums"]),
-            root.join("Queen - Under Pressure (2)/htdemucs")
+            root.join("m/Queen/a.flac.stems/htdemucs")
         );
         assert_eq!(
             separate(&s, c, "htdemucs", &["drums"]),
-            root.join("QUEEN - under pressure (3)/htdemucs")
+            root.join("m/a.mp3.stems/htdemucs")
         );
         // Each song has its own data.
         s.insert_section(a, "A", 0.0, 1.0, 0).unwrap();
@@ -989,11 +1003,104 @@ mod tests {
 
         // A folder of the wanted name that is not a song's is left alone, unless it is empty.
         let d = s.upsert_track(&track("/m/d.mp3", "Taken", "")).unwrap();
-        std::fs::create_dir_all(root.join("Taken/htdemucs")).unwrap();
-        assert_eq!(s.create_song_folder(d).unwrap(), root.join("Taken (2)"));
+        std::fs::create_dir_all(root.join("m/d.mp3.stems/htdemucs")).unwrap();
+        assert_eq!(
+            s.create_song_folder(d).unwrap(),
+            root.join("m/d.mp3 (2).stems")
+        );
         let e = s.upsert_track(&track("/m/e.mp3", "Empty", "")).unwrap();
-        std::fs::create_dir_all(root.join("Empty")).unwrap();
-        assert_eq!(s.create_song_folder(e).unwrap(), root.join("Empty"));
+        std::fs::create_dir_all(root.join("m/e.mp3.stems")).unwrap();
+        assert_eq!(s.create_song_folder(e).unwrap(), root.join("m/e.mp3.stems"));
+    }
+
+    fn touch(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"audio").unwrap();
+    }
+
+    #[test]
+    fn each_library_folder_has_its_own_stems_dir_that_mirrors_it() {
+        let dir = std::env::temp_dir().join(format!("stem-mirror-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        // One with its stems in the default place, one with them elsewhere, and one whose
+        // stems dir is the library folder itself.
+        let (plain, far, same) = (dir.join("plain"), dir.join("far"), dir.join("same"));
+        let folders = [
+            LibraryFolder::new(&plain),
+            LibraryFolder {
+                path: far.clone(),
+                stems_dir: Some(dir.join("disk/stems of far")),
+            },
+            LibraryFolder {
+                path: same.clone(),
+                stems_dir: Some(same.clone()),
+            },
+        ];
+        let db = dir.join("cache/library.db");
+        let s = Store::open(&db, &folders).unwrap();
+        let mut ids = Vec::new();
+        for library in [&plain, &far, &same] {
+            let file = library.join("Queen/Hot Space/Under Pressure.mp3");
+            touch(&file);
+            let name = file.to_string_lossy().into_owned();
+            ids.push(
+                s.upsert_track(&track(&name, "Under Pressure", "Queen"))
+                    .unwrap(),
+            );
+        }
+        let song = "Queen/Hot Space/Under Pressure.mp3.stems";
+        let expected = [
+            plain.join("stems").join(song),
+            dir.join("disk/stems of far").join(song),
+            // Next to the music file, which is still a file.
+            same.join(song),
+        ];
+        for (id, folder) in ids.iter().zip(&expected) {
+            assert_eq!(
+                &separate(&s, *id, "htdemucs", &["drums"]),
+                &folder.join("htdemucs")
+            );
+            assert!(s.track(*id).unwrap().unwrap().separated);
+        }
+        assert!(same.join("Queen/Hot Space/Under Pressure.mp3").is_file());
+        assert_eq!(s.stems_dirs().len(), 3);
+
+        // The app, started again, finds them all, however deep they are.
+        drop(s);
+        let s = Store::open(&db, &folders).unwrap();
+        for (id, folder) in ids.iter().zip(&expected) {
+            assert_eq!(s.song_folder(*id).unwrap().as_ref(), Some(folder));
+            assert_eq!(s.separated_models(*id).unwrap(), ["htdemucs"]);
+        }
+        assert_eq!(s.disk_usage().unwrap().len(), 3);
+
+        // A music file outside every library folder has nowhere to keep its data.
+        let stray = s.upsert_track(&track("/elsewhere/x.mp3", "X", "")).unwrap();
+        let refused = s.create_song_folder(stray).unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("library folder"),
+            "{refused:#}"
+        );
+
+        // The stems dir of a library folder is changed in the settings: nothing is moved,
+        // and the song is one that was never opened until its folder is in the new place.
+        let mut changed = folders.to_vec();
+        changed[0].stems_dir = Some(dir.join("new place"));
+        s.set_library_folders(&changed);
+        assert!(s.song_folder(ids[0]).unwrap().is_none());
+        assert!(expected[0].is_dir());
+        assert!(s.song_folder(ids[1]).unwrap().is_some());
+        s.set_library_folders(&folders);
+        assert_eq!(s.song_folder(ids[0]).unwrap().as_ref(), Some(&expected[0]));
+
+        // A song folder that is deleted takes the folders it leaves empty with it, but
+        // never a folder of the library.
+        s.remove_song_folder(&expected[0]).unwrap();
+        assert!(plain.join("stems").is_dir() && !plain.join("stems/Queen").exists());
+        s.remove_song_folder(&expected[2]).unwrap();
+        assert!(same.join("Queen/Hot Space/Under Pressure.mp3").is_file());
+        drop(s);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -1007,12 +1114,12 @@ mod tests {
             .unwrap();
         assert_eq!(same, id);
         s.insert_section(id, "Outro", 10.0, 20.0, 1).unwrap();
-        let dir = root.join("Queen - Under Pressure");
+        let dir = root.join("m/a.mp3.stems");
         assert_eq!(s.song_folder(id).unwrap(), Some(dir.clone()));
         let text = std::fs::read_to_string(dir.join("song.json")).unwrap();
         assert!(text.contains("Under Pressure (Live)") && text.contains("\"/m/a.mp3\""));
 
-        // Renamed by hand while the app runs: found again at the next look, with everything.
+        // Renamed and moved by hand while the app runs: found again at the next look, with everything.
         std::fs::rename(&dir, root.join("My favourite")).unwrap();
         assert!(s.rescan_songs());
         assert_eq!(s.song_folder(id).unwrap(), Some(root.join("My favourite")));
@@ -1023,7 +1130,7 @@ mod tests {
             "renamed, not deleted"
         );
 
-        // A copy of the folder names the same music file: the first by name is the song's,
+        // A copy of the folder names the same music file: the first by path is the song's,
         // and another song never gets either of them.
         let copy = root.join("A copy");
         std::fs::create_dir_all(&copy).unwrap();
@@ -1034,19 +1141,19 @@ mod tests {
         let other = s.upsert_track(&track("/m/b.mp3", "A copy", "")).unwrap();
         assert_eq!(
             s.create_song_folder(other).unwrap(),
-            root.join("A copy (2)")
+            root.join("m/b.mp3.stems")
         );
 
         // A song file that cannot be read makes the folder nobody's; nothing is overwritten.
-        std::fs::write(root.join("A copy (2)/song.json"), "{ oops").unwrap();
+        std::fs::write(root.join("m/b.mp3.stems/song.json"), "{ oops").unwrap();
         s.rescan_songs();
         assert!(s.song_folder(other).unwrap().is_none());
         assert_eq!(
             s.create_song_folder(other).unwrap(),
-            root.join("A copy (3)")
+            root.join("m/b.mp3 (2).stems")
         );
         assert_eq!(
-            std::fs::read_to_string(root.join("A copy (2)/song.json")).unwrap(),
+            std::fs::read_to_string(root.join("m/b.mp3.stems/song.json")).unwrap(),
             "{ oops"
         );
     }
@@ -1124,7 +1231,11 @@ mod tests {
             s.update_stem_mix(id, "htdemucs", "bass", 0.0, false, false)
                 .is_err()
         );
-        assert!(!root.exists() || std::fs::read_dir(&root).unwrap().next().is_none());
+        let files = walkdir::WalkDir::new(&root)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.file_type().is_file());
+        assert_eq!(files.count(), 0);
         assert_never_opened(&s, id);
 
         // The same with the deletion noticed by a look at the stems dir first.
@@ -1402,7 +1513,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("stem-original-mix-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
-        let (db, stems) = (dir.join("library.db"), dir.join("stems"));
+        let db = dir.join("library.db");
+        let stems = [LibraryFolder {
+            path: "/m".into(),
+            stems_dir: Some(dir.join("stems")),
+        }];
         let s = Store::open(&db, &stems).unwrap();
         let a = s.upsert_track(&track("/m/a.mp3", "Song A", "X")).unwrap();
         let b = s.upsert_track(&track("/m/b.mp3", "Song B", "X")).unwrap();
@@ -1445,7 +1560,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("stem-practice-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
-        let (db, stems) = (dir.join("library.db"), dir.join("stems"));
+        let db = dir.join("library.db");
+        let stems = [LibraryFolder {
+            path: "/m".into(),
+            stems_dir: Some(dir.join("stems")),
+        }];
         let slow = Practice {
             speed_percent: 70,
             pitch_semitones: -2,
@@ -1595,7 +1714,7 @@ mod tests {
             )
             .unwrap();
         }
-        let s = Store::open(&db, &dir.join("stems")).unwrap();
+        let s = Store::open(&db, &[]).unwrap();
         assert_eq!(Store::version(&s.conn.lock()).unwrap(), VERSION);
         // The track is still there and found, with nothing in the new fields yet.
         let found = s.search_tracks("old").unwrap();
@@ -1682,7 +1801,7 @@ mod tests {
             .unwrap();
         }
         for _ in 0..2 {
-            let s = Store::open(&db, &dir.join("stems")).unwrap();
+            let s = Store::open(&db, &[]).unwrap();
             assert!(s.search_tracks("").unwrap().is_empty());
             assert_eq!(Store::version(&s.conn.lock()).unwrap(), VERSION);
         }
@@ -1706,7 +1825,7 @@ mod tests {
             .unwrap()
             .pragma_update(None, "user_version", VERSION + 1)
             .unwrap();
-        let error = Store::open(&db, &dir.join("stems")).err().unwrap();
+        let error = Store::open(&db, &[]).err().unwrap();
         assert!(format!("{error:#}").contains("newer version"));
         // Nothing was changed or moved.
         assert!(db.is_file());

@@ -173,11 +173,10 @@ fn execute(plan: &SetupPlan, run: &SetupRun) {
     job.set_message("Creating folders");
     let mut store = None;
     let prepared = (|| -> anyhow::Result<Store> {
-        std::fs::create_dir_all(&settings.data_dir)?;
+        // The stems folders are made when the first song of a library folder gets one.
         std::fs::create_dir_all(settings.models_dir())?;
-        std::fs::create_dir_all(settings.stems_dir())?;
         job.set_message("Opening database");
-        let store = Store::open(&settings.db_path(), &settings.stems_dir())?;
+        let store = Store::open(&settings.db_path(), &settings.library_folders)?;
         // Saved now so the chosen locations survive a cancelled or interrupted run;
         // `setup_completed` is only set at the very end.
         let mut partial = settings.clone();
@@ -209,7 +208,7 @@ fn execute(plan: &SetupPlan, run: &SetupRun) {
     } else {
         run.begin(STEP_SCAN);
         let job = run.job(STEP_SCAN);
-        match scanner::scan(&store, &settings.library_folders, &job) {
+        match scanner::scan(&store, &settings.library_paths(), &job) {
             Ok(report) => {
                 for (path, why) in report.skipped {
                     run.warn(STEP_SCAN, format!("Skipped {}: {why}", path.display()));
@@ -369,8 +368,9 @@ mod tests {
         std::fs::create_dir_all(&music).unwrap();
         std::fs::write(music.join("broken.mp3"), b"not audio").unwrap();
         let settings = Settings {
-            data_dir: dir.join("data"),
-            library_folders: vec![music],
+            cache_dir: Some(dir.join("cache")),
+            models_dir: Some(dir.join("models")),
+            library_folders: vec![music.into()],
             // No model source, so nothing is downloaded: the default is a real server.
             separation: stem_core::settings::SeparationSettings {
                 models_base_url: None,
@@ -405,7 +405,7 @@ mod tests {
         assert_eq!(run.warning_count(), 2);
         let saved = Settings::load(&settings_path).unwrap();
         assert!(saved.setup_completed);
-        assert!(dir.join("data/library.db").exists());
+        assert!(dir.join("cache/library.db").exists());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -13,7 +13,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use stem_audio::encode::StemFormat;
 use stem_core::Settings;
-use stem_core::settings::free_space;
+use stem_core::settings::{LibraryFolder, STEMS_FOLDER, default_models_dir, free_space};
 use stem_separation::models::{ANALYSIS_MODELS, CATALOG, CatalogEntry, ModelManifest, is_url};
 
 use crate::actions::{ActionId, Step, tip};
@@ -60,9 +60,9 @@ pub struct SettingsView {
     backend: Rc<Backend>,
     settings_path: PathBuf,
     original: Settings,
-    folders: Vec<PathBuf>,
-    data_dir: PathBuf,
-    stems_dir: Option<PathBuf>,
+    folders: Vec<LibraryFolder>,
+    /// `None`: the default folder.
+    models_dir: Option<PathBuf>,
     default_model: String,
     device: String,
     stem_format: StemFormat,
@@ -127,8 +127,7 @@ impl SettingsView {
             scroll: ScrollHandle::new(),
             settings_path,
             folders: settings.library_folders.clone(),
-            data_dir: settings.data_dir.clone(),
-            stems_dir: settings.stems_dir.clone(),
+            models_dir: settings.models_dir.clone(),
             default_model: settings.separation.default_model.clone(),
             device: device_choice(&settings.separation.device).0.to_string(),
             stem_format: StemFormat::from_setting(&settings.separation.stem_format),
@@ -141,10 +140,36 @@ impl SettingsView {
         }
     }
 
-    fn stems_dir(&self) -> PathBuf {
-        self.stems_dir
-            .clone()
-            .unwrap_or_else(|| self.data_dir.join("stems"))
+    fn models_dir(&self) -> PathBuf {
+        self.models_dir.clone().unwrap_or_else(default_models_dir)
+    }
+
+    /// Asks for the folder the library folder `i` keeps its stems and song data in.
+    fn pick_stems_dir(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(library) = self.folders.get(i).map(|f| f.path.clone()) else {
+            return;
+        };
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Keep stems here".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(mut paths))) = rx.await {
+                this.update(cx, |this, cx| {
+                    let folder = this.folders.iter_mut().find(|f| f.path == library);
+                    if let (Some(folder), Some(chosen)) = (folder, paths.pop()) {
+                        // The default place is not written down as a choice.
+                        folder.stems_dir =
+                            (chosen != folder.path.join(STEMS_FOLDER)).then_some(chosen);
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
     }
 
     fn source_text(&self, cx: &App) -> String {
@@ -154,8 +179,7 @@ impl SettingsView {
     fn edited(&self, cx: &App) -> Settings {
         let mut s = self.original.clone();
         s.library_folders = self.folders.clone();
-        s.data_dir = self.data_dir.clone();
-        s.stems_dir = self.stems_dir.clone();
+        s.models_dir = self.models_dir.clone();
         s.separation.default_model = self.default_model.clone();
         s.analysis.auto = self.auto_analysis;
         s.queue.clear_done_after_s = self.clear_done_after;
@@ -177,20 +201,20 @@ impl SettingsView {
     fn problems(&self, cx: &App) -> Vec<String> {
         let mut out = Vec::new();
         for f in &self.folders {
-            if !f.is_dir() {
-                out.push(format!("Library folder not found: {}", f.display()));
+            if !f.path.is_dir() {
+                out.push(format!("Library folder not found: {}", f.path.display()));
+            } else if !can_create_in(&f.stems_dir()) {
+                out.push(format!(
+                    "Cannot write to the stems folder of {}: {}. Choose another folder for its stems.",
+                    f.path.display(),
+                    f.stems_dir().display()
+                ));
             }
         }
-        if !can_create_in(&self.data_dir) {
+        if !can_create_in(&self.models_dir()) {
             out.push(format!(
-                "Cannot write to the data folder: {}",
-                self.data_dir.display()
-            ));
-        }
-        if self.stems_dir.is_some() && !can_create_in(&self.stems_dir()) {
-            out.push(format!(
-                "Cannot write to the stems folder: {}",
-                self.stems_dir().display()
+                "Cannot write to the models folder: {}",
+                self.models_dir().display()
             ));
         }
         let source = self.source_text(cx);
@@ -253,7 +277,7 @@ impl SettingsView {
     fn model_settings_unsaved(&self, cx: &App) -> bool {
         let saved = &self.original;
         let source = self.source_text(cx);
-        self.data_dir != saved.data_dir
+        self.models_dir != saved.models_dir
             || source
                 != saved
                     .separation
@@ -276,7 +300,7 @@ impl SettingsView {
         let theme = cx.theme();
         let (muted_fg, danger) = (theme.muted_foreground, theme.danger);
         let name = m.name;
-        let installed = ModelManifest::is_installed(&self.data_dir.join("models"), name);
+        let installed = ModelManifest::is_installed(&self.models_dir(), name);
         let job = self.backend.jobs.find(&Backend::model_key(name));
         let state = model_state(installed, job.as_ref());
         let text = |t: String| div().text_xs().text_color(muted_fg).child(t);
@@ -286,7 +310,7 @@ impl SettingsView {
                 .label(label)
                 .disabled(unsaved)
                 .tooltip(if unsaved {
-                    "Save the settings first: the data folder or the model source was changed"
+                    "Save the settings first: the models folder or the model source was changed"
                 } else {
                     "Fetch the model now instead of when it is first used"
                 })
@@ -450,8 +474,16 @@ impl Render for SettingsView {
                 .map(|b| format!("{} free", format_size(b)))
                 .unwrap_or_else(|| "free space unknown".into())
         };
-        let moved = self.data_dir != self.original.data_dir
-            || self.stems_dir() != self.original.stems_dir();
+        // A stems folder that was changed, of a library folder that was there before.
+        let stems_moved = self.folders.iter().any(|f| {
+            let before = self
+                .original
+                .library_folders
+                .iter()
+                .find(|o| o.path == f.path);
+            before.is_some_and(|o| o.stems_dir() != f.stems_dir())
+        });
+        let models_moved = self.models_dir() != self.original.models_dir();
         let problems = self.problems(cx);
         let blocked = !problems.is_empty();
         let unsaved = self.model_settings_unsaved(cx);
@@ -461,30 +493,82 @@ impl Render for SettingsView {
             .iter()
             .enumerate()
             .map(|(i, folder)| {
-                let folder = folder.clone();
+                let path = folder.path.clone();
+                let stems = folder.stems_dir();
+                let chosen = folder.stems_dir.is_some();
+                let place = if stems == path {
+                    "Stems: next to each music file".to_string()
+                } else {
+                    format!("Stems: {}", stems.display())
+                };
                 div()
-                    .h_flex()
-                    .gap_3()
+                    .v_flex()
+                    .gap_1()
                     .px_3()
                     .py_2()
                     .border_b_1()
                     .border_color(border)
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .child(folder.display().to_string()),
+                            .h_flex()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .child(path.display().to_string()),
+                            )
+                            .child(
+                                Button::new(("remove-folder", i))
+                                    .xsmall()
+                                    .label("Remove")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.folders.retain(|f| f.path != path);
+                                        cx.notify();
+                                    })),
+                            ),
                     )
                     .child(
-                        Button::new(("remove-folder", i))
-                            .xsmall()
-                            .label("Remove")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.folders.retain(|f| f != &folder);
-                                cx.notify();
-                            })),
+                        div()
+                            .h_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(muted_fg)
+                                    .child(format!("{place} ({})", free(&stems))),
+                            )
+                            .when(chosen, |d| {
+                                d.child(
+                                    Button::new(("stems-default", i))
+                                        .xsmall()
+                                        .label("Use the default folder")
+                                        .tooltip("Keep the stems in the folder \"stems\" of this library folder")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(f) = this.folders.get_mut(i) {
+                                                f.stems_dir = None;
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new(("stems-change", i))
+                                    .xsmall()
+                                    .label("Change stems folder…")
+                                    .tooltip(
+                                        "Where the stems and what is known about the songs of this \
+                                         folder are kept. It may be the library folder itself.",
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.pick_stems_dir(i, cx);
+                                    })),
+                            ),
                     )
             })
             .collect();
@@ -587,15 +671,24 @@ impl Render for SettingsView {
                     .v_flex()
                     .flex_shrink_0()
                     .gap_3()
-                    .child(Self::section("Library folders", Some("Songs in removed folders disappear from the library; their stems stay on disk.".into()), cx))
+                    .child(Self::section(
+                        "Library folders",
+                        Some(
+                            "Each folder keeps the stems of its songs, and what is known about them, in a stems \
+                             folder of its own, laid out like the library folder. Songs in removed folders \
+                             disappear from the library; their stems stay on disk."
+                                .into(),
+                        ),
+                        cx,
+                    ))
                     .child(div().v_flex().rounded_md().border_1().border_color(border).children(folder_rows).when(self.folders.is_empty(), |d| {
                         d.child(div().p_4().text_sm().text_color(muted_fg).child("No folders"))
                     }))
                     .child(div().h_flex().child(Button::new("add-folder").label("Add folder…").on_click(cx.listener(|this, _, _, cx| {
                         this.pick("Add to library", true, cx, |this, paths| {
                             for p in paths {
-                                if !this.folders.contains(&p) {
-                                    this.folders.push(p);
+                                if !this.folders.iter().any(|f| f.path == p) {
+                                    this.folders.push(LibraryFolder::new(p));
                                 }
                             }
                         });
@@ -608,51 +701,53 @@ impl Render for SettingsView {
                     .gap_3()
                     .child(Self::section("Storage", None, cx))
                     .child(self.path_row(
-                        "change-data",
-                        "Data folder",
-                        self.data_dir.clone(),
-                        format!("Library database and models. {}.", free(&self.data_dir)),
+                        "change-models",
+                        "Models folder",
+                        self.models_dir(),
+                        format!(
+                            "The separation and analysis models. It can be on a network drive that several computers share. {}.",
+                            free(&self.models_dir())
+                        ),
                         cx,
                         |this, _, _, cx| {
-                            this.pick("Use as data folder", false, cx, |this, mut paths| {
+                            this.pick("Use as models folder", false, cx, |this, mut paths| {
                                 if let Some(p) = paths.pop() {
-                                    this.data_dir = p;
+                                    this.models_dir = (p != default_models_dir()).then_some(p);
                                 }
                             });
                         },
                     ))
-                    .child(self.path_row(
-                        "change-stems",
-                        "Stems folder",
-                        self.stems_dir(),
-                        format!("Separated stems. {}.", free(&self.stems_dir())),
-                        cx,
-                        |this, _, _, cx| {
-                            this.pick("Use as stems folder", false, cx, |this, mut paths| {
-                                if let Some(p) = paths.pop() {
-                                    this.stems_dir = Some(p);
-                                }
-                            });
-                        },
-                    ))
-                    .when(self.stems_dir.is_some(), |d| {
-                        d.child(div().h_flex().child(Button::new("stems-default").small().label("Keep stems inside the data folder").on_click(
+                    .when(self.models_dir.is_some(), |d| {
+                        d.child(div().h_flex().child(Button::new("models-default").small().label("Use the default models folder").on_click(
                             cx.listener(|this, _, _, cx| {
-                                this.stems_dir = None;
+                                this.models_dir = None;
                                 cx.notify();
                             }),
                         )))
                     })
+                    .when(models_moved, |d| {
+                        d.child(div().text_sm().text_color(warning).child(
+                            "The models are not moved: those that are not in the new folder are downloaded again when they are needed. Move the files yourself to keep them.",
+                        ))
+                    })
+                    .child(div().text_xs().text_color(muted_fg).child(format!(
+                        "Settings: {}",
+                        self.settings_path.display()
+                    )))
+                    .child(div().text_xs().text_color(muted_fg).child(format!(
+                        "List of songs and covers: {} (a cache; if it is deleted, the next scan of the library folders makes it again)",
+                        self.original.db_path().parent().unwrap_or(Path::new("")).display()
+                    )))
                     .child(stem_format_choice(self.stem_format, cx, |this, format| {
                         this.stem_format = format;
                     }))
                     .child(div().text_xs().text_color(muted_fg).child(
                         "Used for stems made from now on. Existing stems stay as they are until a song is separated again.",
                     ))
-                    .when(moved, |d| {
+                    .when(stems_moved, |d| {
                         d.child(div().text_sm().text_color(warning).child(
-                            "Existing data is not moved. A new data folder starts with an empty library and no models; \
-                             a new stems folder only receives stems made from now on. Move the files yourself to keep them.",
+                            "Existing stems are not moved. A new stems folder starts empty: the songs of that library folder \
+                             show as not separated until the content of the old stems folder is moved into it.",
                         ))
                     }),
             )

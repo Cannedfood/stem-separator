@@ -12,14 +12,122 @@ fn project_dirs() -> ProjectDirs {
     ProjectDirs::from("", "", "stem-separator").expect("no home directory")
 }
 
+/// `STEMSEP_CONFIG_DIR`: one folder that holds everything the app keeps outside the library
+/// folders (used for development and tests), instead of the folders of the system.
+fn sandbox() -> Option<PathBuf> {
+    std::env::var_os("STEMSEP_CONFIG_DIR").map(PathBuf::from)
+}
+
+/// Where the settings file is: the config folder of the system
+/// (`~/.config/stem-separator`, `~/Library/Application Support/stem-separator`,
+/// `%APPDATA%\stem-separator\config`).
+pub fn config_dir() -> PathBuf {
+    sandbox().unwrap_or_else(|| project_dirs().config_dir().to_path_buf())
+}
+
+/// Where what can be made again is kept (the library database, the covers): the cache
+/// folder of the system (`~/.cache/stem-separator`, `~/Library/Caches/stem-separator`,
+/// `%LOCALAPPDATA%\stem-separator\cache`). Deleting it loses nothing: the next scan of the
+/// library folders fills it again.
+pub fn cache_dir() -> PathBuf {
+    match sandbox() {
+        Some(dir) => dir.join("cache"),
+        None => project_dirs().cache_dir().to_path_buf(),
+    }
+}
+
+/// Where the models are unless the settings name another folder: `models` in the data
+/// folder of the system (`~/.local/share/stem-separator`,
+/// `~/Library/Application Support/stem-separator`, `%APPDATA%\stem-separator\data`).
+pub fn default_models_dir() -> PathBuf {
+    match sandbox() {
+        Some(dir) => dir.join("models"),
+        None => project_dirs().data_dir().join("models"),
+    }
+}
+
+/// Name of the folder a library folder keeps its song data in, unless another is chosen.
+pub const STEMS_FOLDER: &str = "stems";
+
+/// A folder of music files, and where what the app makes for them is kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LibraryFolder {
+    pub path: PathBuf,
+    /// Overrides `<path>/stems`. May be the library folder itself: the folder of a song is
+    /// then next to its music file.
+    pub stems_dir: Option<PathBuf>,
+}
+
+impl LibraryFolder {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            stems_dir: None,
+        }
+    }
+
+    /// The folder the song folders of this library folder are in; its content mirrors the
+    /// folders of the library folder.
+    pub fn stems_dir(&self) -> PathBuf {
+        self.stems_dir
+            .clone()
+            .unwrap_or_else(|| self.path.join(STEMS_FOLDER))
+    }
+}
+
+impl From<PathBuf> for LibraryFolder {
+    fn from(path: PathBuf) -> Self {
+        Self::new(path)
+    }
+}
+
+/// In the settings file a library folder is its path, or a table with `path` and
+/// `stems_dir` if its stems are kept somewhere else.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum LibraryFolderRepr {
+    Path(PathBuf),
+    Table {
+        path: PathBuf,
+        #[serde(default)]
+        stems_dir: Option<PathBuf>,
+    },
+}
+
+impl Serialize for LibraryFolder {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match &self.stems_dir {
+            None => LibraryFolderRepr::Path(self.path.clone()),
+            Some(stems) => LibraryFolderRepr::Table {
+                path: self.path.clone(),
+                stems_dir: Some(stems.clone()),
+            },
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for LibraryFolder {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match LibraryFolderRepr::deserialize(deserializer)? {
+            LibraryFolderRepr::Path(path) => Self::new(path),
+            LibraryFolderRepr::Table { path, stems_dir } => Self { path, stems_dir },
+        })
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// Holds the database and (by default) models and stems.
-    pub data_dir: PathBuf,
-    /// Overrides `<data_dir>/stems`.
-    pub stems_dir: Option<PathBuf>,
-    pub library_folders: Vec<PathBuf>,
+    /// The folders of music files, each with the folder its song data is kept in.
+    pub library_folders: Vec<LibraryFolder>,
+    /// Where the models are, if not in [`default_models_dir`]: a network drive, say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub models_dir: Option<PathBuf>,
+    /// Used instead of [`cache_dir`] by tests and tools that make a library that is not
+    /// the user's. Never in the settings file.
+    #[serde(skip)]
+    pub cache_dir: Option<PathBuf>,
     pub setup_completed: bool,
     /// The library and queue on the left are hidden, leaving the whole window to the song.
     pub sidebar_collapsed: bool,
@@ -134,9 +242,9 @@ impl AudioSettings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            data_dir: project_dirs().data_dir().to_path_buf(),
-            stems_dir: None,
             library_folders: Vec::new(),
+            models_dir: None,
+            cache_dir: None,
             setup_completed: false,
             sidebar_collapsed: false,
             library_order: "artist".into(),
@@ -176,13 +284,9 @@ impl Default for AudioSettings {
 }
 
 impl Settings {
-    /// The one fixed location: `settings.toml` in the OS config directory.
-    /// `STEMSEP_CONFIG_DIR` overrides the directory (used for development and tests).
+    /// The one fixed location: `settings.toml` in [`config_dir`].
     pub fn default_path() -> PathBuf {
-        if let Some(dir) = std::env::var_os("STEMSEP_CONFIG_DIR") {
-            return PathBuf::from(dir).join("settings.toml");
-        }
-        project_dirs().config_dir().join("settings.toml")
+        config_dir().join("settings.toml")
     }
 
     /// Loads settings, falling back to defaults if the file does not exist.
@@ -213,18 +317,34 @@ impl Settings {
         Ok(())
     }
 
+    /// The library database: the list of music files, which a scan makes again.
     pub fn db_path(&self) -> PathBuf {
-        self.data_dir.join("library.db")
+        self.cache_dir
+            .clone()
+            .unwrap_or_else(cache_dir)
+            .join("library.db")
     }
 
     pub fn models_dir(&self) -> PathBuf {
-        self.data_dir.join("models")
+        self.models_dir.clone().unwrap_or_else(default_models_dir)
     }
 
-    pub fn stems_dir(&self) -> PathBuf {
-        self.stems_dir
-            .clone()
-            .unwrap_or_else(|| self.data_dir.join("stems"))
+    /// The folders of music files, without where their song data is.
+    pub fn library_paths(&self) -> Vec<PathBuf> {
+        self.library_folders
+            .iter()
+            .map(|f| f.path.clone())
+            .collect()
+    }
+
+    /// Adds a library folder, with its song data in the default place. False if it is one
+    /// already.
+    pub fn add_library_folder(&mut self, path: PathBuf) -> bool {
+        let new = !self.library_folders.iter().any(|f| f.path == path);
+        if new {
+            self.library_folders.push(LibraryFolder::new(path));
+        }
+        new
     }
 }
 
@@ -259,14 +379,35 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("stem-settings-{}", std::process::id()));
         let path = dir.join("settings.toml");
         let mut s = Settings::default();
-        s.library_folders.push("/music".into());
+        s.library_folders.push(LibraryFolder::new("/music"));
+        s.library_folders.push(LibraryFolder {
+            path: "/more".into(),
+            stems_dir: Some("/big disk/stems".into()),
+        });
         s.save(&path).unwrap();
         let loaded = Settings::load(&path).unwrap();
         assert_eq!(loaded.library_folders, s.library_folders);
+        assert_eq!(
+            loaded.library_folders[0].stems_dir(),
+            PathBuf::from("/music/stems")
+        );
+        assert_eq!(
+            loaded.library_folders[1].stems_dir(),
+            PathBuf::from("/big disk/stems")
+        );
+        // A folder with its stems in the default place is written as its path alone, as
+        // every folder was before; the models folder only if one was chosen.
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"/music\","), "{text}");
+        assert!(!text.contains("models_dir") && !text.contains("data_dir"));
+        assert_eq!(loaded.models_dir(), default_models_dir());
 
-        std::fs::write(&path, "data_dir = \"/x\"\n").unwrap();
+        // A file from before each library folder had its own stems folder: what it says
+        // about the one data folder of then is passed over.
+        std::fs::write(&path, "data_dir = \"/x\"\nlibrary_folders = [\"/music\"]\n").unwrap();
         let partial = Settings::load(&path).unwrap();
-        assert_eq!(partial.data_dir, PathBuf::from("/x"));
+        assert_eq!(partial.library_paths(), vec![PathBuf::from("/music")]);
+        assert_eq!(partial.models_dir(), default_models_dir());
         assert_eq!(partial.separation.default_model, "htdemucs");
         assert_eq!(partial.audio.metronome_db, Some(DEFAULT_METRONOME_DB));
         assert_eq!(partial.audio.count_in_bars, 1);

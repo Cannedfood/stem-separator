@@ -226,14 +226,21 @@ impl StorageView {
     fn render_songs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (border, muted_fg, warning) = (theme.border, theme.muted_foreground, theme.warning);
-        let stems_dir = self.backend.store.stems_dir();
+        let stems_dirs = self
+            .backend
+            .store
+            .stems_dirs()
+            .iter()
+            .map(|dir| dir.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
         let heading = div().text_sm().child("Songs");
         let Some(usage) = &self.usage else {
             return div().v_flex().gap_2().child(heading).child(
                 div()
                     .text_xs()
                     .text_color(muted_fg)
-                    .child(format!("Measuring {}…", stems_dir.display())),
+                    .child(format!("Measuring {stems_dirs}…")),
             );
         };
         let total: u64 = usage.iter().map(|u| u.bytes()).sum();
@@ -249,7 +256,11 @@ impl StorageView {
             } else {
                 "song folders"
             },
-            stems_dir.display()
+            if stems_dirs.is_empty() {
+                "no stems folder"
+            } else {
+                &stems_dirs
+            }
         );
         if !gone.is_empty() {
             summary.push_str(&format!(

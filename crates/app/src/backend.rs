@@ -25,6 +25,16 @@ pub struct Backend {
     library_watch: RefCell<Option<LibraryWatch>>,
 }
 
+/// What working through the whole library does to a song.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BulkWork {
+    /// Separates it with the default model, if it has no stems. The analysis follows as
+    /// for any separation.
+    Separate,
+    /// Analyses it, if it has stems and was never analysed.
+    Analyse,
+}
+
 /// Watches the library folders for music files that are added, removed, moved or changed
 /// while the app runs. It only says that something happened; the scan finds out what.
 struct LibraryWatch {
@@ -46,11 +56,18 @@ impl LibraryWatch {
         let mut watcher =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
                 // Reading a file is an event too on some systems, and the scan reads them all.
+                // What the app writes into a song folder is not a change to the music: the
+                // stems dir is in the library folder unless another was chosen.
                 let relevant = match &event {
-                    Ok(e) => matches!(
-                        e.kind,
-                        EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(_)
-                    ),
+                    Ok(e) => {
+                        matches!(
+                            e.kind,
+                            EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(_)
+                        ) && !e
+                            .paths
+                            .iter()
+                            .all(|p| stem_core::store::song_files::is_in_song_folder(p))
+                    }
                     Err(_) => false,
                 };
                 if relevant {
@@ -76,7 +93,7 @@ impl Backend {
     pub fn new() -> Result<Self> {
         let settings_path = Settings::default_path();
         let settings = Settings::load(&settings_path)?;
-        let store = Arc::new(Store::open(&settings.db_path(), &settings.stems_dir())?);
+        let store = Arc::new(Store::open(&settings.db_path(), &settings.library_folders)?);
         watch_song_folders(&store);
         let (engine, transport, audio_error) = match Engine::new() {
             Ok(engine) => {
@@ -103,9 +120,53 @@ impl Backend {
         })
     }
 
+    /// Puts the whole library into the queue: every song that has no stems is separated
+    /// with the default model, or every song that has stems and was never analysed is
+    /// analysed, in the order of the library. They are tasks like any other: the queue
+    /// shows them, and they are cancelled there. Returns how many songs were queued.
+    #[profiling::function]
+    pub fn work_through_library(&self, work: BulkWork) -> usize {
+        let (order, model) = {
+            let settings = self.settings.borrow();
+            (
+                stem_core::store::TrackOrder::from_key(&settings.library_order),
+                settings.separation.default_model.clone(),
+            )
+        };
+        let tracks = self.store.search_tracks_by("", order).unwrap_or_else(|e| {
+            eprintln!("could not list the library: {e:#}");
+            Vec::new()
+        });
+        let mut queued = 0;
+        for track in &tracks {
+            match work {
+                BulkWork::Separate if !track.separated => {
+                    self.separate(track.id, &track.title, &model)
+                }
+                BulkWork::Analyse
+                    if track.separated && !matches!(self.store.analysis(track.id), Ok(Some(_))) =>
+                {
+                    self.analyze(track.id, &track.title, Overwrite::NONE)
+                }
+                _ => continue,
+            }
+            queued += 1;
+        }
+        queued
+    }
+
+    /// The library folders of the settings were changed: the store learns where their
+    /// stems are, and they are scanned and watched.
+    pub fn library_folders_changed(&self) {
+        self.store
+            .set_library_folders(&self.settings.borrow().library_folders);
+        self.scan_library();
+        self.watch_library();
+    }
+
     /// Starts watching the library folders as the settings have them now.
     pub fn watch_library(&self) {
-        let folders = self.settings.borrow().library_folders.clone();
+        let folders = self.settings.borrow().library_paths();
         *self.library_watch.borrow_mut() = LibraryWatch::new(&folders);
     }
 
@@ -132,7 +193,7 @@ impl Backend {
     }
 
     pub fn scan_library(&self) {
-        let folders = self.settings.borrow().library_folders.clone();
+        let folders = self.settings.borrow().library_paths();
         if self.jobs.find("scan").is_some_and(|j| j.is_active()) {
             return;
         }
@@ -749,7 +810,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
         let mut settings = Settings {
-            data_dir: dir.join("data"),
+            models_dir: Some(dir.join("data/models")),
             ..Default::default()
         };
         settings.separation.models_base_url = None;

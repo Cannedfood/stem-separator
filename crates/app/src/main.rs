@@ -23,7 +23,7 @@ use gpui_kit::*;
 use crate::actions::{
     ActionId, KeyCombo, MidiTrigger, Shortcuts, Trigger, hint, scopes_of, typing,
 };
-use crate::backend::Backend;
+use crate::backend::{Backend, BulkWork};
 use crate::daw::DawView;
 use crate::library::{LibraryPanel, OpenStorage, OpenTrack};
 use crate::queue_panel::{QueueLeft, QueuePanel};
@@ -175,6 +175,12 @@ impl Workspace {
             | ActionId::QueueNext
             | ActionId::QueueCancel => self.queue.update(cx, |queue, cx| queue.run_action(id, cx)),
             ActionId::RescanLibrary => self.backend.scan_library(),
+            ActionId::SeparateLibrary => {
+                self.backend.work_through_library(BulkWork::Separate);
+            }
+            ActionId::AnalyseLibrary => {
+                self.backend.work_through_library(BulkWork::Analyse);
+            }
             ActionId::AddFolder => self
                 .library
                 .update(cx, |library, cx| library.add_folder(cx)),
