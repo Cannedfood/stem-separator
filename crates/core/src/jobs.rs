@@ -99,6 +99,20 @@ impl Resources {
         }
     }
 
+    /// This with only `cores_percent` of the cores and `ram_percent` of the memory (each
+    /// taken as between 1 and 100), but never less than one core and one gigabyte, or all
+    /// the memory if that is less: with nothing to give out, nothing could run well.
+    pub fn limited(&self, cores_percent: u32, ram_percent: u32) -> Self {
+        let part = |all: u64, percent: u32, least: u64| {
+            (all * u64::from(percent.clamp(1, 100)) / 100).clamp(least.min(all), all)
+        };
+        Self {
+            cores: part(u64::from(self.cores), cores_percent, 1) as u32,
+            ram_mb: part(self.ram_mb, ram_percent, 1024),
+            ..*self
+        }
+    }
+
     fn amounts(&self) -> [u64; KINDS] {
         [
             u64::from(self.cores),
@@ -801,7 +815,8 @@ impl Jobs {
 
         // What is free, and the kinds a task further up is waiting for: those are not
         // given to the tasks behind it.
-        let mut free = inner.capacity.minus(&sched.in_use);
+        let capacity = inner.capacity;
+        let mut free = capacity.minus(&sched.in_use);
         let mut kept = [false; KINDS];
         let mut failed_to_start = false;
         for (_, id) in order {
@@ -812,7 +827,9 @@ impl Jobs {
             if !job.deps.iter().all(|d| d.status() == JobStatus::Done) {
                 continue;
             }
-            let need = job.uses.at_most(&inner.capacity);
+            // A task that asks for more than there is (more cores than the limit, say)
+            // runs all the same, once it can have all there is.
+            let need = job.uses.at_most(&capacity);
             let (needs, has) = (need.amounts(), free.amounts());
             let lacking: [bool; KINDS] =
                 std::array::from_fn(|k| needs[k] > 0 && (needs[k] > has[k] || kept[k]));
@@ -1462,6 +1479,47 @@ mod tests {
         // A task that uses nothing never waits.
         let machine = Resources::of_this_machine();
         assert!(machine.cores >= 1 && machine.ram_mb > 0);
+    }
+
+    #[test]
+    fn limits_are_clamped_and_a_task_that_wants_more_runs_anyway() {
+        let all = Resources {
+            cores: 8,
+            ram_mb: 16384,
+            gpu: 1,
+            io: 2,
+        };
+        assert_eq!(
+            all.limited(50, 25),
+            Resources {
+                cores: 4,
+                ram_mb: 4096,
+                ..all
+            }
+        );
+        assert_eq!(
+            all.limited(0, 0),
+            Resources {
+                cores: 1,
+                ram_mb: 1024,
+                ..all
+            }
+        );
+        assert_eq!(all.limited(500, 500), all);
+        let small = Resources { ram_mb: 512, ..all };
+        assert_eq!(small.limited(1, 1).ram_mb, 512);
+
+        let jobs = Jobs::with_capacity(all.limited(0, 0));
+        let release = Arc::new(AtomicBool::new(false));
+        // Each wants four cores where there is one: they run all the same, one at a time.
+        held(&jobs, Resources::cores(4), "a", &release);
+        held(&jobs, Resources::cores(4), "b", &release);
+        wait_for("a to run", || status(&jobs, "a") == JobStatus::Running);
+        assert_eq!(jobs.find("b").unwrap().waiting_for, [WaitingFor::Cores(1)]);
+        jobs.cancel(jobs.find("a").unwrap().id);
+        wait_for("b to run", || status(&jobs, "b") == JobStatus::Running);
+        release.store(true, Ordering::Relaxed);
+        wait_idle(&jobs);
     }
 
     #[test]

@@ -35,6 +35,9 @@ const SECTIONS: [&str; 8] = [
     "Delete app data",
 ];
 
+/// What the limits of the queue offer, in percent of what the queue gives out by default.
+const LIMIT_PERCENT: [u32; 4] = [25, 50, 75, 100];
+
 /// What "Clear finished tasks" offers, in seconds; 0 is never.
 const CLEAR_DONE_AFTER: [u32; 5] = [0, 10, 60, 600, 3600];
 
@@ -80,6 +83,8 @@ pub struct SettingsView {
     auto_analysis: bool,
     /// Seconds; 0 is never.
     clear_done_after: u32,
+    cores_percent: u32,
+    ram_percent: u32,
     /// What the arrow keys move the playhead by.
     arrow_step: Step,
     source: Entity<InputState>,
@@ -145,6 +150,8 @@ impl SettingsView {
             stem_kbps: settings.separation.stem_kbps,
             auto_analysis: settings.analysis.auto,
             clear_done_after: settings.queue.clear_done_after_s,
+            cores_percent: settings.queue.cores_percent,
+            ram_percent: settings.queue.ram_percent,
             arrow_step: Step::from_key(&settings.arrow_step),
             source,
             delete: AppData::default(),
@@ -198,6 +205,8 @@ impl SettingsView {
         s.separation.default_model = self.default_model.clone();
         s.analysis.auto = self.auto_analysis;
         s.queue.clear_done_after_s = self.clear_done_after;
+        s.queue.cores_percent = self.cores_percent;
+        s.queue.ram_percent = self.ram_percent;
         if Step::from_key(&s.arrow_step) != self.arrow_step {
             s.arrow_step = self.arrow_step.key().into();
         }
@@ -1077,7 +1086,48 @@ impl Render for SettingsView {
                                 }))
                             })))
                             .child(div().text_xs().text_color(muted_fg).child(
-                                "Tasks under \"Done\" leave the list this long after they ended. Failed tasks stay until you clear them.",
+                                "Tasks that are done leave the list this long after they ended. Failed tasks stay until you clear them.",
+                            ))
+                    })
+                    .child({
+                        let all = stem_core::jobs::Resources::of_this_machine();
+                        let now = all.limited(self.cores_percent, self.ram_percent);
+                        let gb = |mb: u64| format!("{:.1} GB", mb as f64 / 1024.0);
+                        // A value written into the settings file by hand is offered too.
+                        let choices = |current: u32| {
+                            let mut choices = LIMIT_PERCENT.to_vec();
+                            if !choices.contains(&current) {
+                                choices.push(current);
+                                choices.sort();
+                            }
+                            choices
+                        };
+                        div()
+                            .v_flex()
+                            .gap_1()
+                            .child(div().text_sm().child("Processor cores the tasks may use together"))
+                            .child(div().h_flex().flex_wrap().gap_2().children(choices(self.cores_percent).into_iter().map(|percent| {
+                                let b = Button::new(("limit-cores", percent as usize)).small().label(format!("{percent}%"));
+                                (if percent == self.cores_percent { b.primary() } else { b }).on_click(cx.listener(move |this, _, _, cx| {
+                                    this.cores_percent = percent;
+                                    cx.notify();
+                                }))
+                            })))
+                            .child(div().text_xs().text_color(muted_fg).child(format!("{} of {} cores.", now.cores, all.cores)))
+                            .child(div().pt_2().text_sm().child("Memory the tasks may use together"))
+                            .child(div().h_flex().flex_wrap().gap_2().children(choices(self.ram_percent).into_iter().map(|percent| {
+                                let b = Button::new(("limit-ram", percent as usize)).small().label(format!("{percent}%"));
+                                (if percent == self.ram_percent { b.primary() } else { b }).on_click(cx.listener(move |this, _, _, cx| {
+                                    this.ram_percent = percent;
+                                    cx.notify();
+                                }))
+                            })))
+                            .child(div().text_xs().text_color(muted_fg).child(format!(
+                                "{} of {}, which is three quarters of this machine's memory.",
+                                gb(now.ram_mb), gb(all.ram_mb)
+                            )))
+                            .child(div().text_xs().text_color(muted_fg).child(
+                                "The queue starts a task when what it is expected to use is free; these are estimates, nothing is measured. There is always at least one core and one gigabyte, and a task that asks for more than the limit runs on its own.",
                             ))
                     })
             )

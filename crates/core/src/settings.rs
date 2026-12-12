@@ -152,12 +152,27 @@ pub struct QueueSettings {
     /// Seconds after which a task that ended without a failure leaves the queue view;
     /// 0 keeps it until it is cleared by hand.
     pub clear_done_after_s: u32,
+    /// How much of the machine's cores and of the memory the queue has to give out
+    /// (three quarters of what there is) the tasks may use together, in percent. See
+    /// [`QueueSettings::capacity`].
+    pub cores_percent: u32,
+    pub ram_percent: u32,
+}
+
+impl QueueSettings {
+    /// What the queue gives out on this machine: at least one core and one gigabyte,
+    /// whatever the percentages say.
+    pub fn capacity(&self) -> crate::jobs::Resources {
+        crate::jobs::Resources::of_this_machine().limited(self.cores_percent, self.ram_percent)
+    }
 }
 
 impl Default for QueueSettings {
     fn default() -> Self {
         Self {
             clear_done_after_s: 10,
+            cores_percent: 100,
+            ram_percent: 100,
         }
     }
 }

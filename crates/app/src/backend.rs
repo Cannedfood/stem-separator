@@ -114,11 +114,12 @@ impl Backend {
         };
         transport.set_click(settings.audio.metronome);
         transport.set_click_gain_db(settings.audio.click_db());
+        let jobs = Jobs::with_capacity(settings.queue.capacity());
         Ok(Self {
             settings_path,
             settings: RefCell::new(settings),
             store,
-            jobs: Jobs::new(),
+            jobs,
             transport,
             audio_error,
             engine,
