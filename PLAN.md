@@ -18,7 +18,8 @@ be wrong, what is not built, and which decisions could have gone another way.
 | Processing queue | `crates/core/src/jobs.rs`; what is queued for a song: `crates/app/src/backend.rs` |
 | Song analysis: what is detected and how | `crates/analysis/src/lib.rs`, `steps.rs` and the module of each step |
 | Separation and models | `crates/separator`; exporting models: `tools/export`, `tools/fetch-models.sh` |
-| Playback | `crates/audio/src/engine.rs` |
+| Playback, metronome | `crates/audio/src/engine.rs`; speed and pitch: `stretch.rs` next to it |
+| Disk usage, removing stems, models | `crates/app/src/storage_view.rs`; moved files: `reattach_moved` in `crates/core/src/store/songs.rs` |
 | Tempo map and grid | `crates/core/src/tempo.rs` |
 | Keyboard shortcuts | the `bind_keys` calls in `crates/app/src` |
 | Running the app for a check, development variables | `.claude/skills/run-headless/SKILL.md` |
@@ -30,7 +31,15 @@ or by operating the app in the headless session.
 
 * **Windows and macOS**: never built or run. The Metal build of whisper.cpp has never been
   compiled.
-* **Library**: "Add folder…".
+* **Library**: "Add folder…" and "Rescan"; a music file moved while the app runs (finding
+  the song again by its content is covered by unit tests only); watching folders on a
+  network drive.
+* **Metronome, count-in, speed and pitch**: never heard. The engine was rendered without a
+  sound device in unit tests (clicks on the beats, the song waiting during the count-in,
+  length and frequency of a tone at other speeds and pitches); how it sounds on music,
+  drums above all, is not judged. The buttons and K, Shift+K, comma and Shift+Up were
+  tried without playing.
+* **Storage dialog**: a download that fails, a library of thousands of song folders.
 * **Markers**: creating a section by dragging on the lane, editing the BPM, Shift to switch
   the snap off.
 * **Key changes**: neither test song changes key, so key markers were never seen.
@@ -63,7 +72,12 @@ more notes than were sung; Basic Pitch on the "other" stem reports many notes th
 overtones; toms land with the kick or the snare, and a hi-hat on a snare hit is not
 reported. Key markers, notes and lyrics cannot be edited by hand yet, which the principle
 "honest about uncertainty" asks for. Lyrics: word times are whisper.cpp's estimate and can
-be off by a few tenths of a second on sung words.
+be off by a few tenths of a second on sung words. Speed and pitch: the method (overlapping
+windows) softens drum attacks when slowed down, and is not made for more than the 50 to
+150 % and one octave offered; the stretched signal is some tens of milliseconds behind,
+so a change of a volume slider is heard that much later. A music file is recognised after
+a move only if its song has a folder (was separated or edited), since only those are
+fingerprinted; files changed by a tagger in between are not recognised.
 
 ## Not built
 
@@ -74,25 +88,21 @@ Roughly by value; the first group is what the app feels incomplete without.
 2. **Export** — selected stems or the current mix (optionally only the selected range) to
    WAV/FLAC; drag a stem out of the app into a DAW.
 3. **Undo/redo** for tempo, section and mixer edits.
-4. **Library maintenance** — rescan, file watcher for the library folders, handling of
-   moved/deleted files (matched by content hash), removing stems to free disk space, and a
-   disk-usage view.
-5. **Model and separation management** — downloading and deleting models from the UI,
-   deleting a single separation.
-6. **Queue, remaining** — reordering waiting tasks, running a failed or cancelled task
+4. **Queue, remaining** — reordering waiting tasks, running a failed or cancelled task
    again from the queue, batch-separating a multi-selection, the wizard's run through the
    same queue, keeping the queue across a settings save.
-7. **Settings, remaining** — moving existing data when a folder changes, re-running the
+5. **Settings, remaining** — moving existing data when a folder changes, re-running the
    wizard.
-8. **Original mix track** — show the unseparated song as an extra (muted) track for A/B.
-9. **Metronome / click track** following the tempo map; count-in.
-10. **Playback speed and pitch** (time-stretch) — the classic practice-tool feature.
-11. **Per-track pan and a master meter/limiter** — summed stems can clip when boosted.
-12. **Snap settings and keyboard navigation** — jump by bar/section, nudge selection,
+6. **Original mix track** — show the unseparated song as an extra (muted) track for A/B.
+7. **Practice, remaining** — speed and pitch remembered per song, a volume for the
+   metronome, a count-in of more than one bar, transposing the shown chords and key with
+   the pitch.
+8. **Per-track pan and a master meter/limiter** — summed stems can clip when boosted.
+9. **Snap settings and keyboard navigation** — jump by bar/section, nudge selection,
     loop next/previous section.
-13. **Section names and colours** — presets for naming sections by hand; the detected names
+10. **Section names and colours** — presets for naming sections by hand; the detected names
     are guesses.
-14. **More analysis and ways to read it**:
+11. **More analysis and ways to read it**:
     * **Tabs and notation.** The notes are shown as a piano roll, which is not what a
       bassist or a singer reads. Add tablature for bass (and guitar: string and fret chosen
       for playability, tuning as a setting) and regular notation (staff with clef, key
@@ -107,28 +117,28 @@ Roughly by value; the first group is what the app feels incomplete without.
       first; triads alone hide most of what makes a progression recognisable.
     * Editing notes, lyrics and key markers by hand; a manual edit survives a new run.
     * Better drum hits, word times and the rest of "Candidates for further analysis" below.
-15. **Cover art and richer metadata** in the library; sorting and grouping by artist/album.
-16. **GPU, remaining**:
+12. **Cover art and richer metadata** in the library; sorting and grouping by artist/album.
+13. **GPU, remaining**:
     * picking the adapter on machines with several GPUs (Dawn chooses; it took the discrete
       card here);
     * falling back to the CPU when the GPU fails in the middle of a song (out of memory,
       device lost) — today that fails the job;
     * a benchmark hint in the wizard ("~40 s per song on this machine");
     * vendor providers (CUDA/TensorRT, MIGraphX) if WebGPU turns out too slow somewhere.
-17. **Packaging** — Linux package (AppImage or Flatpak) including the ONNX Runtime and Dawn
+14. **Packaging** — Linux package (AppImage or Flatpak) including the ONNX Runtime and Dawn
     libraries; the Vulkan loader must be a dependency of the
     package (ship `vulkan-1.dll` on Windows), or the app does not start without it (whisper.cpp links it); `libwebgpu_dawn.so` must ship next to the executable
     (the build puts it in `target/`, binaries look in their own directory via rpath).
-18. **Windows and macOS** — build and run there, signing/notarisation, auto-update.
+15. **Windows and macOS** — build and run there, signing/notarisation, auto-update.
     Prepared but untested: library search path for the GPU provider on macOS
     (`.cargo/config.toml`; Windows needs none), shortcuts use Cmd on macOS, the window is
     only see-through on Linux, no console window on Windows release builds. Known gaps:
     ONNX Runtime ships a GPU-capable prebuilt only for x64 Windows, x64 Linux and Apple
     Silicon (Intel Macs and ARM Windows would run on the CPU, if the build finds a binary
     at all); Alt+1–9 for solo may type characters on macOS keyboards.
-19. **Licences/attribution screen** — the app is GPL-3.0-or-later; credit Demucs (MIT), Beat
+16. **Licences/attribution screen** — the app is GPL-3.0-or-later; credit Demucs (MIT), Beat
     This! (MIT), the model weights, ONNX Runtime and the other dependencies.
-20. **Other separation models** (e.g. MDX / Roformer families, DrumSep).
+17. **Other separation models** (e.g. MDX / Roformer families, DrumSep).
 
 ## Candidates for further analysis
 
@@ -171,7 +181,7 @@ Choices where there is more than one sensible answer. All are implemented as sta
 | 9 | **Tempo/signature changes only on bar boundaries**, step changes only | Changes at any beat; tempo ramps (accel./rit.) | Much simpler maths and UI; covers most music but not rubato/live recordings. |
 | 10 | **Settings file in the fixed OS config dir**, pointing to a user-chosen data dir | Fully portable mode (everything next to the executable) | The wizard question "where to store the database" needs one fixed bootstrap location. |
 | 11 | **Stems live in the app's stems dir**, one folder per song named after it | Next to the source files (`Song.stems/`) | Keeps music folders clean, but stems don't travel with the songs. |
-| 12 | **Track identity = path, with content hash as backup** for detecting moves | Hash only; path only | Hashing a large library slows the first scan; could hash lazily. |
+| 12 | **Track identity = path, with content hash as backup** for detecting moves | Hash only; path only | Only songs that have a folder are fingerprinted (size and SHA-256, when the folder is made), so a scan of a large library stays fast; the price is that a moved file without a folder is simply a new song, which loses nothing. |
 | 13 | **`gpui-component` for standard widgets**, through `gpui-kit` | Hand-roll inputs/sliders on raw gpui | Extra dependency tracking a fast-moving gpui (pinned snapshot); saves a lot of work (text input especially). |
 | 14 | **Cargo workspace with six crates** | Single crate with modules | Workspace costs a little ceremony, buys faster incremental builds and UI-free tests. |
 | 15 | **Wizard default: separate on demand**, not the whole library | Separate everything during setup | Whole-library separation can take hours on CPU; it is offered, just not default. |
@@ -184,4 +194,5 @@ Choices where there is more than one sensible answer. All are implemented as sta
 | 22 | **No migration for what was on disk before December 2026** (database versions 1 to 3, stem folders named by track id): such a database is set aside and a new one started | Convert old libraries | The app had no users besides its developer then. Migrations will be needed once others use it. |
 | 23 | **Lyrics run on the graphics card through Vulkan** (Metal on macOS), following `separation.device` | CPU only | About 4 s instead of a minute for a 4:14 song on the dev machine. The price: the program links the system's Vulkan loader (`libvulkan.so.1`, `vulkan-1.dll`) and does not start where that is missing, and building needs the Vulkan headers and `glslc` (on Windows the Vulkan SDK). |
 | 24 | **Vocal passages more than 15 dB quieter than the loudest one are not transcribed** | Transcribe everything | Whisper makes up text for what leaked in there ("Musik", subtitle credits); a whispered passage is lost with them. |
+| 25 | **Own time-stretcher for speed and pitch** (WSOLA, then resampling; `crates/audio/src/stretch.rs`), run in the audio callback | Rubber Band (GPL, C++), SoundTouch (LGPL, C++), signalsmith-stretch (MIT, C++), a phase vocoder in Rust | No further C++ library to build on three systems, about 1 % of a core, 300 lines. A library made for it sounds better on drums and at extreme settings; worth hearing the difference before deciding it is good enough. |
 
