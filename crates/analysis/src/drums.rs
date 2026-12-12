@@ -124,11 +124,48 @@ fn ring_s(spec: &Spectrogram, t: usize, lo_hz: f64, hi_hz: f64) -> f64 {
     (u - start) as f64 * spec.hop_s
 }
 
+/// A hit in the recording of one piece of a drum kit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Onset {
+    pub time_s: f64,
+    /// 0 to 1, against the strong hits of the recording.
+    pub strength: f32,
+    /// How long it rings above 3 kHz (see [`OPEN_HAT_S`]).
+    pub ring_s: f64,
+}
+
+/// The hits in a recording of one piece of a drum kit alone (mono), as a model that splits
+/// the drums makes them. What is left of the other pieces in such a recording is quiet:
+/// a hit counts only if it reaches `floor` (as a sample value) within 50 ms.
+#[profiling::function]
+pub fn onsets(samples: &[f32], sample_rate: u32, floor: f32) -> Vec<Onset> {
+    let spec = spectrogram(samples, sample_rate, NFFT, HOP);
+    if spec.frames < 4 {
+        return Vec::new();
+    }
+    let top_hz = sample_rate as f64 / 2.0;
+    let reach = (0.05 * sample_rate as f64) as usize;
+    peaks(&flux(&spec, 40.0, top_hz), spec.hop_s)
+        .into_iter()
+        .filter_map(|(t, v)| {
+            let at = t * HOP;
+            let from = at.saturating_sub(HOP).min(samples.len());
+            let to = (at + reach).min(samples.len());
+            let peak = samples[from..to].iter().fold(0f32, |m, x| m.max(x.abs()));
+            (peak >= floor).then(|| Onset {
+                time_s: t as f64 * spec.hop_s,
+                strength: v.min(1.0),
+                ring_s: ring_s(&spec, t, 3000.0, top_hz),
+            })
+        })
+        .collect()
+}
+
 /// A snare sounds for a moment in the mids, where a kick only clicks and a hi-hat is not.
 const SNARE_MIDS_HZ: (f64, f64) = (700.0, 3000.0);
 /// A hi-hat that rings at least this long is an open one; a cymbal that rings this long
 /// and reaches down into the mids is a crash.
-const OPEN_HAT_S: f64 = 0.16;
+pub const OPEN_HAT_S: f64 = 0.16;
 const CRASH_S: f64 = 0.45;
 
 /// Kick, snare, hi-hat (closed and open) and crash hits in the drum stem (mono). Notes
