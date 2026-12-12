@@ -177,7 +177,14 @@ fn build() -> Vec<ActionInfo> {
     };
     let g = "Playback";
     add(TogglePlay, "play", "Play or pause", g, Main, &["space"]);
-    add(Rewind, "rewind", "Back to the start", g, Main, &["home"]);
+    add(
+        Rewind,
+        "rewind",
+        "Back to the first beat",
+        g,
+        Main,
+        &["home"],
+    );
     add(SeekBack, "seek-back", "Jump back", g, Main, &["left"]);
     add(
         SeekForward,

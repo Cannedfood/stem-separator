@@ -43,12 +43,7 @@ impl DawView {
     pub fn run_action(&mut self, id: ActionId, window: &mut Window, cx: &mut Context<Self>) {
         match id {
             ActionId::TogglePlay => self.toggle_play(cx),
-            ActionId::Rewind => {
-                self.backend.transport.seek(0.0);
-                self.scroll_s = 0.0;
-                self.clamp_view();
-                cx.notify();
-            }
+            ActionId::Rewind => self.rewind(cx),
             ActionId::ClearSelection => {
                 self.deselect_markers();
                 self.set_selection(None);
@@ -640,6 +635,40 @@ impl DawView {
             }
         })
         .detach();
+    }
+
+    /// Where Rewind goes from `from`: the start of the selection if there is one, else the
+    /// first beat of the song, where playing along begins. From there it goes on to the
+    /// very start, for what sounds before the first beat.
+    fn rewind_target(selection: Option<f64>, first_beat_s: f64, duration_s: f64, from: f64) -> f64 {
+        let target = selection
+            .unwrap_or(first_beat_s)
+            .clamp(0.0, duration_s.max(0.0));
+        if (from - target).abs() < 0.01 {
+            0.0
+        } else {
+            target
+        }
+    }
+
+    fn rewind(&mut self, cx: &mut Context<Self>) {
+        let transport = &self.backend.transport;
+        let target = Self::rewind_target(
+            self.selection.map(|s| s.0),
+            self.tempo.first_downbeat_s(),
+            self.duration_s,
+            transport.position_s(),
+        );
+        transport.seek(target);
+        // Bring it into view: the start of the song, or the selection if that is off to
+        // the left.
+        if self.selection.is_none() {
+            self.scroll_s = 0.0;
+        } else if target < self.scroll_s {
+            self.scroll_s = target;
+        }
+        self.clamp_view();
+        cx.notify();
     }
 
     /// Shows a song whose audio is still arriving: mixer, waveforms as far as known, playable.
@@ -3791,14 +3820,14 @@ impl DawView {
                 Button::new("rewind")
                     .small()
                     .label("Rewind")
-                    .tooltip(tip("Back to start", ActionId::Rewind, cx))
+                    .tooltip(tip(
+                        "Back to the start of the selection, else to the first beat; \
+                         from there, to the very start",
+                        ActionId::Rewind,
+                        cx,
+                    ))
                     .disabled(!ready)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.backend
-                            .transport
-                            .seek(this.selection.map(|s| s.0).unwrap_or(0.0));
-                        cx.notify();
-                    })),
+                    .on_click(cx.listener(|this, _, _, cx| this.rewind(cx))),
             )
             .child(div().w(px(64.0)).text_sm().child(format_time(pos)))
             .child(
@@ -4231,5 +4260,26 @@ impl Render for DawView {
                     .child(format!("No audio output: {e}"))
             }))
             .child(timeline)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DawView;
+
+    #[test]
+    fn rewind_goes_to_the_first_beat_and_then_to_the_very_start() {
+        let to = |selection, from| DawView::rewind_target(selection, 1.5, 200.0, from);
+        assert_eq!(to(None, 80.0), 1.5);
+        assert_eq!(to(None, 0.7), 1.5);
+        // Already there: on to the start of the file.
+        assert_eq!(to(None, 1.5), 0.0);
+        assert_eq!(to(None, 0.0), 1.5);
+        // A selection comes first.
+        assert_eq!(to(Some(30.0), 80.0), 30.0);
+        assert_eq!(to(Some(30.0), 30.0), 0.0);
+        // A first beat outside the song (a grid moved by hand) stays inside it.
+        assert_eq!(DawView::rewind_target(None, -0.4, 200.0, 50.0), 0.0);
+        assert_eq!(DawView::rewind_target(None, 0.0, 200.0, 0.0), 0.0);
     }
 }
