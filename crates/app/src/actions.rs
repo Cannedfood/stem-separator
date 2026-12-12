@@ -503,7 +503,7 @@ fn build() -> Vec<ActionInfo> {
     list.add(
         ExportTracks,
         "export-tracks",
-        "Export tracks as audio files",
+        "Export tracks as audio or MIDI files",
         g,
         Main,
         &["primary-e"],

@@ -447,6 +447,8 @@ struct ExportChoice {
     separate: bool,
     /// The file format; the one stems are stored in until another is picked.
     format: Option<StemFormat>,
+    /// The detected notes as a MIDI file instead of audio.
+    midi: bool,
     /// The whole song although a part of it is selected.
     whole_song: bool,
     /// At the recorded speed and pitch although the song view plays at another.
@@ -1507,22 +1509,55 @@ impl DawView {
         }
     }
 
-    /// Asks where to save and writes the detected notes of all stems as a MIDI file.
+    /// How many notes the tracks chosen in the export dialog have, and of how many tracks.
+    fn midi_export_counts(&self) -> (usize, usize) {
+        let chosen = self.stems.iter().enumerate().filter(|(i, s)| {
+            self.export.tracks.get(*i).copied().unwrap_or(false) && !s.notes.is_empty()
+        });
+        chosen.fold((0, 0), |(notes, tracks), (_, s)| {
+            (notes + s.notes.len(), tracks + 1)
+        })
+    }
+
+    /// Asks where to save and writes the detected notes of the tracks chosen in the export
+    /// dialog as one MIDI file: a track per stem and the tempo map, the whole song.
+    #[profiling::function]
     fn export_midi(&mut self, cx: &mut Context<Self>) {
         let Some(track) = self.track.clone() else {
             return;
         };
+        let chosen: Vec<String> = self
+            .stems
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.export.tracks.get(*i).copied().unwrap_or(false))
+            .map(|(_, s)| s.name.clone())
+            .collect();
         let folder = track
             .path
             .parent()
             .map(|p| p.to_path_buf())
             .unwrap_or_default();
-        let rx = cx.prompt_for_new_path(&folder, Some(&format!("{}.mid", track.title)));
+        let name = format!("{}.mid", stem_layout::folder_name(&track));
+        // For checking without a desktop: the headless session has no file dialogs.
+        let preset = std::env::var_os("STEMSEP_EXPORT_TO")
+            .map(|dir| stem_layout::free_path(std::path::PathBuf::from(dir).join(&name)));
+        let rx = preset
+            .is_none()
+            .then(|| cx.prompt_for_new_path(&folder, Some(&name)));
         let store = self.backend.store.clone();
         let (map, duration_s) = (self.tempo.clone(), self.duration_s);
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(path))) = rx.await else { return };
-            let result = store.notes(track.id).and_then(|notes| {
+            let path = match (preset, rx) {
+                (Some(path), _) => path,
+                (None, Some(rx)) => match rx.await {
+                    Ok(Ok(Some(path))) => with_extension(path, "mid"),
+                    _ => return,
+                },
+                (None, None) => return,
+            };
+            let result = store.notes(track.id).and_then(|mut notes| {
+                notes.retain(|n| chosen.contains(&n.stem));
                 stem_analysis::midi::write_midi(&path, &map, duration_s, &notes)
                     .map(|_| notes.len())
             });
@@ -1540,8 +1575,8 @@ impl DawView {
 
     // ---- audio export ---------------------------------------------------------------------
 
-    /// Opens the dialog that exports tracks as audio files, with the tracks that sound
-    /// right now chosen.
+    /// Opens the dialog that exports tracks as audio files or their notes as a MIDI file,
+    /// with the tracks that sound right now chosen.
     pub fn open_export_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(track) = &self.track else { return };
         if self.stems.is_empty() {
@@ -1550,6 +1585,7 @@ impl DawView {
         self.export.tracks = (0..self.stems.len()).map(|i| self.is_audible(i)).collect();
         self.export.whole_song = false;
         self.export.recorded_speed = false;
+        self.midi_status = None;
         let title = format!("Export tracks · {}", track.title);
         let view = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _, cx| {
@@ -1766,6 +1802,7 @@ impl DawView {
         let plan = self.planned_export();
         let format = self.export_format();
         let separate = self.export.separate;
+        let midi = self.export.midi;
         let chosen = self.export.tracks.iter().filter(|on| **on).count();
 
         // ---- which tracks ----
@@ -1795,11 +1832,14 @@ impl DawView {
                             })
                     }),
                 ))
-                .child(div().text_xs().text_color(muted_fg).child(
+                .child(div().text_xs().text_color(muted_fg).child(if midi {
+                    "The notes of each chosen track become a track of the MIDI file. A track \
+                     without notes (Original has none) adds nothing."
+                } else {
                     "Chosen to begin with: the tracks that are heard. Each is exported at the \
-                 volume it has in the song view. Original is the song as it was before it was \
-                 separated.",
-                ));
+                     volume it has in the song view. Original is the song as it was before it \
+                     was separated."
+                }));
 
         // ---- one file or several ----
         let modes = [
@@ -1865,7 +1905,7 @@ impl DawView {
                             .small()
                             .label(f.label())
                             .disabled(busy);
-                        (if f == format {
+                        (if f == format && !midi {
                             filled(b.primary(), true, cx)
                         } else {
                             b
@@ -1873,16 +1913,44 @@ impl DawView {
                         .on_click(move |_, _, cx| {
                             view.update(cx, |this, cx| {
                                 this.export.format = Some(f);
+                                this.export.midi = false;
                                 cx.notify();
                             })
                             .ok();
                         })
-                    })),
+                    }))
+                    // Not audio: the detected notes.
+                    .child({
+                        let view = view.clone();
+                        let b = Button::new("export-format-midi")
+                            .small()
+                            .label("MIDI")
+                            .disabled(busy);
+                        (if midi {
+                            filled(b.primary(), true, cx)
+                        } else {
+                            b
+                        })
+                        .on_click(move |_, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.export.midi = true;
+                                cx.notify();
+                            })
+                            .ok();
+                        })
+                    }),
             )
-            .child(div().text_xs().text_color(muted_fg).child(format!(
-                "{} Stereo, 16 bit.",
-                format.note(self.backend.settings.borrow().separation.stem_kbps)
-            )));
+            .child(div().text_xs().text_color(muted_fg).child(if midi {
+                "The detected notes, not audio: one file with a track per stem and the tempo \
+                 map. Always the whole song, at the recorded speed and pitch. The notes are \
+                 estimates, the drums most of all."
+                    .to_string()
+            } else {
+                format!(
+                    "{} Stereo, 16 bit.",
+                    format.note(self.backend.settings.borrow().separation.stem_kbps)
+                )
+            }));
 
         // ---- what of the song: only asked when there is something to ask ----
         let option =
@@ -1935,7 +2003,23 @@ impl DawView {
         });
 
         // ---- go ----
+        let (notes, with_notes) = self.midi_export_counts();
         let (hint, can_start) = match &plan {
+            _ if midi && notes == 0 => (
+                if self.stems.iter().any(|s| !s.notes.is_empty()) {
+                    "None of the chosen tracks has notes".to_string()
+                } else {
+                    "No notes yet: analyse the song first".to_string()
+                },
+                false,
+            ),
+            _ if midi => (
+                format!(
+                    "{notes} notes of {with_notes} {} in one file",
+                    if with_notes == 1 { "track" } else { "tracks" }
+                ),
+                true,
+            ),
             _ if busy => ("An export of this song is running".to_string(), false),
             Ok(_) if separate => (format!("{chosen} files, into a folder you pick"), true),
             Ok(_) => (
@@ -1977,14 +2061,21 @@ impl DawView {
                     .small()
                     .primary()
                     .label("Export…")
-                    .tooltip(if separate {
+                    .tooltip(if separate && !midi {
                         "Asks for the folder to put the files in"
                     } else {
                         "Asks where to save the file"
                     })
                     .disabled(!can_start)
                     .on_click(move |_, _, cx| {
-                        view.update(cx, |this, cx| this.start_export(cx)).ok();
+                        view.update(cx, |this, cx| {
+                            if this.export.midi {
+                                this.export_midi(cx)
+                            } else {
+                                this.start_export(cx)
+                            }
+                        })
+                        .ok();
                     })
             });
 
@@ -1992,17 +2083,19 @@ impl DawView {
             .v_flex()
             .gap_5()
             .child(tracks)
-            .child(mode)
             .child(formats)
-            .child(
-                div()
-                    .v_flex()
-                    .gap_1()
-                    .child(div().text_sm().child("Part and speed"))
-                    .children(range)
-                    .children(speed)
-                    .children(whole),
-            )
+            // A MIDI file is always one file of the whole song.
+            .when(!midi, |d| {
+                d.child(mode).child(
+                    div()
+                        .v_flex()
+                        .gap_1()
+                        .child(div().text_sm().child("Part and speed"))
+                        .children(range)
+                        .children(speed)
+                        .children(whole),
+                )
+            })
             .child(
                 div()
                     .v_flex()
@@ -2010,14 +2103,25 @@ impl DawView {
                     .child(go)
                     // What the last export of this song did, under the button so that
                     // nothing above it moves.
-                    .when(!status.is_empty(), |d| {
+                    .when(!midi && !status.is_empty(), |d| {
                         d.child(
                             div()
                                 .text_xs()
                                 .text_color(if failed { danger } else { muted_fg })
                                 .child(status),
                         )
-                    }),
+                    })
+                    .children(
+                        self.midi_status
+                            .as_ref()
+                            .filter(|_| midi)
+                            .map(|(text, failed)| {
+                                div()
+                                    .text_xs()
+                                    .text_color(if *failed { danger } else { muted_fg })
+                                    .child(text.clone())
+                            }),
+                    ),
             )
             .into_any_element()
     }
@@ -2756,7 +2860,8 @@ impl DawView {
             .child(div().text_xs().text_color(muted_fg).child(
                 "Bass and vocals are followed with SwiftF0, the other pitched stems with Basic \
                  Pitch; drum hits are sorted into kick, snare and hi-hat by their sound. Each \
-                 track shows them with Notes. They are estimates, the drums most of all.",
+                 track shows them with Notes, and Export saves them as a MIDI file. They are \
+                 estimates, the drums most of all.",
             ))
             .child(
                 div()
@@ -2766,25 +2871,8 @@ impl DawView {
                         note_counts.join("  ·  ")
                     } else {
                         "No notes yet: analyse the song.".to_string()
-                    }))
-                    .child({
-                        let view = view.clone();
-                        Button::new("export-midi")
-                            .small()
-                            .label("Export MIDI…")
-                            .tooltip("One file with a track per stem and the tempo map")
-                            .disabled(!has_notes)
-                            .on_click(move |_, _, cx| {
-                                view.update(cx, |this, cx| this.export_midi(cx)).ok();
-                            })
-                    }),
-            )
-            .children(self.midi_status.as_ref().map(|(text, failed)| {
-                div()
-                    .text_xs()
-                    .text_color(if *failed { danger } else { muted_fg })
-                    .child(text.clone())
-            }));
+                    })),
+            );
 
         // ---- lyrics ----
         let (lyrics_status, lyrics_failed, transcribing) = self.lyrics_status();
