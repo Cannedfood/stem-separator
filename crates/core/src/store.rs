@@ -1377,6 +1377,69 @@ mod tests {
     }
 
     #[test]
+    fn the_original_is_muted_once_there_are_stems_unless_set_by_hand() {
+        use song_files::OriginalMix;
+        let mut mix = OriginalMix::default();
+        // Left alone: heard while it is all there is, muted next to stems.
+        assert!(!mix.is_muted(false));
+        assert!(mix.is_muted(true));
+        // Unmuted by hand next to the stems: it stays so.
+        mix.set_muted(false, true);
+        assert_eq!(mix.muted, Some(false));
+        assert!(!mix.is_muted(true) && !mix.is_muted(false));
+        // Muted again: that is what the rule says, so nothing is kept, and the original
+        // is heard again should the stems be deleted.
+        mix.set_muted(true, true);
+        assert_eq!(mix, OriginalMix::default());
+        assert!(!mix.is_muted(false));
+        // Muted by hand before there were stems: muted either way, until unmuted.
+        mix.set_muted(true, false);
+        assert!(mix.is_muted(false) && mix.is_muted(true));
+        mix.set_muted(false, false);
+        assert_eq!(mix, OriginalMix::default());
+
+        // It is kept per song in `song.json`, and only what differs from the rule.
+        let dir = std::env::temp_dir().join(format!("stem-original-mix-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let (db, stems) = (dir.join("library.db"), dir.join("stems"));
+        let s = Store::open(&db, &stems).unwrap();
+        let a = s.upsert_track(&track("/m/a.mp3", "Song A", "X")).unwrap();
+        let b = s.upsert_track(&track("/m/b.mp3", "Song B", "X")).unwrap();
+        assert_eq!(s.original_mix(a).unwrap(), OriginalMix::default());
+        s.save_original_mix(a, OriginalMix::default()).unwrap();
+        assert_eq!(
+            s.song_folder(a).unwrap(),
+            None,
+            "that alone makes no folder"
+        );
+        assert_eq!(s.original_peaks_cache(a).unwrap(), None);
+        let by_hand = OriginalMix {
+            gain_db: -6.0,
+            muted: Some(false),
+        };
+        s.save_original_mix(a, by_hand).unwrap();
+        drop(s);
+        let s = Store::open(&db, &stems).unwrap();
+        assert_eq!(s.original_mix(a).unwrap(), by_hand);
+        assert_eq!(s.original_mix(b).unwrap(), OriginalMix::default());
+        let folder = s.song_folder(a).unwrap().unwrap();
+        assert_eq!(
+            s.original_peaks_cache(a).unwrap(),
+            Some(folder.join("original.peaks"))
+        );
+        let file = folder.join(song_files::SONG_FILE);
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(json["original"]["gain_db"], -6.0);
+        assert_eq!(json["original"]["muted"], false);
+        s.save_original_mix(a, OriginalMix::default()).unwrap();
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("original"));
+        drop(s);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn speed_and_pitch_are_remembered_per_song() {
         use song_files::Practice;
         let dir = std::env::temp_dir().join(format!("stem-practice-{}", std::process::id()));

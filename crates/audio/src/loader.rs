@@ -8,6 +8,11 @@
 //!
 //! The waveforms come from a cache file next to each stem. Where that is missing, another
 //! thread reads the stem once from start to end to draw it, and writes the cache.
+//!
+//! The original recording, the music file the stems were made from, can be loaded along
+//! with them as one more track of the song (the last), or alone for a song that has no
+//! stems. It is the user's file: nothing is written next to it, and when it is gone or
+//! cannot be read the song is loaded without it and says why (`SongLoad::original_error`).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -54,7 +59,19 @@ pub struct SongLoad {
     shared: Arc<Shared>,
 }
 
+/// The music file a song's stems were made from, to be played next to them.
+pub struct Original {
+    pub path: PathBuf,
+    /// Where its waveform is cached: never next to it, as the stems' are. `None` draws it
+    /// anew each time.
+    pub peaks_cache: Option<PathBuf>,
+}
+
 struct Shared {
+    /// Which track is the original recording, if it was loaded.
+    original: Option<usize>,
+    /// Why the original recording is not there, or plays as silence from some place on.
+    original_error: Mutex<Option<String>>,
     /// Threads that have not done their first piece of work yet: the first chunk of a
     /// stem, the whole waveform of one.
     remaining: AtomicUsize,
@@ -63,10 +80,16 @@ struct Shared {
 }
 
 impl Shared {
-    fn fail(&self, error: &anyhow::Error) {
-        let mut first = self.error.lock().unwrap();
+    /// Notes that track `i` could not be read. A stem that fails fails the song; the
+    /// original recording only itself.
+    fn fail(&self, i: usize, error: &anyhow::Error) {
+        let mut first = if self.original == Some(i) {
+            self.original_error.lock().unwrap()
+        } else {
+            self.error.lock().unwrap()
+        };
         if first.is_none() {
-            eprintln!("loading stems: {error:#}");
+            eprintln!("loading audio: {error:#}");
             *first = Some(format!("{error:#}"));
         }
     }
@@ -148,6 +171,18 @@ impl SongLoad {
     /// silence.
     pub fn error(&self) -> Option<String> {
         self.shared.error.lock().unwrap().clone()
+    }
+
+    /// Which track of the song is the original recording: the last one, if it was asked
+    /// for and could be opened.
+    pub fn original(&self) -> Option<usize> {
+        self.shared.original
+    }
+
+    /// Why the original recording was not loaded although it was asked for, or what went
+    /// wrong reading it.
+    pub fn original_error(&self) -> Option<String> {
+        self.shared.original_error.lock().unwrap().clone()
     }
 
     /// Stops the threads. For a song that is not played any more: what is not in memory
@@ -373,7 +408,7 @@ fn stream_stem(
         let len = CHUNK_FRAMES.min(song.frames - start);
         if let Err(e) = render_chunk(&mut reader, resampler.as_ref(), start, &mut out[..len * 2]) {
             // Plays as silence, so the song does not wait for it for ever.
-            shared.fail(&e.context(format!("reading {}", reader.path.display())));
+            shared.fail(i, &e.context(format!("reading {}", reader.path.display())));
             out[..len * 2].fill(0.0);
         }
         cache.put(buffer, chunk, &out[..len * 2]);
@@ -382,11 +417,12 @@ fn stream_stem(
     }
 }
 
-/// Reads a stem from start to end for its waveform, and caches that next to the file.
+/// Reads a stem from start to end for its waveform, and caches that in `cache`.
 #[profiling::function]
 fn draw_stem(
     song: Weak<Song>,
     path: &Path,
+    cache: Option<&Path>,
     resampler: Option<&Resampler>,
     frames: usize,
     stem: &StemLoad,
@@ -422,9 +458,9 @@ fn draw_stem(
         }
     }
     stem.drawn.store(frames, Ordering::Relaxed);
-    if let Some(builder) = builder {
+    if let (Some(builder), Some(cache)) = (builder, cache) {
         // Failing to cache only costs time on the next load.
-        builder.snapshot().save_cache(path).ok();
+        builder.snapshot().save_cache_at(path, cache).ok();
     }
     Ok(())
 }
@@ -435,54 +471,108 @@ pub fn start_load(paths: &[PathBuf], sample_rate: u32) -> Result<Arc<SongLoad>> 
     start_load_within(paths, sample_rate, CACHE_BYTES)
 }
 
+/// `start_load` with the original recording as one more track, after the stems. `paths`
+/// may be empty: the song is then the original alone. Without the original (gone, or not
+/// audio) the stems are loaded as by `start_load`, and `SongLoad::original_error` says
+/// why; with neither, that is the error.
+pub fn start_load_with_original(
+    paths: &[PathBuf],
+    original: &Original,
+    sample_rate: u32,
+) -> Result<Arc<SongLoad>> {
+    start(paths, Some(original), sample_rate, CACHE_BYTES)
+}
+
 /// `start_load` with a chosen amount of memory for the audio of all stems together.
-#[profiling::function]
 pub fn start_load_within(
     paths: &[PathBuf],
     sample_rate: u32,
     cache_bytes: usize,
 ) -> Result<Arc<SongLoad>> {
-    if paths.is_empty() {
+    start(paths, None, sample_rate, cache_bytes)
+}
+
+/// Opens an audio file for streaming: the reader, the file's rate and its length in frames
+/// at that rate.
+#[profiling::function]
+fn open_source(path: &Path) -> Result<(StemReader, u32, usize)> {
+    let mut decoder = Decoder::open(path)?;
+    let stated = decoder
+        .total_frames
+        .filter(|_| decoder.sample_rate != 0 && decoder.channels != 0);
+    let total = match stated {
+        Some(n) => n as usize,
+        None => {
+            // The container does not state its length: read through it once.
+            let (mut scratch, mut n) = (Vec::new(), 0usize);
+            while decoder.next_chunk(&mut scratch)? {
+                n += scratch.len() / decoder.channels.max(1);
+                scratch.clear();
+            }
+            let (rate, channels) = (decoder.sample_rate, decoder.channels);
+            decoder = Decoder::open(path)?;
+            (decoder.sample_rate, decoder.channels) = (rate, channels);
+            n
+        }
+    };
+    if decoder.sample_rate == 0 || total == 0 {
+        return Err(anyhow!("{} contains no audio", path.display()));
+    }
+    let rate = decoder.sample_rate;
+    Ok((StemReader::new(path.to_path_buf(), decoder), rate, total))
+}
+
+#[profiling::function]
+fn start(
+    paths: &[PathBuf],
+    original: Option<&Original>,
+    sample_rate: u32,
+    cache_bytes: usize,
+) -> Result<Arc<SongLoad>> {
+    if paths.is_empty() && original.is_none() {
         return Err(anyhow!("no stems"));
     }
-    // Per stem: the reader, the file's rate and its length in frames at that rate.
     let mut sources = Vec::new();
+    // Where the waveform of each is cached.
+    let mut caches: Vec<Option<PathBuf>> = Vec::new();
     for path in paths {
-        let mut decoder = Decoder::open(path)?;
-        let stated = decoder
-            .total_frames
-            .filter(|_| decoder.sample_rate != 0 && decoder.channels != 0);
-        let total = match stated {
-            Some(n) => n as usize,
-            None => {
-                // The container does not state its length: read through it once.
-                let (mut scratch, mut n) = (Vec::new(), 0usize);
-                while decoder.next_chunk(&mut scratch)? {
-                    n += scratch.len() / decoder.channels.max(1);
-                    scratch.clear();
-                }
-                let (rate, channels) = (decoder.sample_rate, decoder.channels);
-                decoder = Decoder::open(path)?;
-                (decoder.sample_rate, decoder.channels) = (rate, channels);
-                n
-            }
-        };
-        if decoder.sample_rate == 0 || total == 0 {
-            return Err(anyhow!("{} contains no audio", path.display()));
-        }
-        let rate = decoder.sample_rate;
-        sources.push((StemReader::new(path.clone(), decoder), rate, total));
+        sources.push(open_source(path)?);
+        caches.push(Some(crate::peaks::cache_path(path)));
     }
-
     let resampler = |rate: u32| (rate != sample_rate).then(|| Resampler::new(rate, sample_rate));
-    let frames = sources
+    let out_frames = |rate: u32, total: usize| match resampler(rate) {
+        Some(r) => r.out_frames(total),
+        None => total,
+    };
+    // The stems say how long the song is. The original may be a little longer or shorter
+    // (a lossy file's padding): it is cut off there, or ends in silence.
+    let mut frames = sources
         .iter()
-        .map(|(_, rate, total)| match resampler(*rate) {
-            Some(r) => r.out_frames(*total),
-            None => *total,
-        })
-        .min()
-        .unwrap_or(0);
+        .map(|(_, rate, total)| out_frames(*rate, *total))
+        .min();
+    let mut original_error = None;
+    let mut original_at = None;
+    if let Some(original) = original {
+        let opened = if original.path.exists() {
+            open_source(&original.path).map_err(|e| format!("{e:#}"))
+        } else {
+            Err(format!(
+                "The music file is not where it was: {}",
+                original.path.display()
+            ))
+        };
+        match opened {
+            Ok(source) => {
+                frames.get_or_insert(out_frames(source.1, source.2));
+                original_at = Some(sources.len());
+                sources.push(source);
+                caches.push(original.peaks_cache.clone());
+            }
+            Err(why) if sources.is_empty() => return Err(anyhow!(why)),
+            Err(why) => original_error = Some(why),
+        }
+    }
+    let frames = frames.unwrap_or(0);
     let capacity = (cache_bytes / CHUNK_BYTES / sources.len()).max(MIN_CHUNKS);
     let song = Arc::new(Song::new(
         sample_rate,
@@ -493,9 +583,15 @@ pub fn start_load_within(
             .collect(),
     ));
 
-    let cached: Vec<Option<Peaks>> = paths.iter().map(|p| Peaks::load_cache(p)).collect();
+    let cached: Vec<Option<Peaks>> = sources
+        .iter()
+        .zip(&caches)
+        .map(|((reader, _, _), cache)| Peaks::load_cache_at(&reader.path, cache.as_deref()?))
+        .collect();
     let to_draw = cached.iter().filter(|c| c.is_none()).count();
     let shared = Arc::new(Shared {
+        original: original_at,
+        original_error: Mutex::new(original_error),
         remaining: AtomicUsize::new(sources.len() + to_draw),
         cancelled: AtomicBool::new(false),
         error: Mutex::new(None),
@@ -511,7 +607,7 @@ pub fn start_load_within(
         })
         .collect();
 
-    for (i, (reader, rate, _)) in sources.into_iter().enumerate() {
+    for (i, ((reader, rate, _), cache)) in sources.into_iter().zip(caches).enumerate() {
         if stems[i].drawn.load(Ordering::Relaxed) == 0 {
             let (song, path) = (Arc::downgrade(&song), reader.path.clone());
             let (stem, shared) = (stems[i].clone(), shared.clone());
@@ -520,10 +616,16 @@ pub fn start_load_within(
                 .name(format!("stem-waveform-{i}"))
                 .spawn(move || {
                     let _pending = Pending(Some(shared.clone()));
-                    if let Err(e) =
-                        draw_stem(song, &path, resampler.as_ref(), frames, &stem, &shared)
-                    {
-                        shared.fail(&e.context(format!("reading {}", path.display())));
+                    if let Err(e) = draw_stem(
+                        song,
+                        &path,
+                        cache.as_deref(),
+                        resampler.as_ref(),
+                        frames,
+                        &stem,
+                        &shared,
+                    ) {
+                        shared.fail(i, &e.context(format!("reading {}", path.display())));
                     }
                 })?;
         }
@@ -689,6 +791,119 @@ mod tests {
                 load.cancel();
             }
             Peaks::load_cache(&path).expect("the waveform was drawn and cached");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The original recording is one more track after the stems, whatever its rate and
+    /// channel count; the stems say how long the song is; nothing is written next to it;
+    /// and a song without stems is the original alone.
+    #[test]
+    fn the_original_is_loaded_next_to_the_stems_or_alone() {
+        let dir = std::env::temp_dir().join(format!("stem-original-{}", std::process::id()));
+        let music = dir.join("music");
+        std::fs::create_dir_all(&music).unwrap();
+        let tone = |frames: usize, rate: u32, channels: usize| {
+            let samples = (0..frames)
+                .flat_map(|n| {
+                    let s = (n as f32 / rate as f32 * 330.0 * std::f32::consts::TAU).sin() * 0.3;
+                    std::iter::repeat_n(s, channels)
+                })
+                .collect();
+            AudioBuffer::new(rate, channels, samples)
+        };
+        // A mono original at 22050 Hz, a little longer than the stem at 44100 Hz (whose
+        // length is a whole number of FLAC blocks, so that it is not padded).
+        let source = music.join("song.wav");
+        encode::write_wav(&source, &tone(52_000, 22050, 1)).unwrap();
+        let stem = dir.join("vocals.flac");
+        encode::write_flac(&stem, &tone(102_400, 44100, 2)).unwrap();
+        let original = Original {
+            path: source.clone(),
+            peaks_cache: Some(dir.join("original.peaks")),
+        };
+        let complete = |load: &SongLoad| {
+            wait_for("the song", || {
+                load.is_done() && load.song.stems.iter().all(|s| s.is_complete())
+            });
+        };
+        let expect = resample::resample(decode::decode_file(&source).unwrap().into_stereo(), 44100);
+
+        let load = start_load_with_original(std::slice::from_ref(&stem), &original, 44100).unwrap();
+        complete(&load);
+        assert_eq!((load.stem_count(), load.original()), (2, Some(1)));
+        assert_eq!(load.song.frames, 102_400, "as long as the stems");
+        assert_eq!(
+            load.song.stems[1].to_vec(),
+            expect.samples[..204_800],
+            "stereo at the song's rate, cut off where the stems end"
+        );
+        assert!(load.error().is_none() && load.original_error().is_none());
+        assert!(load.peaks(1).frames > 0);
+        // The waveform is cached where it was said, and found there the next time.
+        assert!(Peaks::load_cache_at(&source, &dir.join("original.peaks")).is_some());
+        let names: Vec<_> = std::fs::read_dir(&music)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            names,
+            ["song.wav"],
+            "nothing is written next to the music file"
+        );
+
+        // Alone: the song is as long as the original; without a place for the cache the
+        // waveform is drawn and nothing is kept.
+        let alone = Original {
+            path: source.clone(),
+            peaks_cache: None,
+        };
+        let load = start_load_with_original(&[], &alone, 48000).unwrap();
+        complete(&load);
+        let expect = resample::resample(decode::decode_file(&source).unwrap().into_stereo(), 48000);
+        assert_eq!((load.stem_count(), load.original()), (1, Some(0)));
+        assert_eq!(load.song.frames, expect.frames());
+        assert_eq!(load.song.stems[0].to_vec(), expect.samples);
+        assert!(load.peaks(0).frames > 0);
+        assert_eq!(std::fs::read_dir(&music).unwrap().count(), 1);
+
+        // An original shorter than the stems ends in silence.
+        let long = dir.join("drums.flac");
+        encode::write_flac(&long, &tone(122_880, 44100, 2)).unwrap();
+        let load = start_load_with_original(std::slice::from_ref(&long), &alone, 44100).unwrap();
+        complete(&load);
+        assert_eq!(load.song.frames, 122_880);
+        let audio = load.song.stems[1].to_vec();
+        assert!(audio[..200_000].iter().any(|s| s.abs() > 0.1));
+        assert!(audio[2 * 104_100..].iter().all(|s| *s == 0.0));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A music file that is gone, or is not audio, leaves the stems playable and says why;
+    /// a song that has nothing else cannot be loaded.
+    #[test]
+    fn a_missing_original_leaves_the_stems() {
+        let dir = std::env::temp_dir().join(format!("stem-no-original-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stem = dir.join("vocals.flac");
+        encode::write_flac(&stem, &AudioBuffer::new(44100, 2, vec![0.25; 40_960])).unwrap();
+        let broken = dir.join("broken.mp3");
+        std::fs::write(&broken, b"this is not audio").unwrap();
+        for (path, says) in [(dir.join("gone.mp3"), "not where it was"), (broken, "")] {
+            let original = Original {
+                path,
+                peaks_cache: Some(dir.join("original.peaks")),
+            };
+            let load =
+                start_load_with_original(std::slice::from_ref(&stem), &original, 44100).unwrap();
+            wait_for("the stem", || load.is_done());
+            assert_eq!((load.stem_count(), load.original()), (1, None));
+            assert_eq!(load.song.frames, 20_480);
+            assert!(load.error().is_none());
+            let why = load.original_error().expect("says why");
+            assert!(why.contains(says), "{why}");
+            let alone = start_load_with_original(&[], &original, 44100);
+            assert!(alone.is_err_and(|e| format!("{e:#}").contains(says)));
         }
         std::fs::remove_dir_all(&dir).ok();
     }

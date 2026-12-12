@@ -17,6 +17,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use crate::AudioBuffer;
 use crate::decode::Decoder;
 use crate::encode::{StemFormat, write_stem};
+use crate::resample::resample;
 use crate::stretch::Stretcher;
 
 /// One stem to export.
@@ -88,14 +89,14 @@ pub fn export(export: &Export, progress: &mut dyn FnMut(f32) -> Result<()>) -> R
         let (stem_rate, mut samples) =
             read_stem(stem, export.range_s, &mut |f| progress(from + share * f))
                 .with_context(|| format!("reading the {} track", stem.name))?;
-        if rate != 0 && stem_rate != rate {
-            bail!(
-                "the {} track has another sample rate ({stem_rate} Hz) than the tracks before \
-                 it ({rate} Hz)",
-                stem.name
-            );
+        // A file of its own keeps the rate of what it was made from. In a mix, a track at
+        // another rate than the first (the original recording next to stems made at the
+        // model's rate) is brought to that one.
+        if separate || rate == 0 {
+            rate = stem_rate;
+        } else if stem_rate != rate {
+            samples = resample(AudioBuffer::new(stem_rate, 2, samples), rate).samples;
         }
-        rate = stem_rate;
         for s in &mut samples {
             *s *= stem.gain;
         }
@@ -323,6 +324,56 @@ mod tests {
 
     fn read(path: &Path) -> AudioBuffer {
         decode_file(path).unwrap()
+    }
+
+    /// The original recording may have another rate and channel count than the stems.
+    #[test]
+    fn a_track_at_another_rate_is_mixed_at_the_rate_of_the_first() {
+        let dir = Dir::new("rates");
+        let stems = stem(&dir, "vocals", 440.0, SR as usize);
+        // Mono at half the rate, as long in seconds.
+        let tone = (0..SR as usize / 2)
+            .map(|i| (std::f32::consts::TAU * 110.0 * i as f32 / (SR / 2) as f32).sin() * 0.2)
+            .collect();
+        let path = dir.file("original.wav");
+        write_wav(&path, &AudioBuffer::new(SR / 2, 1, tone)).unwrap();
+        let original = ExportStem {
+            name: "original".to_string(),
+            path,
+            gain: 1.0,
+        };
+        let mut export = Export {
+            stems: vec![stems.clone(), original.clone()],
+            range_s: None,
+            speed: 1.0,
+            pitch: 1.0,
+            format: StemFormat::Wav,
+            target: Target::Mixdown(dir.file("mix.wav")),
+        };
+        run(&export);
+        let mix = read(&dir.file("mix.wav"));
+        assert_eq!(
+            (mix.sample_rate, mix.channels, mix.frames()),
+            (SR, 2, SR as usize)
+        );
+        // Both tones are in it, at the pitch they have.
+        let strength = |freq: f32| {
+            let (mut re, mut im) = (0f32, 0f32);
+            for (i, f) in mix.samples.chunks(2).enumerate() {
+                let phase = std::f32::consts::TAU * freq * i as f32 / SR as f32;
+                re += f[0] * phase.cos();
+                im += f[0] * phase.sin();
+            }
+            re.hypot(im) / mix.frames() as f32
+        };
+        assert!(strength(440.0) > 0.08 && strength(110.0) > 0.08);
+        assert!(strength(220.0) < 0.01);
+        // A file each: every one at the rate of what it was made from.
+        let files = vec![dir.file("a.wav"), dir.file("b.wav")];
+        export.target = Target::Separate(files.clone());
+        run(&export);
+        assert_eq!(read(&files[0]).sample_rate, SR);
+        assert_eq!(read(&files[1]).sample_rate, SR / 2);
     }
 
     #[test]

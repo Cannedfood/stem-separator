@@ -24,7 +24,7 @@ use stem_audio::loader;
 use stem_audio::peaks::Peaks;
 use stem_core::jobs::{JobStatus, format_eta};
 use stem_core::stem_layout;
-use stem_core::store::song_files::Practice;
+use stem_core::store::song_files::{OriginalMix, Practice};
 use stem_core::store::{
     Analysis, Check, Chord, DRUM_HAT, DRUM_KICK, DRUM_SNARE, KeyChange, NO_CHORD, Section, Track,
     Word,
@@ -419,6 +419,9 @@ struct StemUi {
     findings: Vec<Check>,
     /// A nearly silent stem is folded up until the user opens it.
     unfolded: bool,
+    /// Not a stem: the original recording, the song's music file. It is the last track of
+    /// the song and the first lane shown.
+    original: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -452,6 +455,8 @@ struct ExportChoice {
 
 enum LoadState {
     NoTrack,
+    /// The song has no stems (made with the model shown). It still plays, through the
+    /// original recording, if that could be loaded.
     NoStems,
     Loading,
     Ready,
@@ -464,6 +469,9 @@ enum Marker {
     Section(i64),
     Chord(i64),
 }
+
+/// What the lane of the original recording is called.
+const ORIGINAL: &str = "original";
 
 /// Shorter than this, a section or chord cannot be made.
 const MIN_MARKER_S: f64 = 0.05;
@@ -679,6 +687,13 @@ pub struct DawView {
     /// Choice in the analysis dialog: what analysing again may replace. Back to nothing
     /// once an analysis was started with it, and when another song is opened.
     overwrite: Overwrite,
+    /// How the original recording is mixed, as `song.json` has it.
+    original_mix: OriginalMix,
+    /// Why the original recording cannot be played, if it cannot.
+    original_error: Option<String>,
+    /// Where the song was, and whether it played, when it was loaded again (its stems
+    /// arrived, or others are shown): it goes on from there.
+    resume: Option<(f64, bool)>,
     /// Set while the stems of the open song are still being decoded.
     loading: Option<Arc<loader::SongLoad>>,
     load_generation: u64,
@@ -807,6 +822,9 @@ impl DawView {
             lyrics_prompt: false,
             click_synced: None,
             overwrite: Overwrite::NONE,
+            original_mix: OriginalMix::default(),
+            original_error: None,
+            resume: None,
             loading: None,
             load_generation: 0,
             _subscriptions: subs,
@@ -861,6 +879,10 @@ impl DawView {
         cx: &mut Context<Self>,
     ) {
         let t = &self.backend.transport;
+        // The same song again, because its stems arrived or others are to be shown: it
+        // goes on where it is, and the view and the selection stay.
+        let again = self.playable() && self.track.as_ref().map(|t| t.id) == Some(track_id);
+        self.resume = again.then(|| (t.position_s(), t.is_playing()));
         t.pause();
         t.load(None);
         if let Some(load) = self.loading.take() {
@@ -869,12 +891,15 @@ impl DawView {
         self.load_generation += 1;
         self.stems.clear();
         self.stem_subscriptions.clear();
-        self.selection = None;
+        self.original_error = None;
+        if !again {
+            self.selection = None;
+            self.scroll_s = 0.0;
+        }
         self.selected_section = None;
         self.selected_event_bar = None;
         self.drag = None;
         self.overwrite = Overwrite::NONE;
-        self.scroll_s = 0.0;
 
         self.analysis = None;
         self.chords.clear();
@@ -894,7 +919,7 @@ impl DawView {
         };
         self.duration_s = track.duration_s;
         self.load_annotations();
-        self.fit_pending = true;
+        self.fit_pending = !again;
 
         self.separated_models = store.separated_models(track_id).unwrap_or_default();
         self.model = model
@@ -909,12 +934,7 @@ impl DawView {
             });
 
         let separation = match store.separation(track_id, Some(&self.model)) {
-            Ok(Some(s)) => s,
-            Ok(None) => {
-                self.state = LoadState::NoStems;
-                cx.notify();
-                return;
-            }
+            Ok(separation) => separation,
             Err(e) => {
                 self.state = LoadState::Error(format!("{e:#}"));
                 cx.notify();
@@ -922,15 +942,31 @@ impl DawView {
             }
         };
 
-        self.state = LoadState::Loading;
+        // Without stems the song is its original recording alone, and what offers to
+        // separate it stays on screen under that.
+        self.state = if separation.is_some() {
+            LoadState::Loading
+        } else {
+            LoadState::NoStems
+        };
         self.focus.focus(window, cx);
         cx.notify();
 
         let generation = self.load_generation;
         let rate = self.backend.transport.sample_rate();
-        let paths: Vec<_> = separation.stems.iter().map(|s| s.path.clone()).collect();
+        let paths: Vec<_> = separation
+            .iter()
+            .flat_map(|s| s.stems.iter().map(|s| s.path.clone()))
+            .collect();
+        self.original_mix = store.original_mix(track_id).unwrap_or_default();
+        let original = loader::Original {
+            path: track.path.clone(),
+            peaks_cache: store.original_peaks_cache(track_id).ok().flatten(),
+        };
         // Opening the files is quick; decoding continues in the background after this returns.
-        let start = cx.background_spawn(async move { loader::start_load(&paths, rate) });
+        let start = cx.background_spawn(async move {
+            loader::start_load_with_original(&paths, &original, rate)
+        });
         cx.spawn_in(window, async move |this, cx| {
             let result = start.await;
             let mut load = None;
@@ -943,10 +979,14 @@ impl DawView {
                 }
                 match result {
                     Ok(l) => {
-                        this.show_loading_song(&separation, &l, window, cx);
+                        this.show_loading_song(separation.as_ref(), &l, window, cx);
                         load = Some(l);
                     }
-                    Err(e) => this.state = LoadState::Error(format!("Could not load stems: {e:#}")),
+                    Err(e) if separation.is_some() => {
+                        this.state = LoadState::Error(format!("Could not load stems: {e:#}"))
+                    }
+                    // No stems, and the music file cannot be played either.
+                    Err(e) => this.original_error = Some(format!("{e:#}")),
                 }
                 cx.notify();
             })
@@ -964,6 +1004,7 @@ impl DawView {
                             return false;
                         }
                         this.refresh_peaks(&load);
+                        this.original_error = load.original_error();
                         if done {
                             this.loading = None;
                             if let Some(e) = load.error() {
@@ -1022,15 +1063,30 @@ impl DawView {
     #[profiling::function]
     fn show_loading_song(
         &mut self,
-        separation: &stem_core::store::Separation,
+        separation: Option<&stem_core::store::Separation>,
         load: &Arc<loader::SongLoad>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.duration_s = load.song.frames as f64 / load.song.sample_rate as f64;
         self.stem_subscriptions.clear();
-        self.stems = separation
-            .stems
+        self.original_error = load.original_error();
+        let mut tracks: Vec<stem_core::store::Stem> =
+            separation.map(|s| s.stems.clone()).unwrap_or_default();
+        // The original recording comes after the stems, if it could be opened: muted
+        // next to stems unless the user decided otherwise.
+        if let (Some(_), Some(track)) = (load.original(), &self.track) {
+            tracks.push(stem_core::store::Stem {
+                name: ORIGINAL.to_string(),
+                path: track.path.clone(),
+                gain_db: self.original_mix.gain_db,
+                muted: self.original_mix.is_muted(separation.is_some()),
+                soloed: false,
+                view: "wave".to_string(),
+                show_lyrics: false,
+            });
+        }
+        self.stems = tracks
             .iter()
             .enumerate()
             .map(|(i, stem)| {
@@ -1087,7 +1143,12 @@ impl DawView {
                     peaks_version: load.peaks_version(i),
                     slider,
                     gain_input,
-                    color: stem_color(&stem.name, i),
+                    color: if load.original() == Some(i) {
+                        cx.theme().muted_foreground
+                    } else {
+                        stem_color(&stem.name, i)
+                    },
+                    original: load.original() == Some(i),
                     active: Rc::new(Vec::new()),
                     notes: Rc::new(Vec::new()),
                     view_notes: stem.view == "notes",
@@ -1098,13 +1159,40 @@ impl DawView {
             })
             .collect();
         self.load_annotations();
-        self.analyze_if_new();
+        if separation.is_some() {
+            self.analyze_if_new();
+            self.state = LoadState::Ready;
+        }
         self.apply_mix(None);
-        self.backend.transport.load(Some(load.song.clone()));
+        let transport = &self.backend.transport;
+        transport.load(Some(load.song.clone()));
+        match self.resume.take() {
+            Some((position_s, playing)) => {
+                transport.set_loop(self.selection);
+                transport.seek(position_s.min(self.duration_s));
+                if playing {
+                    transport.play();
+                }
+            }
+            None => self.fit_pending = true,
+        }
         self.click_synced = None;
         self.loading = Some(load.clone());
-        self.state = LoadState::Ready;
-        self.fit_pending = true;
+    }
+
+    /// Whether there is audio to play: the stems, or the original recording of a song
+    /// that has none.
+    fn playable(&self) -> bool {
+        match self.state {
+            LoadState::Ready => true,
+            LoadState::NoStems => !self.stems.is_empty(),
+            _ => false,
+        }
+    }
+
+    /// Whether stems are shown, not only the original recording.
+    fn has_stems(&self) -> bool {
+        self.stems.iter().any(|s| !s.original)
     }
 
     /// Picks up waveforms that grew since the last look (stems without cached peaks).
@@ -1305,6 +1393,7 @@ impl DawView {
 
     fn save_stem_view(&self, i: usize) {
         if let (Some(stem), Some(track)) = (self.stems.get(i), &self.track)
+            && !stem.original
             && let Err(e) = self.backend.store.update_stem_view(
                 track.id,
                 &self.model,
@@ -1486,22 +1575,27 @@ impl DawView {
             .store
             .separation(track.id, Some(&self.model))
             .ok()
-            .flatten()
-            .ok_or("This song has no stems yet: separate it first")?;
+            .flatten();
         let (mut stems, mut chosen, mut left_out) = (Vec::new(), Vec::new(), Vec::new());
         for (i, stem) in self.stems.iter().enumerate() {
             if !self.export.tracks.get(i).copied().unwrap_or(false) {
                 left_out.push(stem.name.clone());
                 continue;
             }
-            let file = separation
-                .stems
-                .iter()
-                .find(|s| s.name == stem.name)
-                .ok_or_else(|| format!("The file of the {} track is not known", stem.name))?;
+            let path = if stem.original {
+                track.path.clone()
+            } else {
+                separation
+                    .iter()
+                    .flat_map(|s| &s.stems)
+                    .find(|s| s.name == stem.name)
+                    .ok_or_else(|| format!("The file of the {} track is not known", stem.name))?
+                    .path
+                    .clone()
+            };
             stems.push(ExportStem {
                 name: stem.name.clone(),
-                path: file.path.clone(),
+                path,
                 gain: if stem.gain_db <= MIN_GAIN_DB as f64 {
                     0.0
                 } else {
@@ -1696,7 +1790,8 @@ impl DawView {
                 ))
                 .child(div().text_xs().text_color(muted_fg).child(
                     "Chosen to begin with: the tracks that are not muted. Each is exported at the \
-                 volume it has in the song view.",
+                 volume it has in the song view. Original is the song as it was before it was \
+                 separated.",
                 ));
 
         // ---- one file or several ----
@@ -2696,17 +2791,30 @@ impl DawView {
             self.backend.transport.set_gain(i, g);
         }
         if let (Some(which), Some(track)) = (persist, &self.track) {
+            let has_stems = self.has_stems();
             for (i, s) in self.stems.iter().enumerate() {
-                if (which == usize::MAX || which == i)
-                    && let Err(e) = self.backend.store.update_stem_mix(
-                        track.id,
-                        &self.model,
-                        &s.name,
-                        s.gain_db,
-                        s.muted,
-                        s.soloed,
-                    )
-                {
+                if which != usize::MAX && which != i {
+                    continue;
+                }
+                if s.original {
+                    // Kept with the song, not with a separation; soloing it is not kept.
+                    self.original_mix.gain_db = s.gain_db;
+                    self.original_mix.set_muted(s.muted, has_stems);
+                    if let Err(e) = self
+                        .backend
+                        .store
+                        .save_original_mix(track.id, self.original_mix)
+                    {
+                        eprintln!("could not save the mix of the original: {e:#}");
+                    }
+                } else if let Err(e) = self.backend.store.update_stem_mix(
+                    track.id,
+                    &self.model,
+                    &s.name,
+                    s.gain_db,
+                    s.muted,
+                    s.soloed,
+                ) {
                     eprintln!("could not save mixer state: {e:#}");
                 }
             }
@@ -2785,7 +2893,7 @@ impl DawView {
 
     #[profiling::function]
     fn toggle_play(&mut self, cx: &mut Context<Self>) {
-        if !matches!(self.state, LoadState::Ready) {
+        if !self.playable() {
             return;
         }
         let t = &self.backend.transport;
@@ -2889,7 +2997,7 @@ impl DawView {
     /// Moves the playhead to a typed place and brings it into view.
     #[profiling::function]
     fn seek_to(&mut self, t: f64, cx: &mut Context<Self>) {
-        if !matches!(self.state, LoadState::Ready) {
+        if !self.playable() {
             return;
         }
         let t = t.clamp(0.0, self.duration_s);
@@ -3097,7 +3205,7 @@ impl DawView {
     }
 
     fn seek_by(&mut self, delta_s: f64, cx: &mut Context<Self>) {
-        if !matches!(self.state, LoadState::Ready) {
+        if !self.playable() {
             return;
         }
         let t = &self.backend.transport;
@@ -3110,7 +3218,7 @@ impl DawView {
     /// playhead stays.
     #[profiling::function]
     fn jump(&mut self, step: Step, forward: bool, cx: &mut Context<Self>) {
-        if !matches!(self.state, LoadState::Ready) {
+        if !self.playable() {
             return;
         }
         let transport = &self.backend.transport;
@@ -3634,7 +3742,7 @@ impl DawView {
     /// B: bar 1 starts at the playhead. Selects the marker at bar 1, which shows where that
     /// is and can be dragged or moved by beats from there.
     fn set_downbeat_at_playhead(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.state, LoadState::Ready) {
+        if !self.playable() {
             return;
         }
         self.tempo
@@ -4859,6 +4967,52 @@ impl DawView {
             )
     }
 
+    /// In place of the lane of the original recording when that cannot be played: says
+    /// why, in words.
+    fn render_original_missing(&self, why: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (border, muted_fg) = (theme.border, theme.muted_foreground);
+        div()
+            .h_flex()
+            .h(px(FOLDED_H))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .w(px(HEADER_W))
+                    .h_full()
+                    .flex_shrink_0()
+                    .h_flex()
+                    .px_3()
+                    .border_r_1()
+                    .border_b_1()
+                    .border_color(border)
+                    .text_xs()
+                    .text_color(muted_fg)
+                    .child("Original · cannot be played"),
+            )
+            .child(
+                div()
+                    .id("original-missing")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .h_flex()
+                    .px_3()
+                    .border_b_1()
+                    .border_color(border)
+                    .text_xs()
+                    .text_color(muted_fg)
+                    .child(div().truncate().child(why.to_string()))
+                    .tooltip({
+                        let why = why.to_string();
+                        move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(why.clone())
+                                .build(window, cx)
+                        }
+                    }),
+            )
+    }
+
     #[profiling::function]
     fn render_track(
         &self,
@@ -4874,6 +5028,8 @@ impl DawView {
             theme.warning,
         );
         let stem = &self.stems[i];
+        let is_original = stem.original;
+        let has_stems = self.has_stems();
         let audible = self.is_audible(i);
         let color = if audible {
             stem.color
@@ -4932,7 +5088,16 @@ impl DawView {
             .child({
                 let b = Button::new("mute")
                     .label("M")
-                    .tooltip(tip("Mute", ActionId::MuteStem(i as u8), cx))
+                    .tooltip(tip(
+                        if is_original && has_stems {
+                            "Mute (the original is muted when a song is separated, so that \
+                             it does not sound on top of its stems)"
+                        } else {
+                            "Mute"
+                        },
+                        ActionId::MuteStem(i as u8),
+                        cx,
+                    ))
                     .selected(stem.muted);
                 if stem.muted {
                     filled(b.warning(), true, cx)
@@ -5093,15 +5258,28 @@ impl DawView {
                     )
                     .child(div().text_xs().text_color(muted_fg).child("dB")),
             )
-            .child(
+            .child(if is_original {
+                // No notes, lyrics or checks here: those are made from the stems.
+                div()
+                    .truncate()
+                    .text_xs()
+                    .text_color(muted_fg)
+                    .child(if !has_stems {
+                        "Not separated yet"
+                    } else if stem.muted {
+                        "Before separation · muted"
+                    } else {
+                        "Before separation"
+                    })
+            } else {
                 div()
                     .h_flex()
                     .gap_2()
                     .child(view_group)
                     .children(lyrics_button)
                     .child(div().flex_1())
-                    .children(fold_button),
-            );
+                    .children(fold_button)
+            });
 
         // Pitch range of the piano roll: the stem's own notes with a little room, at least
         // an octave.
@@ -5311,13 +5489,13 @@ impl DawView {
             )
             .children(labels);
 
-        div()
-            .h_flex()
-            .flex_1()
-            .min_h(px(86.0))
-            .max_h(px(200.0))
-            .child(header)
-            .child(lane)
+        let row = div().h_flex().child(header).child(lane);
+        if is_original && has_stems {
+            // Next to the stems it is there to compare with: the room goes to them.
+            row.flex_none().h(px(86.0))
+        } else {
+            row.flex_1().min_h(px(86.0)).max_h(px(200.0))
+        }
     }
 
     /// The folder with the stem files of the song as it is shown (this model's separation),
@@ -5617,7 +5795,7 @@ impl DawView {
         let theme = cx.theme();
         let (border, muted_fg) = (theme.border, theme.muted_foreground);
         let t = &self.backend.transport;
-        let ready = matches!(self.state, LoadState::Ready);
+        let ready = self.playable();
 
         let playing = t.is_playing();
         // What sets the groups of the bar apart, and names one.
@@ -5812,7 +5990,7 @@ impl DawView {
                     .small()
                     .label("Export")
                     .tooltip(if self.stems.is_empty() {
-                        "This song has no stems to export yet".to_string()
+                        "This song has no tracks to export".to_string()
                     } else {
                         tip(
                             "Export tracks as audio files: mixed into one, or a file each",
@@ -6067,6 +6245,7 @@ impl Render for DawView {
         let fg = theme.foreground;
         let danger = theme.danger;
         let ready = matches!(self.state, LoadState::Ready);
+        let playable = self.playable();
         let paint = self.lane_paint(cx);
 
         let mut timeline = div()
@@ -6084,8 +6263,16 @@ impl Render for DawView {
                 .child(self.render_sections_lane(&paint, cx));
             timeline = timeline.child(self.render_chords_lane(&paint, cx));
         }
-        if ready {
-            for i in 0..self.stems.len() {
+        if self.track.is_some()
+            && let Some(why) = &self.original_error
+        {
+            timeline = timeline.child(self.render_original_missing(why, cx));
+        }
+        if playable {
+            // The original recording is the last track of the song and the first lane.
+            let original = self.stems.iter().position(|s| s.original);
+            let stems = (0..self.stems.len()).filter(|i| Some(*i) != original);
+            for i in original.into_iter().chain(stems) {
                 let stem = &self.stems[i];
                 if stem.silent() && !stem.unfolded {
                     timeline = timeline.child(self.render_folded_track(i, cx));
@@ -6101,7 +6288,8 @@ impl Render for DawView {
                     }
                 }
             }
-        } else {
+        }
+        if !ready {
             timeline = timeline.child(self.render_placeholder(cx));
         }
 

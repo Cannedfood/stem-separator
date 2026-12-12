@@ -19,7 +19,7 @@ be wrong, what is not built, and which decisions could have gone another way.
 | Processing queue | `crates/core/src/jobs.rs`; what is queued for a song: `crates/app/src/backend.rs` |
 | Song analysis: what is detected and how | `crates/analysis/src/lib.rs`, `steps.rs` and the module of each step |
 | Separation and models | `crates/separator`; exporting models: `tools/export` |
-| Playback, metronome | `crates/audio/src/engine.rs`; speed and pitch: `stretch.rs` next to it; streaming the stems from disk: `cache.rs` and `loader.rs` |
+| Playback, metronome | `crates/audio/src/engine.rs`; speed and pitch: `stretch.rs` next to it; streaming the stems from disk: `cache.rs` and `loader.rs`; the original recording as a track: `Original` in `loader.rs`, its mute rule: `OriginalMix` in `crates/core/src/store/song_files.rs` |
 | Disk usage, removing stems, models | `crates/app/src/storage_view.rs`; moved files: `reattach_moved` in `crates/core/src/store/songs.rs` |
 | Tempo map and grid | `crates/core/src/tempo.rs` |
 | Chords and keys at another pitch | `crates/core/src/harmony.rs` |
@@ -48,6 +48,18 @@ or by operating the app in the headless session.
   slow or network disk (the song then waits, silently, until the audio is there), speed
   and pitch on a streamed song, stems removed on Windows while their song is open (the
   files stay open as long as a song is streamed).
+* **Original recording as a track**: never heard. Unit tests cover the mute rule, a mono
+  original at another rate next to stems and alone, one longer and one shorter than the
+  stems, a music file that is gone or is not audio, and a mixdown of tracks at two rates.
+  In the app, on the demo library: a song without stems played (silence), a mono 22 kHz
+  FLAC drawn, a separation that finished while its song played (it played on, with the
+  stems, the original muted), the mute taken away by hand and kept over a restart, the
+  export dialog with the original unticked, and a separated song whose music file was
+  moved away. Not tried: MP3, M4A or Ogg originals in the app, loop, speed, pitch,
+  metronome and count-in on a song without stems (they are the engine's, which does not
+  know the difference), solo of the original, exporting it, a song without stems whose
+  music file is gone, and how well the original lines up with its stems by ear (a lossy
+  file may be decoded with a few frames of padding the separation did not see).
 * **Metronome, count-in, speed and pitch**: never heard. The engine was rendered without a
   sound device in unit tests (clicks on the beats, the song waiting during the count-in,
   the accent on each bar of a count-in of several, the click's overtones, level and
@@ -117,6 +129,14 @@ or by operating the app in the headless session.
   peak, shown in dBFS instead of dBTP, until it is analysed again.
 - Songs under 30 s are zero-padded for the beat model, which the reference implementation
   does not do.
+
+**Original recording in the song view**
+
+- Its waveform is cached in the song's folder. A song that has none (never separated,
+  nothing edited) gets no folder for that: its waveform is drawn anew each time the song
+  is opened, by reading the file once in the background.
+- Soloing the original is not remembered; its volume and a mute set by hand are.
+- Notes, lyrics and the checks are made from the stems: a song without stems has none.
 
 **Reading of the chords** (`theory.rs`)
 
@@ -315,4 +335,4 @@ Choices where there is more than one sensible answer. All are implemented as sta
 | 29 | **The release executable is stripped; panics still unwind** | `panic = "abort"`, which would drop another 11 MB of unwind tables | The names of all functions were 29 MB and are only read to name the functions in the backtrace of a crash. Unwinding stays because of `stem_core::jobs`: a job that panics (a model, a decoder on a broken file) fails alone with a message, and the app and the song being played go on. With `abort` the whole app would be gone. |
 | 30 | **Models are downloaded with `ureq` and `ring`** | `reqwest` (blocking) with `aws-lc` | The download is one blocking GET per file with a range header. `reqwest` brought an async runtime, an HTTP/2 stack and a TLS library that needs `cmake` to build: 2 MB more in the executable, a build tool more in the package. |
 | 31 | **The app is built with the project's own ONNX Runtime** (`tools/onnxruntime/build.sh`): Dawn linked in, and only the operators the models use | The ONNX Runtime the `ort` crate downloads; using it for development and the own one only for publishing | One file of 96 MB instead of an executable of 92 MB with a 12 MB library beside it (Linux). Linking Dawn in saves nothing by itself; leaving out operators saves 10 MB. The price: a model with an operator that is not in `operators.config` does not load, so `operators.py` has to be run for every new model and the build script checks that all models load, without and with the graphics card. ONNX Runtime replaces operators by fused ones depending on the processor; the list holds those seen on the dev machine and those known for others, but another processor could still ask for one that is missing. Every build of a checkout links it, so that what is developed and tested is what is published; the price is a script to run before the first build. **Linux only so far**: on macOS and Windows the `[env]` section of `.cargo/config.toml` has to go, and the Arch package removes it, so those build with the downloaded runtime until the library is built for them and hosted. |
-
+| 32 | **The original recording is one more track of the song view, muted wherever stems are shown unless the user set its mute by hand**; only a choice against that rule is stored (`original` in `song.json`, per song, not per separation) | A switch "Original / Stems"; storing the mute as it was last set; a lane only for songs without stems | A track can be compared with the stems by solo and mixed in quietly, and a song plays before it is separated with nothing new to learn. Storing only the exception means the rule still holds after stems are deleted or made: an original muted next to its stems is heard again once they are gone. The price: one more lane on a full screen (it is kept low next to stems), and in the export it is one more track that is left out unless ticked. |

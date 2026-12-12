@@ -116,6 +116,13 @@ impl Peaks {
     /// Writes the peaks next to `audio` so the waveform can be shown before the audio is decoded.
     #[profiling::function]
     pub fn save_cache(&self, audio: &Path) -> std::io::Result<()> {
+        self.save_cache_at(audio, &cache_path(audio))
+    }
+
+    /// Writes the peaks of `audio` to `cache`: for audio whose folder is not the app's to
+    /// write into (the user's music file).
+    #[profiling::function]
+    pub fn save_cache_at(&self, audio: &Path, cache: &Path) -> std::io::Result<()> {
         let (len, mtime) =
             source_stamp(audio).ok_or_else(|| std::io::Error::other("audio file is missing"))?;
         let base = self.levels.first().map(|l| l.as_slice()).unwrap_or(&[]);
@@ -135,17 +142,23 @@ impl Peaks {
             out.extend_from_slice(&hi.to_le_bytes());
         }
         // Write to a temporary name first so a half-written cache is never read.
-        let path = cache_path(audio);
-        let tmp = path.with_extension("peaks.tmp");
+        let tmp = cache.with_extension("peaks.tmp");
         std::fs::write(&tmp, out)?;
-        std::fs::rename(tmp, path)
+        std::fs::rename(tmp, cache)
     }
 
     /// Reads the cache written by [`Peaks::save_cache`]; `None` if there is none or the audio
     /// file changed since.
     #[profiling::function]
     pub fn load_cache(audio: &Path) -> Option<Self> {
-        let bytes = std::fs::read(cache_path(audio)).ok()?;
+        Self::load_cache_at(audio, &cache_path(audio))
+    }
+
+    /// Reads the cache written by [`Peaks::save_cache_at`]; `None` if there is none or the
+    /// audio file changed since.
+    #[profiling::function]
+    pub fn load_cache_at(audio: &Path, cache: &Path) -> Option<Self> {
+        let bytes = std::fs::read(cache).ok()?;
         let (magic, rest) = bytes.split_at_checked(8)?;
         if magic != CACHE_MAGIC {
             return None;

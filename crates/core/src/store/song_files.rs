@@ -4,7 +4,9 @@
 //! <stems dir>/<Artist - Title>/
 //!     song.json                 which music file this is; tempo map, sections, chords, key,
 //!                               loudness, key changes, where each stem plays, check findings,
-//!                               the speed and pitch the song is practised at
+//!                               the speed and pitch the song is practised at, how the
+//!                               original recording is mixed
+//!     original.peaks            the waveform of the music file, as the app draws it (a cache)
 //!     beats.json                the detected beats
 //!     notes.json                the detected notes and drum hits of each stem
 //!     lyrics.json               the transcribed words
@@ -33,6 +35,7 @@ pub const BEATS_FILE: &str = "beats.json";
 pub const NOTES_FILE: &str = "notes.json";
 pub const LYRICS_FILE: &str = "lyrics.json";
 pub const SEPARATION_FILE: &str = "separation.json";
+pub const ORIGINAL_PEAKS_FILE: &str = "original.peaks";
 
 /// Version of the layout of these files; written into each of them.
 pub const FORMAT: u32 = 1;
@@ -112,6 +115,36 @@ impl Practice {
     }
 }
 
+/// How the original recording (the music file itself) sounds next to the stems made from
+/// it. Absent from the file while it is as the app sets it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OriginalMix {
+    pub gain_db: f64,
+    /// Whether the user muted it or took the mute away, against the rule below. Absent:
+    /// the rule decides.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub muted: Option<bool>,
+}
+
+impl OriginalMix {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Whether the original is muted. Left alone it is muted where stems are shown, which
+    /// would sound on top of it, and heard where there are none.
+    pub fn is_muted(&self, has_stems: bool) -> bool {
+        self.muted.unwrap_or(has_stems)
+    }
+
+    /// The user muted the original or took the mute away. Only a choice against the rule
+    /// is kept: one that agrees with it follows the rule again when stems come or go.
+    pub fn set_muted(&mut self, muted: bool, has_stems: bool) {
+        self.muted = (muted != has_stems).then_some(muted);
+    }
+}
+
 /// `song.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -131,6 +164,8 @@ pub struct SongFile {
     pub checks: Vec<Check>,
     #[serde(skip_serializing_if = "Practice::is_default")]
     pub practice: Practice,
+    #[serde(skip_serializing_if = "OriginalMix::is_default")]
+    pub original: OriginalMix,
     /// What another program, or a later version of this one, put into the file.
     #[serde(flatten)]
     pub other: serde_json::Map<String, Value>,
@@ -149,6 +184,7 @@ impl Default for SongFile {
             stem_activity: Vec::new(),
             checks: Vec::new(),
             practice: Practice::default(),
+            original: OriginalMix::default(),
             other: serde_json::Map::new(),
         }
     }

@@ -18,8 +18,9 @@ use anyhow::{Result, anyhow, bail};
 use serde::Deserialize;
 
 use super::song_files::{
-    self, BEATS_FILE, BeatsFile, FORMAT, LYRICS_FILE, LyricsFile, NOTES_FILE, NotesFile, Practice,
-    SEPARATION_FILE, SONG_FILE, SeparationFile, SongFile, Source, StemFile, TempoFile,
+    self, BEATS_FILE, BeatsFile, FORMAT, LYRICS_FILE, LyricsFile, NOTES_FILE, NotesFile,
+    OriginalMix, Practice, SEPARATION_FILE, SONG_FILE, SeparationFile, SongFile, Source, StemFile,
+    TempoFile,
 };
 use super::{
     Analysis, AutoSection, Beat, Check, Chord, KeyChange, Note, Section, Separation, Stem,
@@ -1019,6 +1020,35 @@ impl Store {
             song.practice = practice;
             Ok(())
         })
+    }
+
+    // ---- the original recording -----------------------------------------------------------
+
+    /// How the original recording is mixed in the song view.
+    #[profiling::function]
+    pub fn original_mix(&self, track_id: i64) -> Result<OriginalMix> {
+        Ok(self.song(track_id)?.map(|s| s.original).unwrap_or_default())
+    }
+
+    /// Remembers the volume of the original recording and a mute set by hand. A song
+    /// without a folder gets one only for something other than what the app sets.
+    #[profiling::function]
+    pub fn save_original_mix(&self, track_id: i64, mix: OriginalMix) -> Result<()> {
+        if mix == OriginalMix::default() && self.song_folder(track_id)?.is_none() {
+            return Ok(());
+        }
+        self.edit_song(track_id, Mode::Create, |song| {
+            song.original = mix;
+            Ok(())
+        })
+    }
+
+    /// Where the waveform of the song's music file is cached: in the song's folder, never
+    /// next to the music file. `None` for a song without a folder.
+    pub fn original_peaks_cache(&self, track_id: i64) -> Result<Option<PathBuf>> {
+        Ok(self
+            .song_folder(track_id)?
+            .map(|dir| dir.join(song_files::ORIGINAL_PEAKS_FILE)))
     }
 
     // ---- sections -------------------------------------------------------------------------
