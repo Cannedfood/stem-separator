@@ -643,10 +643,18 @@ fn main() {
                 window_min_size: Some(size(px(900.), px(500.))),
                 ..TitleBar::window_options()
             };
-            gpui_kit::open_window(options, cx, |window, cx| {
+            // The window opens in the background. Without one there is nothing to show
+            // an error in, so the app says why on the terminal and ends.
+            let opening = gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| Shell::new(window, cx))
+            });
+            cx.spawn(async move |cx| {
+                if let Err(e) = opening.await {
+                    eprintln!("failed to open window: {e:#}");
+                    cx.update(|cx| cx.quit());
+                }
             })
-            .expect("failed to open window");
+            .detach();
             cx.activate(true);
         });
 }

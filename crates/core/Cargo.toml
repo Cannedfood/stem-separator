@@ -11,10 +11,10 @@ fs4 = "1.1.1"
 hex = "0.4.3"
 lofty = "0.26.0"
 parking_lot = "0.13.0"
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 sha2 = "0.11.3"
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.2.3"
-walkdir = "2.5.1"
+walkdir = "3.1.1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
