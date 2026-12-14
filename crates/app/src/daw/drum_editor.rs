@@ -11,7 +11,9 @@
 //! Every change is saved at once, with the hits, in the song's `notes.json`.
 
 use gpui_kit::component::IndexPath;
-use gpui_kit::component::searchable_list::SearchableVec;
+use gpui_kit::component::searchable_list::{
+    SearchableListDelegate, SearchableListItem, SearchableVec,
+};
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use stem_core::drum_kit::{self, KitPiece, NoteMap};
 
@@ -27,7 +29,7 @@ const HIT_PX: f32 = 5.0;
 const DRAWN_VELOCITY: f32 = 0.8;
 /// Length of a drawn hit: drums have no length, but a MIDI note needs one.
 const HIT_S: f64 = 0.05;
-/// What the list of pieces to add ends with.
+/// What the list of pieces to add ends with; followed by the typed name, if there is one.
 const CUSTOM: &str = "Custom instrument";
 
 type Choice = SelectState<SearchableVec<SharedString>>;
@@ -39,7 +41,7 @@ pub(super) struct DrumEdit {
     /// Name and note of each row of the kit, as typed.
     rows: Vec<(Entity<InputState>, Entity<InputState>)>,
     /// The pieces that can be added, and the note map.
-    add: Entity<Choice>,
+    add: Entity<SelectState<AddChoices>>,
     map: Entity<Choice>,
     /// The row whose removal was asked for once: it has hits, which go with it.
     confirm_remove: Option<usize>,
@@ -95,7 +97,7 @@ impl DawView {
             )
         });
         let add = cx.new(|cx| {
-            SelectState::new(SearchableVec::new(Vec::new()), None, window, cx).searchable(true)
+            SelectState::new(AddChoices::new(Vec::new()), None, window, cx).searchable(true)
         });
         let subscriptions = vec![
             cx.subscribe_in(
@@ -186,19 +188,18 @@ impl DawView {
                 (name, note)
             })
             .collect();
-        // Every piece of the map the kit has no row for, then one made up by hand.
-        let mut choices: Vec<SharedString> = map
+        // Every piece of the map the kit has no row for (one made up by hand follows).
+        let choices: Vec<SharedString> = map
             .pieces()
             .iter()
             .filter(|p| !kit.iter().any(|k| k.pitch == p.note))
             .map(|p| choice_title(p).into())
             .collect();
-        choices.push(CUSTOM.into());
         let Some(edit) = &mut self.drum_edit else {
             return;
         };
         edit.add.update(cx, |add, cx| {
-            add.set_items(SearchableVec::new(choices), window, cx)
+            add.set_items(AddChoices::new(choices), window, cx)
         });
         edit.rows = rows;
         edit.confirm_remove = None;
@@ -238,12 +239,9 @@ impl DawView {
     fn add_kit_piece(&mut self, choice: &SharedString, _: &mut Context<Self>) {
         let map = self.note_map();
         self.edit_drums(|kit, _| {
-            let piece = if choice.as_ref() == CUSTOM {
+            let piece = if let Some(name) = custom_name(choice) {
                 match drum_kit::free_note(kit) {
-                    Some(pitch) => KitPiece {
-                        name: "Custom".into(),
-                        pitch,
-                    },
+                    Some(pitch) => KitPiece { name, pitch },
                     None => return,
                 }
             } else {
@@ -795,4 +793,86 @@ impl DawView {
 /// note name ("Kick · 36 · C2"; 60 is C4, as everywhere in the app).
 fn choice_title(p: &drum_kit::Piece) -> String {
     format!("{} · {} · {}", p.name, p.note, note_name(p.note))
+}
+
+/// The entry that adds a piece made up by hand: with the name typed into the search, if
+/// one was.
+fn custom_title(query: &str) -> SharedString {
+    match query.trim() {
+        "" => CUSTOM.into(),
+        name => format!("{CUSTOM}: \u{201c}{name}\u{201d}").into(),
+    }
+}
+
+/// The name of the piece an entry of [`custom_title`] adds; `None` for any other entry.
+fn custom_name(choice: &str) -> Option<String> {
+    let rest = choice.strip_prefix(CUSTOM)?;
+    let name = rest
+        .trim_start_matches(": \u{201c}")
+        .trim_end_matches('\u{201d}')
+        .trim();
+    Some(if name.is_empty() { "Custom" } else { name }.to_string())
+}
+
+/// The pieces that can be added, as the search narrows them down, and always one made up
+/// by hand at the end, named as typed: a search that finds no piece still offers that.
+pub(super) struct AddChoices {
+    pieces: Vec<SharedString>,
+    shown: Vec<SharedString>,
+}
+
+impl AddChoices {
+    fn new(pieces: Vec<SharedString>) -> Self {
+        let mut shown = pieces.clone();
+        shown.push(custom_title(""));
+        Self { pieces, shown }
+    }
+}
+
+impl SearchableListDelegate for AddChoices {
+    type Item = SharedString;
+
+    fn items_count(&self, _: usize) -> usize {
+        self.shown.len()
+    }
+
+    fn item(&self, ix: IndexPath) -> Option<&Self::Item> {
+        self.shown.get(ix.row)
+    }
+
+    fn position<V>(&self, value: &V) -> Option<IndexPath>
+    where
+        Self::Item: SearchableListItem<Value = V>,
+        V: PartialEq,
+    {
+        self.shown
+            .iter()
+            .position(|item| item.value() == value)
+            .map(IndexPath::new)
+    }
+
+    fn perform_search(&mut self, query: &str, _: &mut Window, _: &mut App) -> Task<()> {
+        let lower = query.trim().to_lowercase();
+        self.shown = self
+            .pieces
+            .iter()
+            .filter(|p| p.to_lowercase().contains(&lower))
+            .cloned()
+            .collect();
+        self.shown.push(custom_title(query));
+        Task::ready(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CUSTOM, custom_name, custom_title};
+
+    #[test]
+    fn a_custom_piece_is_named_as_typed() {
+        assert_eq!(custom_name(&custom_title("  Tabla ")), Some("Tabla".into()));
+        assert_eq!(custom_name(&custom_title("")), Some("Custom".into()));
+        assert_eq!(custom_name(CUSTOM), Some("Custom".into()));
+        assert_eq!(custom_name("Cowbell · 56 · Ab3"), None);
+    }
 }
