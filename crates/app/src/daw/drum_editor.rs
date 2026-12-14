@@ -39,14 +39,26 @@ const CUSTOM: &str = "Custom instrument";
 type Choice = SelectState<SearchableVec<SharedString>>;
 
 /// The open editor.
-/// A left drag along a row of the drum editor. It draws if it began where there was no hit,
-/// and takes hits away if it began on one, as one click there would.
+/// A left drag along a row of the drum editor. It goes on doing what the click it began
+/// with did.
 #[derive(Clone, Copy)]
 struct Paint {
     pitch: u8,
-    erase: bool,
+    stroke: Stroke,
     /// Where the pointer was last, in pixels across the lane.
     last_x: f32,
+}
+
+/// What a left drag along a row does to the places it passes.
+#[derive(Clone, Copy, PartialEq)]
+enum Stroke {
+    /// It began on an empty place: a hit on every grid line, and where a guess is near one,
+    /// the guess instead.
+    Draw,
+    /// It began on a hit: the hits go.
+    Erase,
+    /// It began on a guess: the guesses become hits, and nothing else is drawn.
+    Accept,
 }
 
 pub(super) struct DrumEdit {
@@ -586,22 +598,60 @@ impl DawView {
                     .total_cmp(&(b.1.start_s - at_x).abs())
             })
             .map(|(i, _)| i);
-        match hit {
-            Some(at) => self.change_drums(|_, hits| {
-                hits.remove(at);
-            }),
-            None => self.change_drums(|_, hits| {
-                hits.push(drawn_hit(t, pitch));
-            }),
-        }
+        // A guess is under the click by the same rule; the click says it is right.
+        let guess = edit
+            .guesses
+            .iter()
+            .filter(|g| {
+                g.pitch == pitch
+                    && ((((g.time_s - at_x) * pps).abs() as f32) <= HIT_PX
+                        || (((g.time_s - t) * pps).abs() as f32) < APART_PX)
+            })
+            .min_by(|a, b| (a.time_s - at_x).abs().total_cmp(&(b.time_s - at_x).abs()))
+            .map(|g| g.time_s);
+        let stroke = match (hit, guess) {
+            (Some(at), _) => {
+                self.change_drums(|_, hits| {
+                    hits.remove(at);
+                });
+                Stroke::Erase
+            }
+            (None, Some(at)) => {
+                self.change_drums(|_, hits| hits.push(drawn_hit(at, pitch)));
+                Stroke::Accept
+            }
+            (None, None) => {
+                self.change_drums(|_, hits| hits.push(drawn_hit(t, pitch)));
+                Stroke::Draw
+            }
+        };
         // Dragging on goes on doing the same along the row; saved when it ends.
         if let Some(edit) = &mut self.drum_edit {
             edit.painting = Some(Paint {
                 pitch,
-                erase: hit.is_some(),
+                stroke,
                 last_x: x,
             });
         }
+        cx.notify();
+    }
+
+    /// Makes hits of the guesses in the selection, on all rows (the A key).
+    pub(super) fn accept_drum_guesses(&mut self, cx: &mut Context<Self>) {
+        let (Some(edit), Some((from, to))) = (&self.drum_edit, self.selection) else {
+            return;
+        };
+        let guesses = edit.guesses.clone();
+        self.edit_drums(|_, hits| {
+            for g in guesses
+                .iter()
+                .filter(|g| g.time_s >= from && g.time_s <= to)
+            {
+                if free_of_hits(hits, g.pitch, g.time_s) {
+                    hits.push(drawn_hit(g.time_s, g.pitch));
+                }
+            }
+        });
         cx.notify();
     }
 
@@ -622,10 +672,27 @@ impl DawView {
             self.time_at(paint.last_x.max(x)),
         );
         let pitch = paint.pitch;
-        if paint.erase {
-            let reach = HIT_PX as f64 / pps;
+        let reach = HIT_PX as f64 / pps;
+        // The guesses of the row, as they were when the drag began (they are not made anew
+        // during one).
+        let guesses: Vec<f64> = self
+            .drum_edit
+            .iter()
+            .flat_map(|e| e.guesses.iter())
+            .filter(|g| g.pitch == pitch)
+            .map(|g| g.time_s)
+            .collect();
+        if paint.stroke == Stroke::Erase {
             self.change_drums(|_, hits| {
                 hits.retain(|h| h.pitch != pitch || h.start_s < a - reach || h.start_s > b + reach)
+            });
+        } else if paint.stroke == Stroke::Accept {
+            self.change_drums(|_, hits| {
+                for t in guesses {
+                    if t >= a - reach && t <= b + reach && free_of_hits(hits, pitch, t) {
+                        hits.push(drawn_hit(t, pitch));
+                    }
+                }
             });
         } else {
             // Every grid line passed since the last move, as a quick drag skips some.
@@ -645,6 +712,9 @@ impl DawView {
             places.retain(|t| (0.0..=end).contains(t));
             self.change_drums(|_, hits| {
                 for t in places {
+                    // A guess where the hit would go is taken instead of a hit beside it.
+                    let near = |g: &&f64| (((**g - t) * pps).abs() as f32) < APART_PX;
+                    let t = guesses.iter().find(near).copied().unwrap_or(t);
                     let free = !hits.iter().any(|h| {
                         h.pitch == pitch && (((h.start_s - t) * pps).abs() as f32) < APART_PX
                     });
@@ -714,7 +784,7 @@ impl DawView {
                     .text_xs()
                     .text_color(muted_fg)
                     .child(
-                        "Click or drag along a row to add hits on the grid (with Shift: off the grid), click or drag over hits to take them away; click the spectrum or right-click anywhere to move the playhead there.",
+                        "Click or drag along a row to add hits on the grid (Shift: off the grid), over hits to take them away, over guesses (the outlines) to accept them; A accepts the guesses in the selection. Click the spectrum or right-click anywhere to move the playhead.",
                     ),
             )
             .child(
@@ -1057,7 +1127,12 @@ impl DawView {
                         }
                         // A hit is a block as tall as its row, more opaque when louder.
                         let mark_w = 6.0f32.min((0.05 * p.pps) as f32).max(3.0);
-                        // A guess is an outline of one, fainter the less sure it is.
+                        // A guess is an outline of one, greyer than a hit and fainter the less
+                        // sure it is.
+                        let guess_color = Hsla {
+                            s: color.s * 0.3,
+                            ..color
+                        };
                         for guess in guesses.iter() {
                             let Some(row) = pitches.iter().position(|p| *p == guess.pitch) else {
                                 continue;
@@ -1075,11 +1150,11 @@ impl DawView {
                                         ),
                                         size(px(mark_w), px((row_h - 4.0).max(2.0))),
                                     ),
-                                    color.opacity(0.08 + 0.12 * guess.confidence),
+                                    guess_color.opacity(0.1 + 0.15 * guess.confidence),
                                 )
                                 .corner_radii(px(2.0))
                                 .border_widths(px(1.0))
-                                .border_color(color.opacity(0.3 + 0.3 * guess.confidence)),
+                                .border_color(guess_color.opacity(0.45 + 0.35 * guess.confidence)),
                             );
                         }
                         for hit in hits.iter() {
@@ -1229,6 +1304,14 @@ impl SearchableListDelegate for AddChoices {
         self.shown.push(custom_title(query));
         Task::ready(())
     }
+}
+
+/// Whether no hit of the piece is where a guess at `t` is (as near as the guesses count a
+/// drawn hit as theirs).
+fn free_of_hits(hits: &[StemNote], pitch: u8, t: f64) -> bool {
+    !hits
+        .iter()
+        .any(|h| h.pitch == pitch && (h.start_s - t).abs() <= 0.06)
 }
 
 /// A hit drawn by hand.

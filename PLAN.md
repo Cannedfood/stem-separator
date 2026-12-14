@@ -215,7 +215,8 @@ or by operating the app in the headless session.
   with the weights held small) that tells the onsets of its drawn hits from the other
   onsets between its first and its last drawn hit; an onset elsewhere that scores above
   0.2 (1 is a typical drawn hit, -1 a typical other onset) is drawn as an outline on the
-  piece's row, fainter the lower its score. They cannot be accepted yet, only looked at.
+  piece's row, fainter the lower its score. An accepted guess is a hit at the onset, not
+  on the grid, so it sits some milliseconds from the hits drawn by hand around it.
   Measured on one song only (Black Magic Woman, bongos, 85 hits drawn over 25 seconds of
   a repeating pattern): from the hits before 0:30, all 19 of 0:30 to 0:36 were found, with
   4 guesses too many; from those before 0:15, 59 of 66 with 9 too many. In the six bars
@@ -296,9 +297,11 @@ Roughly by value; the first group is what the app feels incomplete without.
     * Editing notes, lyrics and key markers by hand; a manual edit survives a new run.
     * **Guessed drum hits, the rest.** The guesses are made and shown (see Known limits,
       Drum editor); what is missing:
-      * Accepting them: one by one (a click on a guess), all of a row in a bar, in a section
-        or in the selection, and dismissing them. A dismissed guess counts as an example of
-        "not this piece" for the next guesses, also outside the stretch that is drawn.
+      * Dismissing them. A dismissed guess has to be kept with the song so that it stays
+        away, and counts as an example of "not this piece" for the next guesses, also
+        outside the stretch that is drawn. Accepting is there: a click on a guess, a drag
+        that begins on one, and A for all in the selection.
+      * Undo, which accepting many at once makes more needed.
       * Moving drawn hits onto their onsets. A hit drawn by hand snaps to the grid, and the
         playing is rarely on it: the guesses already know which onset each drawn hit is
         about (the strongest within 60 ms), so the hit could be moved there, on request for

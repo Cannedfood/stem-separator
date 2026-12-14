@@ -90,6 +90,7 @@ pub enum ActionId {
     ToggleNotes,
     ToggleLyrics,
     EditDrums,
+    AcceptGuesses,
     ToggleSidebar,
     // Song
     OpenStems,
@@ -481,6 +482,18 @@ fn build() -> Vec<ActionInfo> {
         &["d"],
     )
     .explain("Opens the editor of the drum hits in place of the tracks, or closes it again.");
+    list.add(
+        AcceptGuesses,
+        "accept-guesses",
+        "Accept the guessed drum hits in the selection",
+        g,
+        Main,
+        &["a"],
+    )
+    .explain(
+        "In the editor of the drum hits: the guessed hits (the outlines) inside the selection \
+         become hits, on all rows. Without a selection nothing happens.",
+    );
     list.add(
         ToggleSidebar,
         "sidebar",

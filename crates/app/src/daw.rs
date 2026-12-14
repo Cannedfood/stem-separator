@@ -93,6 +93,7 @@ impl DawView {
             ActionId::ToggleNotes => self.toggle_all_notes(cx),
             ActionId::ToggleLyrics => self.toggle_lyrics(cx),
             ActionId::EditDrums => self.toggle_drum_editor(window, cx),
+            ActionId::AcceptGuesses => self.accept_drum_guesses(cx),
             ActionId::ToggleClick => self.toggle_click(cx),
             ActionId::ToggleCountIn => self.toggle_count_in(cx),
             ActionId::ClickQuieter => self.step_click_volume(-1, cx),
