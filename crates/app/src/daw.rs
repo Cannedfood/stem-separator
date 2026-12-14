@@ -530,6 +530,11 @@ enum Drag {
         anchor_x: f32,
         moved: bool,
     },
+    /// Moving along the song with the middle button held: the song follows the pointer.
+    Pan {
+        /// Where the pointer was at the last move, in window pixels.
+        last_x: f32,
+    },
 }
 
 /// Everything a lane needs to paint itself; cloned into the canvas closures.
@@ -4338,6 +4343,18 @@ impl DawView {
 
     #[profiling::function]
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Drag::Pan { last_x }) = self.drag {
+            if event.pressed_button != Some(MouseButton::Middle) {
+                self.drag = None;
+            } else {
+                let x = f32::from(event.position.x);
+                self.scroll_s -= (x - last_x) as f64 / self.pps;
+                self.clamp_view();
+                self.drag = Some(Drag::Pan { last_x: x });
+            }
+            cx.notify();
+            return;
+        }
         if self.drag.is_none() {
             return;
         }
@@ -4460,6 +4477,7 @@ impl DawView {
                     self.selected_event_bar = Some(target);
                 }
             }
+            Drag::Pan { .. } => unreachable!("handled above"),
         }
         self.drag = Some(drag);
         cx.notify();
@@ -4534,9 +4552,27 @@ impl DawView {
                     self.save_tempo();
                 }
             }
-            None => return,
+            Some(Drag::Pan { .. }) | None => return,
         }
         cx.notify();
+    }
+
+    #[profiling::function]
+    fn on_middle_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        // A middle drag never takes over one that the left button started.
+        if self.drag.is_none() {
+            self.drag = Some(Drag::Pan {
+                last_x: f32::from(event.position.x),
+            });
+            cx.notify();
+        }
+    }
+
+    fn on_middle_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.drag, Some(Drag::Pan { .. })) {
+            self.drag = None;
+            cx.notify();
+        }
     }
 
     #[profiling::function]
@@ -6786,6 +6822,7 @@ impl Render for DawView {
             .id("timeline")
             .track_focus(&self.focus)
             .on_scroll(cx.listener(Self::on_scroll))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_middle_down))
             .flex_1()
             .min_h_0()
             .v_flex();
@@ -6835,7 +6872,7 @@ impl Render for DawView {
         // it is: over the handle or, after a snap, next to it.
         let drag_cursor = match self.drag {
             Some(Drag::Edge { .. }) => Some(CursorStyle::ResizeLeftRight),
-            Some(Drag::Move { .. }) => Some(CursorStyle::ClosedHand),
+            Some(Drag::Move { .. } | Drag::Pan { .. }) => Some(CursorStyle::ClosedHand),
             _ => None,
         };
         div()
@@ -6850,6 +6887,7 @@ impl Render for DawView {
             .capture_any_mouse_down(cx.listener(Self::click_leaves_field))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_middle_up))
             .child(self.render_transport(cx))
             .children(self.backend.audio_error.as_ref().map(|e| {
                 div()
