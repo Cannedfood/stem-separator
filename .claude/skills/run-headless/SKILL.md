@@ -60,6 +60,7 @@ coordinates: what you see at (640, 77) is where `click 640 77` goes.
 | `$H shot file.png` | Screenshot of the whole virtual screen |
 | `$H click X Y` / `$H double X Y` | Left click / double click |
 | `$H drag X1 Y1 X2 Y2` | Press, move, release (selections, sections, sliders) |
+| `$H mdrag X1 Y1 X2 Y2` | The same with the middle button (moving along the timeline) |
 | `$H move X Y` | Move the pointer without clicking (hover states, tooltips) |
 | `$H scroll X Y up\|down [steps]` | Mouse wheel at a position |
 | `$H key …` | Keyboard; the arguments go to `wtype` |

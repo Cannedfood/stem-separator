@@ -9,6 +9,7 @@
 #   headless.sh click <x> <y>      left click at screen coordinates (use `double` for two)
 #   headless.sh double <x> <y>
 #   headless.sh drag <x1> <y1> <x2> <y2>
+#   headless.sh mdrag <x1> <y1> <x2> <y2>   the same with the middle button
 #   headless.sh move <x> <y>       move the pointer without clicking (hover, tooltips)
 #   headless.sh scroll <x> <y> <up|down> [steps]
 #   headless.sh env                print the variables a client needs
@@ -114,16 +115,17 @@ click | double)
         ptr button down; ptr button up
     fi
     ;;
-drag)
+drag | mdrag)
     load
+    button=""; [[ $1 == mdrag ]] && button=middle
     move "${2:?x1}" "${3:?y1}"
-    ptr button down
+    ptr button down $button
     # A few steps in between: the app only starts a drag after the pointer has moved.
     for i in 1 2 3 4 5 6; do
         move $(($2 + (${4:?x2} - $2) * i / 6)) $(($3 + (${5:?y2} - $3) * i / 6))
         sleep 0.03
     done
-    ptr button up
+    ptr button up $button
     ;;
 move)
     load

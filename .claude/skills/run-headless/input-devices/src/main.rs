@@ -5,7 +5,7 @@
 //! and moves the pointer on request:
 //!
 //! * Pointer commands are read as lines from the FIFO given as the first argument:
-//!   `move X Y W H` (position on a screen of W×H), `button down|up`, `scroll STEPS`
+//!   `move X Y W H` (position on a screen of W×H), `button down|up [middle]`, `scroll STEPS`
 //!   (positive is down).
 //! * The keyboard is only there so the seat always has one. Keys are typed with `wtype`, whose
 //!   own keyboard exists just while it types: too briefly for an application to pick it up
@@ -37,6 +37,8 @@ const KEYMAP: &str = "xkb_keymap {\n\
 const XKB_V1: u32 = 1;
 /// Linux input event code of the left mouse button.
 const BTN_LEFT: u32 = 0x110;
+/// Linux input event code of the middle mouse button.
+const BTN_MIDDLE: u32 = 0x112;
 
 struct State;
 
@@ -99,13 +101,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ["move", x, y, w, h] => {
                     pointer.motion_absolute(time, x.parse()?, y.parse()?, w.parse()?, h.parse()?);
                 }
-                ["button", state] => {
+                ["button", state, rest @ ..] => {
+                    let button = if rest == ["middle"] { BTN_MIDDLE } else { BTN_LEFT };
                     let state = if *state == "down" {
                         ButtonState::Pressed
                     } else {
                         ButtonState::Released
                     };
-                    pointer.button(time, BTN_LEFT, state);
+                    pointer.button(time, button, state);
                 }
                 ["scroll", steps] => {
                     let steps: i32 = steps.parse()?;
