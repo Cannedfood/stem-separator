@@ -58,14 +58,28 @@ coordinates: what you see at (640, 77) is where `click 640 77` goes.
 |---|---|
 | `$H run [ENV=VAL…]` | (Re)starts the app with extra environment variables; its output goes to `$H log` |
 | `$H shot file.png` | Screenshot of the whole virtual screen |
-| `$H click X Y` / `$H double X Y` | Left click / double click |
-| `$H drag X1 Y1 X2 Y2` | Press, move, release (selections, sections, sliders) |
-| `$H mdrag X1 Y1 X2 Y2` | The same with the middle button (moving along the timeline) |
+| `$H click [opts] X Y` | Click; `double X Y` is `click -n 2` |
+| `$H drag [opts] X1 Y1 X2 Y2` | Press, move, release (selections, sections, sliders, rows) |
+| `$H mdrag X1 Y1 X2 Y2` | `drag -b middle` (moving along the timeline) |
+| `$H down [opts] X Y`, `$H move X Y`, `$H up [X Y]` | A drag in pieces: press and hold, move (as often as needed), let go. Screenshot in between to see what a drag shows while it is held (insertion lines, ghosts). `up` also lets go of the modifiers `down` held |
 | `$H move X Y` | Move the pointer without clicking (hover states, tooltips) |
-| `$H scroll X Y up\|down [steps]` | Mouse wheel at a position |
+| `$H scroll [opts] X Y up\|down\|left\|right [steps]` | Mouse wheel at a position; `left`/`right` is the sideways wheel or swipe of a touchpad |
 | `$H key …` | Keyboard; the arguments go to `wtype` |
 | `$H log` | What the app printed (panics end up here) |
 | `$H env` | `WAYLAND_DISPLAY` and `SWAYSOCK` of the session, for running other tools in it |
+
+Options of the pointer commands, before or after the coordinates:
+
+| Option | Does |
+|---|---|
+| `-b left\|right\|middle` | The button (default left): `click -b right X Y` is a right click |
+| `-m shift,ctrl,alt,super` | Holds these modifiers during the click, drag or scroll: `click -m shift X Y`, `scroll -m ctrl X Y down`, `drag -m alt …` |
+| `-n N` | N clicks in a row: 2 is a double click, 3 a triple click (selects all of a text field) |
+| `-s N` | Steps of a drag (default 6); more makes it slower and smoother |
+
+The modifiers come from the input helper's own keyboard, not from `wtype`: `$H key -M shift`
+does not stay held for a following click, because `wtype`'s keyboard is gone as soon as it
+has typed. Use `-m` instead.
 
 Keys with `wtype`: plain text is typed as is (`$H key "htdemucs"`), named keys use `-k`
 (`$H key -k space`, `-k Escape`, `-k Return`, `-k Left`, `-k Home`), and modifiers are held with
@@ -119,7 +133,7 @@ pointer nor a keyboard: clicks and keys are silently dropped. `input-devices/` i
 Rust program that stays connected for the whole session and holds a virtual pointer and a
 virtual keyboard. It carries out the pointer commands, which the script writes to a FIFO;
 `wtype` does the typing (its own keyboard only exists for a moment, which is why the
-permanent one is needed). Do not replace this with `swaymsg seat … cursor`: that sends no
+permanent one is needed, and why modifiers for the pointer go through the helper's keyboard). Do not replace this with `swaymsg seat … cursor`: that sends no
 motion while a button is held, so drags do nothing.
 
 - `start` says "sway did not come up" or "the input helper did not come up": read `sway.log`

@@ -4,12 +4,14 @@
 //! applications never ask for them. This program attaches one of each for as long as it runs,
 //! and moves the pointer on request:
 //!
-//! * Pointer commands are read as lines from the FIFO given as the first argument:
-//!   `move X Y W H` (position on a screen of W×H), `button down|up [middle]`, `scroll STEPS`
-//!   (positive is down).
-//! * The keyboard is only there so the seat always has one. Keys are typed with `wtype`, whose
-//!   own keyboard exists just while it types: too briefly for an application to pick it up
-//!   unless the seat already had a keyboard.
+//! * Commands are read as lines from the FIFO given as the first argument:
+//!   `move X Y W H` (position on a screen of W×H), `button down|up [left|right|middle]`,
+//!   `scroll STEPS [horizontal]` (positive is down, or right), `mods MASK` (the modifiers held
+//!   from now on, as an xkb mask: 1 Shift, 4 Ctrl, 8 Alt, 64 Super; 0 lets go of them).
+//! * The keyboard is there so the seat always has one, and to hold modifiers during clicks,
+//!   drags and scrolls. Keys are typed with `wtype`, whose own keyboard exists just while it
+//!   types: too briefly for an application to pick it up unless the seat already had a
+//!   keyboard, and too briefly to hold a modifier while the pointer does something.
 //!
 //! (`swaymsg seat … cursor` is not used for the pointer: sway does not report motion made
 //! that way while a button is held, so drags would not work.)
@@ -37,6 +39,8 @@ const KEYMAP: &str = "xkb_keymap {\n\
 const XKB_V1: u32 = 1;
 /// Linux input event code of the left mouse button.
 const BTN_LEFT: u32 = 0x110;
+/// Linux input event code of the right mouse button.
+const BTN_RIGHT: u32 = 0x111;
 /// Linux input event code of the middle mouse button.
 const BTN_MIDDLE: u32 = 0x112;
 
@@ -102,7 +106,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     pointer.motion_absolute(time, x.parse()?, y.parse()?, w.parse()?, h.parse()?);
                 }
                 ["button", state, rest @ ..] => {
-                    let button = if rest == ["middle"] { BTN_MIDDLE } else { BTN_LEFT };
+                    let button = match rest {
+                        ["right"] => BTN_RIGHT,
+                        ["middle"] => BTN_MIDDLE,
+                        _ => BTN_LEFT,
+                    };
                     let state = if *state == "down" {
                         ButtonState::Pressed
                     } else {
@@ -110,15 +118,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     };
                     pointer.button(time, button, state);
                 }
-                ["scroll", steps] => {
+                ["scroll", steps, rest @ ..] => {
                     let steps: i32 = steps.parse()?;
+                    let axis = if rest == ["horizontal"] {
+                        Axis::HorizontalScroll
+                    } else {
+                        Axis::VerticalScroll
+                    };
                     pointer.axis_source(AxisSource::Wheel);
-                    pointer.axis_discrete(
-                        time,
-                        Axis::VerticalScroll,
-                        f64::from(steps) * 15.0,
-                        steps,
-                    );
+                    pointer.axis_discrete(time, axis, f64::from(steps) * 15.0, steps);
+                }
+                ["mods", mask] => {
+                    keyboard.modifiers(mask.parse()?, 0, 0, 0);
+                    queue.roundtrip(&mut State)?;
+                    continue;
                 }
                 _ => {
                     eprintln!("ignored: {line}");

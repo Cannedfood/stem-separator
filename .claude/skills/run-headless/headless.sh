@@ -6,12 +6,18 @@
 #   headless.sh run [ENV=VAL…]     start target/debug/stem inside it
 #   headless.sh shot <file.png>    screenshot of the whole virtual screen
 #   headless.sh key <args…>        send keys (arguments are passed to wtype)
-#   headless.sh click <x> <y>      left click at screen coordinates (use `double` for two)
-#   headless.sh double <x> <y>
-#   headless.sh drag <x1> <y1> <x2> <y2>
-#   headless.sh mdrag <x1> <y1> <x2> <y2>   the same with the middle button
-#   headless.sh move <x> <y>       move the pointer without clicking (hover, tooltips)
-#   headless.sh scroll <x> <y> <up|down> [steps]
+#   headless.sh click [opts] <x> <y>          click at screen coordinates
+#   headless.sh double [opts] <x> <y>         the same as `click -n 2`
+#   headless.sh drag [opts] <x1> <y1> <x2> <y2>   press, move, release
+#   headless.sh mdrag <x1> <y1> <x2> <y2>     the same as `drag -b middle`
+#   headless.sh down [opts] <x> <y>           move there and press, without letting go
+#   headless.sh up [opts] [<x> <y>]           (move there and) let go, and of the modifiers
+#   headless.sh move <x> <y>                  move the pointer (hover, tooltips, mid-drag)
+#   headless.sh scroll [opts] <x> <y> <up|down|left|right> [steps]
+#     opts: -b left|right|middle   the button (default left)
+#           -m shift,ctrl,alt,super  modifiers held meanwhile
+#           -n N                   clicks in a row (2 double, 3 triple)
+#           -s N                   steps of a drag (default 6; more for a slow drag)
 #   headless.sh env                print the variables a client needs
 #   headless.sh log                print the app's output
 #   headless.sh stop               stop the app and the compositor
@@ -44,6 +50,34 @@ load() {
 # Pointer commands go to the input helper (see input-devices/src/main.rs).
 ptr() { echo "$*" >"$STATE/pointer"; }
 move() { ptr move "$1" "$2" "$WIDTH" "$HEIGHT"; }
+
+# Options of the pointer commands; what is left over is in ARGS.
+BUTTON=left MASK=0 COUNT=1 STEPS=6 ARGS=()
+opts() {
+    while (($#)); do
+        case "$1" in
+        -b) BUTTON="${2:?left, right or middle}"; shift 2 ;;
+        -m)
+            local m
+            for m in ${2//,/ }; do
+                case "$m" in
+                shift) MASK=$((MASK | 1)) ;;
+                ctrl) MASK=$((MASK | 4)) ;;
+                alt) MASK=$((MASK | 8)) ;;
+                super) MASK=$((MASK | 64)) ;;
+                *) echo "unknown modifier: $m (shift, ctrl, alt, super)" >&2; exit 64 ;;
+                esac
+            done
+            shift 2 ;;
+        -n) COUNT="${2:?count}"; shift 2 ;;
+        -s) STEPS="${2:?steps}"; shift 2 ;;
+        *) ARGS+=("$1"); shift ;;
+        esac
+    done
+    case "$BUTTON" in left | right | middle) ;; *) echo "unknown button: $BUTTON" >&2; exit 64 ;; esac
+}
+mods() { ((MASK)) && ptr mods "$MASK"; true; }
+unmods() { ((MASK)) && ptr mods 0; true; }
 
 case "${1:-}" in
 start)
@@ -108,34 +142,59 @@ key)
     wtype "$@"
     ;;
 click | double)
-    load
-    move "${2:?x}" "${3:?y}"
-    ptr button down; ptr button up
-    if [[ $1 == double ]]; then
-        ptr button down; ptr button up
-    fi
+    load; [[ $1 == double ]] && COUNT=2; opts "${@:2}"
+    move "${ARGS[0]:?x}" "${ARGS[1]:?y}"
+    mods
+    for _ in $(seq "$COUNT"); do
+        ptr button down "$BUTTON"; ptr button up "$BUTTON"
+    done
+    unmods
     ;;
 drag | mdrag)
-    load
-    button=""; [[ $1 == mdrag ]] && button=middle
-    move "${2:?x1}" "${3:?y1}"
-    ptr button down $button
-    # A few steps in between: the app only starts a drag after the pointer has moved.
-    for i in 1 2 3 4 5 6; do
-        move $(($2 + (${4:?x2} - $2) * i / 6)) $(($3 + (${5:?y2} - $3) * i / 6))
+    load; [[ $1 == mdrag ]] && BUTTON=middle; opts "${@:2}"
+    x1="${ARGS[0]:?x1}" y1="${ARGS[1]:?y1}" x2="${ARGS[2]:?x2}" y2="${ARGS[3]:?y2}"
+    move "$x1" "$y1"
+    mods
+    ptr button down "$BUTTON"
+    # Steps in between: the app only starts a drag after the pointer has moved.
+    for i in $(seq "$STEPS"); do
+        move $((x1 + (x2 - x1) * i / STEPS)) $((y1 + (y2 - y1) * i / STEPS))
         sleep 0.03
     done
-    ptr button up $button
+    ptr button up "$BUTTON"
+    unmods
+    ;;
+down)
+    load; opts "${@:2}"
+    move "${ARGS[0]:?x}" "${ARGS[1]:?y}"
+    mods
+    ptr button down "$BUTTON"
+    ;;
+up)
+    load; opts "${@:2}"
+    ((${#ARGS[@]})) && move "${ARGS[0]}" "${ARGS[1]:?y}"
+    ptr button up "$BUTTON"
+    # Whatever `down` held is let go of too.
+    ptr mods 0
     ;;
 move)
     load
     move "${2:?x}" "${3:?y}"
     ;;
 scroll)
-    load
-    move "${2:?x}" "${3:?y}"
-    steps="${5:-1}"; [[ ${4:?up|down} == up ]] && steps=$((-steps))
-    ptr scroll "$steps"
+    load; opts "${@:2}"
+    move "${ARGS[0]:?x}" "${ARGS[1]:?y}"
+    steps="${ARGS[3]:-1}" axis=""
+    case "${ARGS[2]:?up, down, left or right}" in
+    up) steps=$((-steps)) ;;
+    down) ;;
+    left) steps=$((-steps)) axis=horizontal ;;
+    right) axis=horizontal ;;
+    *) echo "unknown direction: ${ARGS[2]}" >&2; exit 64 ;;
+    esac
+    mods
+    ptr scroll "$steps" $axis
+    unmods
     ;;
 env)
     load; cat "$STATE/env"
@@ -150,7 +209,7 @@ stop)
     rm -rf "$STATE"
     ;;
 *)
-    sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
     exit 64
     ;;
 esac
