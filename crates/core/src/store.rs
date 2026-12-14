@@ -489,6 +489,19 @@ impl Store {
             .optional()?)
     }
 
+    /// The id of the song in a music file, if the library has it and the file is there.
+    #[profiling::function]
+    pub fn track_id(&self, path: &Path) -> Result<Option<i64>> {
+        let conn = self.conn.lock();
+        Ok(conn
+            .query_row(
+                "SELECT id FROM tracks WHERE path = ?1 AND missing = 0",
+                [path.to_string_lossy()],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     #[profiling::function]
     pub fn track(&self, id: i64) -> Result<Option<Track>> {
         let mut track = self.track_row(id)?;

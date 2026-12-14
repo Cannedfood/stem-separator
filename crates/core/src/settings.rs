@@ -140,6 +140,10 @@ pub struct Settings {
     /// Which note stands for which piece of a drum kit (`drum_kit::NoteMap`): the kit a
     /// song's drums start with and the pieces offered to add to it.
     pub drum_notes: String,
+    /// The music file of the song open when the app was last used, opened again on start.
+    /// A path, not the library's id of the song: the library is made again by a scan.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_song: Option<PathBuf>,
     pub separation: SeparationSettings,
     pub analysis: AnalysisSettings,
     pub audio: AudioSettings,
@@ -270,6 +274,7 @@ impl Default for Settings {
             library_order: "artist".into(),
             arrow_step: "bar".into(),
             drum_notes: "general-midi".into(),
+            last_song: None,
             separation: SeparationSettings::default(),
             analysis: AnalysisSettings::default(),
             audio: AudioSettings::default(),

@@ -952,6 +952,16 @@ impl DawView {
         self.open(track_id, None, window, cx);
     }
 
+    /// Keeps the song that was opened, to open it again when the app starts.
+    fn remember_song(&self, path: &std::path::Path) {
+        let mut settings = self.backend.settings.borrow_mut();
+        if settings.last_song.as_deref() != Some(path) {
+            settings.last_song = Some(path.to_path_buf());
+            drop(settings);
+            self.backend.save_settings();
+        }
+    }
+
     /// Whether the audio of the open song is still being read.
     pub fn is_loading(&self) -> bool {
         self.loading.is_some()
@@ -1006,6 +1016,7 @@ impl DawView {
             cx.notify();
             return;
         };
+        self.remember_song(&track.path);
         self.duration_s = track.duration_s;
         self.load_annotations();
         self.fit_pending = !again;

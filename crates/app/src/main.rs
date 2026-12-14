@@ -130,11 +130,13 @@ impl Workspace {
 
         backend.scan_library();
         backend.watch_library();
-        // Development aid: open a track straight away.
-        if let Some(id) = std::env::var("STEMSEP_OPEN_TRACK")
-            .ok()
-            .and_then(|v| v.parse::<i64>().ok())
-        {
+        // The song open when the app was last used; for development, the one named instead.
+        let last_song = backend.settings.borrow().last_song.clone();
+        let open = match std::env::var("STEMSEP_OPEN_TRACK") {
+            Ok(id) => id.parse::<i64>().ok(),
+            Err(_) => last_song.and_then(|path| backend.store.track_id(&path).ok().flatten()),
+        };
+        if let Some(id) = open {
             daw.update(cx, |daw, cx| daw.open_track(id, window, cx));
             if std::env::var_os("STEMSEP_OPEN_STEMS_DIALOG").is_some() {
                 let daw = daw.clone();
