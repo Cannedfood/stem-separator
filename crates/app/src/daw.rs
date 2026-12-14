@@ -5577,6 +5577,88 @@ impl DawView {
             )
     }
 
+    /// Mute and solo of track `i`.
+    fn mix_buttons(&self, i: usize, cx: &mut Context<Self>) -> ButtonGroup {
+        let stem = &self.stems[i];
+        let (is_original, has_stems) = (stem.original, self.has_stems());
+        ButtonGroup::new(("mix", i))
+            .xsmall()
+            .multiple(true)
+            .child({
+                let b = Button::new("mute")
+                    .label("M")
+                    .tooltip(tip(
+                        if is_original && has_stems {
+                            "Mute (the original is muted when a song is separated, so that \
+                             it does not sound on top of its stems)"
+                        } else {
+                            "Mute"
+                        },
+                        ActionId::MuteStem(i as u8),
+                        cx,
+                    ))
+                    .selected(stem.muted);
+                if stem.muted {
+                    filled(b.warning(), true, cx)
+                } else {
+                    b
+                }
+            })
+            .child({
+                let b = Button::new("solo")
+                    .label("S")
+                    .tooltip(tip("Solo", ActionId::SoloStem(i as u8), cx))
+                    .selected(stem.soloed);
+                if stem.soloed {
+                    filled(b.primary(), false, cx)
+                } else {
+                    b
+                }
+            })
+            .on_click(cx.listener(move |this, on: &Vec<usize>, _, cx| {
+                if let Some(s) = this.stems.get_mut(i) {
+                    s.muted = on.contains(&0);
+                    s.soloed = on.contains(&1);
+                }
+                this.apply_mix(Some(i));
+                cx.notify();
+            }))
+    }
+
+    /// The volume of track `i`: a slider and the decibels typed in.
+    fn gain_row(&self, i: usize, cx: &mut Context<Self>) -> Div {
+        let stem = &self.stems[i];
+        let muted_fg = cx.theme().muted_foreground;
+        div()
+            .h_flex()
+            .gap_2()
+            .child(
+                div()
+                    .id(("gain-slider", i))
+                    .flex_1()
+                    .tooltip(|window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new("Double-click to reset to 0 dB")
+                            .build(window, cx)
+                    })
+                    // Seen before the slider gets the click, so a double-click never drags.
+                    .capture_any_mouse_down(cx.listener(
+                        move |this, e: &MouseDownEvent, window, cx| {
+                            if e.button == MouseButton::Left && e.click_count == 2 {
+                                this.set_gain(i, 0.0, window, cx);
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
+                    .child(Slider::new(&stem.slider)),
+            )
+            .child(
+                div()
+                    .w(px(58.0))
+                    .child(Input::new(&stem.gain_input).small()),
+            )
+            .child(div().text_xs().text_color(muted_fg).child("dB"))
+    }
+
     #[profiling::function]
     fn render_track(
         &self,
@@ -5666,48 +5748,7 @@ impl DawView {
                 .child(word)
         });
 
-        let mix_group = ButtonGroup::new(("mix", i))
-            .xsmall()
-            .multiple(true)
-            .child({
-                let b = Button::new("mute")
-                    .label("M")
-                    .tooltip(tip(
-                        if is_original && has_stems {
-                            "Mute (the original is muted when a song is separated, so that \
-                             it does not sound on top of its stems)"
-                        } else {
-                            "Mute"
-                        },
-                        ActionId::MuteStem(i as u8),
-                        cx,
-                    ))
-                    .selected(stem.muted);
-                if stem.muted {
-                    filled(b.warning(), true, cx)
-                } else {
-                    b
-                }
-            })
-            .child({
-                let b = Button::new("solo")
-                    .label("S")
-                    .tooltip(tip("Solo", ActionId::SoloStem(i as u8), cx))
-                    .selected(stem.soloed);
-                if stem.soloed {
-                    filled(b.primary(), false, cx)
-                } else {
-                    b
-                }
-            })
-            .on_click(cx.listener(move |this, on: &Vec<usize>, _, cx| {
-                if let Some(s) = this.stems.get_mut(i) {
-                    s.muted = on.contains(&0);
-                    s.soloed = on.contains(&1);
-                }
-                this.apply_mix(Some(i));
-                cx.notify();
-            }));
+        let mix_group = self.mix_buttons(i, cx);
 
         // What the lane shows: the notes or not, over the waveform or the spectrum.
         let notes_button = {
@@ -5879,38 +5920,7 @@ impl DawView {
                     .children(lyrics_button)
                     .child(mix_group),
             )
-            .child(
-                div()
-                    .h_flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id(("gain-slider", i))
-                            .flex_1()
-                            .tooltip(|window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new(
-                                    "Double-click to reset to 0 dB",
-                                )
-                                .build(window, cx)
-                            })
-                            // Seen before the slider gets the click, so a double-click never drags.
-                            .capture_any_mouse_down(cx.listener(
-                                move |this, e: &MouseDownEvent, window, cx| {
-                                    if e.button == MouseButton::Left && e.click_count == 2 {
-                                        this.set_gain(i, 0.0, window, cx);
-                                        cx.stop_propagation();
-                                    }
-                                },
-                            ))
-                            .child(Slider::new(&stem.slider)),
-                    )
-                    .child(
-                        div()
-                            .w(px(58.0))
-                            .child(Input::new(&stem.gain_input).small()),
-                    )
-                    .child(div().text_xs().text_color(muted_fg).child("dB")),
-            )
+            .child(self.gain_row(i, cx))
             .child(if is_original {
                 // No notes, lyrics or checks here: those are made from the stems.
                 div()

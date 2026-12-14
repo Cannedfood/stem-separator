@@ -466,14 +466,20 @@ impl DawView {
         paint: &LanePaint,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let Some(i) = self.drum_edit.as_ref().map(|e| e.stem) else {
+            return div().into_any_element();
+        };
+        if i >= self.stems.len() {
+            return div().into_any_element();
+        }
+        // The track's own controls stay at hand while its hits are drawn.
+        let (mix, gain) = (self.mix_buttons(i, cx), self.gain_row(i, cx));
         let Some(edit) = &self.drum_edit else {
             return div().into_any_element();
         };
         let theme = cx.theme();
         let (border, muted_fg, bg) = (theme.border, theme.muted_foreground, theme.background);
-        let Some(stem) = self.stems.get(edit.stem) else {
-            return div().into_any_element();
-        };
+        let stem = &self.stems[i];
         let color = stem.color;
         let kit = stem.kit.clone();
         let hits = stem.notes.clone();
@@ -544,9 +550,34 @@ impl DawView {
             .h(px(SPECTRUM_H))
             .flex_none()
             .child(
-                self.header_cell("Spectrum", SPECTRUM_H, cx)
-                    .items_start()
-                    .pt_2(),
+                div()
+                    .w(px(HEADER_W))
+                    .h_full()
+                    .flex_shrink_0()
+                    .v_flex()
+                    .justify_center()
+                    .gap_1p5()
+                    .px_3()
+                    .border_r_1()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        div()
+                            .h_flex()
+                            .gap_2()
+                            .child(div().size(px(10.0)).rounded_full().bg(stem.color))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .child(capitalize(&stem.name)),
+                            )
+                            .child(mix),
+                    )
+                    .child(gain)
+                    .child(div().text_xs().text_color(muted_fg).child("Spectrum")),
             )
             .child(
                 div()
