@@ -427,6 +427,11 @@ impl DawView {
             self.tempo.snap(t, pps, MIN_GRID_PX)
         };
         let t = t.clamp(0.0, self.duration_s.max(0.0));
+        // A right click only moves the playhead; a left click draws and leaves it be.
+        if event.button == MouseButton::Right {
+            self.backend.transport.seek(t);
+            return cx.notify();
+        }
         let at_x = self.time_at(x);
         // A hit is under the click if it is under the pointer, or where the click would put
         // one (it snaps to the grid): a second click in the same place takes away what the
@@ -453,7 +458,7 @@ impl DawView {
             Some(at) => self.edit_drums(|_, hits| {
                 hits.remove(at);
             }),
-            None if event.button == MouseButton::Left => self.edit_drums(|_, hits| {
+            None => self.edit_drums(|_, hits| {
                 hits.push(StemNote {
                     start_s: t,
                     end_s: t + HIT_S,
@@ -461,12 +466,6 @@ impl DawView {
                     velocity: DRAWN_VELOCITY,
                 });
             }),
-            None => {}
-        }
-        // Any click moves the playhead there, so that Space plays from it; not while the song
-        // plays, where it would jump with every hit.
-        if !self.backend.transport.is_playing() {
-            self.backend.transport.seek(t);
         }
         cx.notify();
     }
@@ -512,7 +511,7 @@ impl DawView {
                     .text_xs()
                     .text_color(muted_fg)
                     .child(
-                        "Click a row to add a hit on the grid (with Shift: off the grid) and move the playhead there; click a hit, or right-click it, to take it away; click the spectrum to move the playhead.",
+                        "Click a row to add a hit on the grid (with Shift: off the grid), click a hit to take it away; right-click anywhere to move the playhead there.",
                     ),
             )
             .child(
@@ -599,12 +598,19 @@ impl DawView {
                     .overflow_hidden()
                     .border_b_1()
                     .border_color(border)
-                    // As over a track: a click moves the playhead, a drag selects.
+                    // As over the hits: a right click moves the playhead.
                     .on_mouse_down(
-                        MouseButton::Left,
+                        MouseButton::Right,
                         cx.listener(|this, e: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
-                            this.begin_range_drag(e, false, window, cx)
+                            this.focus.focus(window, cx);
+                            let t = this.snapped(
+                                this.time_at(this.lane_x(e.position)),
+                                &e.modifiers,
+                                None,
+                            );
+                            this.backend.transport.seek(t);
+                            cx.notify();
                         }),
                     )
                     .child(
