@@ -217,13 +217,29 @@ or by operating the app in the headless session.
   0.2 (1 is a typical drawn hit, -1 a typical other onset) is drawn as an outline on the
   piece's row, fainter the lower its score. An accepted guess is a hit at the onset, not
   on the grid, so it sits some milliseconds from the hits drawn by hand around it.
-  Measured on one song only (Black Magic Woman, bongos, 85 hits drawn over 25 seconds of
-  a repeating pattern): from the hits before 0:30, all 19 of 0:30 to 0:36 were found, with
-  4 guesses too many; from those before 0:15, 59 of 66 with 9 too many. In the six bars
-  after the drawn ones, all 12 high bongo hits of the pattern and 4 of the 6 low ones.
+  Two rules are added to the weights: an onset that scores above 2 is no guess (it is
+  something louder in the piece's bands, as a crash is to an open hi-hat), and where a hit
+  of another piece is drawn that the piece never sounded together with among its own drawn
+  hits, there is no guess for it. Subtracting the sound of the known pieces from an onset
+  before scoring it (templates per piece, fitted without negative parts) was tried and
+  left out: it took away as many right guesses as wrong ones.
+  Measured on two songs with `cargo run -p stem-cli --example drum_guesses` (hits drawn
+  before a time given, those after it to be guessed; "known" means the other pieces' hits
+  were given there too):
+
+  | Song, hits given | To find | Found | Wrong, before the rules | Wrong | Wrong, others known |
+  |---|---|---|---|---|---|
+  | Black Magic Woman (two bongos), before 0:15 | 66 | 62 | 8 | 8 | 8 |
+  | Black Magic Woman, before 0:30 | 19 | 19 | 3 | 3 | 3 |
+  | Jesus of Suburbia (full kit), before 0:14 | 73 | 64 | 23 | 16 | 8 (63 found) |
+  | Jesus of Suburbia, before 0:20 | 55 | 48 | 13 | 13 | 6 (47 found) |
+
+  Kick and snare are found almost without a wrong guess; open hi-hat, crash and toms
+  carry the wrong ones, and which cymbal is which was not certain in what was drawn.
   Known to be weak: a stretch counts as drawn completely between a piece's first and last
   hit, so a piece left out in the middle teaches the wrong thing; the guesses are only as
-  good as the separation of the drums; and nothing was tried on a full kit.
+  good as the separation of the drums; with hits given for less than about ten seconds
+  of a full kit, there are more wrong guesses than right ones for the cymbals.
 - The spectrum is made anew each time a song is opened (a second or two per track, in the
   background) and kept in memory, about 20 MB per track for a four-minute song.
 - The spectrum's window is 23 ms for the drums (hits stay sharp in time) and 93 ms for the
@@ -308,7 +324,9 @@ Roughly by value; the first group is what the app feels incomplete without.
         a row or a selection, and shown before it is done.
       * Hits that sound together (a kick under a crash): a piece's weights are fitted on
         whatever sounded with it in the drawn examples, so a combination that was never
-        drawn may be missed or taken for the wrong piece.
+        drawn may be missed or taken for the wrong piece. Taking the known pieces' sound
+        away first did not help as tried (see Known limits); two guesses for one onset are
+        not weighed against each other either (tried: no difference).
       * Velocity: a guess has none. The loudness of its onset in the piece's bands,
         against that of the drawn hits, would give one.
       * Whether examples from other songs with the same kit (a band's album) help or

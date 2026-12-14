@@ -7,6 +7,12 @@
 //! with others count for little). An onset anywhere in the song whose bands, weighted so,
 //! come out on the piece's side is a guess.
 //!
+//! Two things the weights cannot say are added. An onset that has far more of what a piece
+//! has than any drawn hit of it is something louder in the same bands, and no guess. And
+//! where a hit of another piece is drawn that the piece never sounded together with among
+//! its own drawn hits (two cymbals played with one hand, a tom and the snare), the sound is
+//! taken to be that other piece's.
+//!
 //! Nothing here knows what a snare sounds like: a piece is whatever the drawn hits on its row
 //! have in common. A piece with too few drawn hits gets no guesses.
 //!
@@ -38,6 +44,14 @@ const RIDGE: f64 = 10.0;
 /// The score from which an onset is a guess: 1 is a typical drawn hit of the piece, -1 a
 /// typical other onset.
 const MIN_SCORE: f64 = 0.2;
+/// The score above which an onset is no guess either: it has far more of what the piece has
+/// than any drawn hit of it, and so is something louder in the same bands (a crash, to an
+/// open hi-hat). In the songs measured, no drawn hit scored above 1.6.
+const MAX_SCORE: f64 = 2.0;
+/// Two pieces are taken never to sound together when, of at least [`MIN_EXAMPLES`] onsets
+/// of the one among the drawn hits of the other, less than this share had both (counting
+/// one more with and one more without than there were, so that few onsets say little).
+const TOGETHER_SHARE: f64 = 0.15;
 /// Guesses of one piece closer together than this are one hit, the surest of them.
 const APART_S: f64 = 0.07;
 
@@ -162,31 +176,63 @@ pub fn guess_hits(onsets: &Onsets, drawn: &[(f64, u8)]) -> Vec<Guess> {
     let mut pieces: Vec<u8> = drawn.iter().map(|d| d.1).collect();
     pieces.sort_unstable();
     pieces.dedup();
-    let mut guesses: Vec<Guess> = pieces
-        .into_iter()
-        .flat_map(|pitch| {
-            let mut times: Vec<f64> = drawn.iter().filter(|d| d.1 == pitch).map(|d| d.0).collect();
+    // The drawn hits of each piece, in order of time.
+    let times: Vec<Vec<f64>> = pieces
+        .iter()
+        .map(|pitch| {
+            let mut times: Vec<f64> = drawn
+                .iter()
+                .filter(|d| d.1 == *pitch)
+                .map(|d| d.0)
+                .collect();
             times.sort_by(f64::total_cmp);
-            guess_piece(onsets, pitch, &times)
+            times
+        })
+        .collect();
+    let mut guesses: Vec<Guess> = (0..pieces.len())
+        .flat_map(|i| {
+            let others: Vec<&[f64]> = (0..pieces.len())
+                .filter(|j| *j != i)
+                .map(|j| times[j].as_slice())
+                .collect();
+            guess_piece(onsets, pieces[i], &times[i], &others)
         })
         .collect();
     guesses.sort_by(|a, b| a.time_s.total_cmp(&b.time_s).then(a.pitch.cmp(&b.pitch)));
     guesses
 }
 
-/// The guesses for one piece, whose drawn hits are at `times` (in order).
-fn guess_piece(onsets: &Onsets, pitch: u8, times: &[f64]) -> Vec<Guess> {
+/// Whether one of `times` (in order) is within [`NEAR_S`] of `t`.
+fn near_one(times: &[f64], t: f64) -> bool {
+    let at = times.partition_point(|d| *d < t);
+    [at.checked_sub(1), Some(at)]
+        .into_iter()
+        .flatten()
+        .filter_map(|i| times.get(i))
+        .any(|d| (d - t).abs() <= NEAR_S)
+}
+
+/// Whether a piece and another are taken never to sound together: `is` and `is_not` are the
+/// onsets among the piece's drawn hits that are it and that are not, `other` the drawn hits
+/// of the other piece.
+fn never_together(onsets: &Onsets, is: &[usize], is_not: &[usize], other: &[f64]) -> bool {
+    let with = |of: &[usize]| {
+        of.iter()
+            .filter(|i| near_one(other, onsets.times[**i]))
+            .count()
+    };
+    let (both, only_other) = (with(is), with(is_not));
+    let all = both + only_other;
+    all >= MIN_EXAMPLES && ((both + 1) as f64) < TOGETHER_SHARE * (all + 2) as f64
+}
+
+/// The guesses for one piece, whose drawn hits are at `times` (in order); `others` are the
+/// drawn hits of each other piece.
+fn guess_piece(onsets: &Onsets, pitch: u8, times: &[f64], others: &[&[f64]]) -> Vec<Guess> {
     let (Some(first), Some(last)) = (times.first(), times.last()) else {
         return Vec::new();
     };
-    let drawn_near = |t: f64| {
-        let at = times.partition_point(|d| *d < t);
-        [at.checked_sub(1), Some(at)]
-            .into_iter()
-            .flatten()
-            .filter_map(|i| times.get(i))
-            .any(|d| (d - t).abs() <= NEAR_S)
-    };
+    let drawn_near = |t: f64| near_one(times, t);
     let mut is: Vec<usize> = times.iter().filter_map(|t| onsets.near(*t)).collect();
     is.sort_unstable();
     is.dedup();
@@ -207,11 +253,21 @@ fn guess_piece(onsets: &Onsets, pitch: u8, times: &[f64]) -> Vec<Guess> {
     let Some(score) = weights(onsets, &is, &is_not) else {
         return Vec::new();
     };
+    // Where a piece is drawn that this one never sounded together with, among its own drawn
+    // hits, whatever sounds there is taken to be that piece's (one hand, one cymbal).
+    let apart: Vec<&[f64]> = others
+        .iter()
+        .copied()
+        .filter(|other| never_together(onsets, &is, &is_not, other))
+        .collect();
     let mut found: Vec<Guess> = (0..onsets.len())
-        .filter(|i| !drawn_near(onsets.times[*i]))
+        .filter(|i| {
+            let t = onsets.times[*i];
+            !drawn_near(t) && !apart.iter().any(|other| near_one(other, t))
+        })
         .filter_map(|i| {
             let s = score(onsets.feature(i));
-            (s > MIN_SCORE).then(|| Guess {
+            (s > MIN_SCORE && s <= MAX_SCORE).then(|| Guess {
                 time_s: onsets.times[i],
                 pitch,
                 confidence: ((s - MIN_SCORE) / (1.0 - MIN_SCORE)).clamp(0.0, 1.0) as f32,
@@ -391,6 +447,30 @@ mod tests {
             }
             assert_eq!(guessed.len(), rest.len(), "{pitch}: {guessed:?}");
         }
+    }
+
+    /// Onsets a quarter of a second apart, all sounding the same.
+    fn even_onsets(count: usize) -> Onsets {
+        Onsets {
+            times: (0..count).map(|k| k as f64 * 0.25).collect(),
+            strengths: vec![1.0; count],
+            features: vec![1.0; count],
+            dims: 1,
+        }
+    }
+
+    #[test]
+    fn pieces_that_alternate_are_never_together_and_those_that_coincide_are() {
+        let onsets = even_onsets(40);
+        // The piece is on the even onsets up to the 20th.
+        let is: Vec<usize> = (0..20).step_by(2).collect();
+        let is_not: Vec<usize> = (1..20).step_by(2).collect();
+        let odd: Vec<f64> = (1..40).step_by(2).map(|k| k as f64 * 0.25).collect();
+        let every_fourth: Vec<f64> = (0..40).step_by(4).map(|k| k as f64 * 0.25).collect();
+        assert!(never_together(&onsets, &is, &is_not, &odd));
+        assert!(!never_together(&onsets, &is, &is_not, &every_fourth));
+        // Too few onsets of the other piece say nothing.
+        assert!(!never_together(&onsets, &is, &is_not, &odd[..3]));
     }
 
     #[test]
