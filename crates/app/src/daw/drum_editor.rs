@@ -561,7 +561,7 @@ impl DawView {
                             |_, _, _| {},
                             move |bounds, _, window, _| {
                                 if let SpectrumState::Ready(s) = &spectrum {
-                                    s.paint(&p, bounds, window);
+                                    s.paint(&p, bounds, None, window);
                                 }
                                 p.paint(bounds, window, false, true);
                             },

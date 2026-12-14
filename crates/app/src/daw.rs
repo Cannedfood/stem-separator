@@ -454,31 +454,30 @@ impl StemNote {
     }
 }
 
-/// What a track shows in its lane.
+/// What a track shows in its lane: its notes (the hits, for the drums) or not, over its
+/// waveform or its spectrum.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TrackView {
-    Wave,
-    /// The notes, or the hits of the drums.
-    Notes,
-    /// Which frequencies sound when (`spectrum`).
-    Spectrum,
+struct TrackView {
+    notes: bool,
+    /// Which frequencies sound when (`spectrum`), in place of the waveform.
+    spectrum: bool,
 }
 
 impl TrackView {
     /// As the song files have it.
     fn key(self) -> &'static str {
-        match self {
-            Self::Wave => "wave",
-            Self::Notes => "notes",
-            Self::Spectrum => "spectrum",
+        match (self.notes, self.spectrum) {
+            (false, false) => "wave",
+            (true, false) => "notes",
+            (false, true) => "spectrum",
+            (true, true) => "notes+spectrum",
         }
     }
 
     fn from_key(key: &str) -> Self {
-        match key {
-            "notes" => Self::Notes,
-            "spectrum" => Self::Spectrum,
-            _ => Self::Wave,
+        Self {
+            notes: key.starts_with("notes"),
+            spectrum: key.ends_with("spectrum"),
         }
     }
 }
@@ -1304,7 +1303,8 @@ impl DawView {
         let generation = self.load_generation;
         let task = cx.background_spawn({
             let path = path.clone();
-            async move { spectrum::compute(&path) }
+            let drums = stem.is_drums();
+            async move { spectrum::compute(&path, drums) }
         });
         cx.spawn(async move |this, cx| {
             let made = task.await;
@@ -1559,15 +1559,9 @@ impl DawView {
         let with_notes: Vec<usize> = (0..self.stems.len())
             .filter(|i| self.stems[*i].has_notes())
             .collect();
-        let all = with_notes
-            .iter()
-            .all(|i| self.stems[*i].view == TrackView::Notes);
+        let all = with_notes.iter().all(|i| self.stems[*i].view.notes);
         for i in with_notes {
-            self.stems[i].view = if all {
-                TrackView::Wave
-            } else {
-                TrackView::Notes
-            };
+            self.stems[i].view.notes = !all;
             self.save_stem_view(i);
         }
         cx.notify();
@@ -5621,12 +5615,9 @@ impl DawView {
         let is_drums = stem.is_drums();
         let is_vocals = stem.name == "vocals";
         let has_notes = stem.has_notes();
-        let view = match stem.view {
-            TrackView::Notes if !has_notes => TrackView::Wave,
-            view => view,
-        };
-        let view_notes = view == TrackView::Notes;
-        let spectrum = (view == TrackView::Spectrum).then(|| stem.spectrum.clone());
+        let view = stem.view;
+        let view_notes = view.notes && has_notes;
+        let spectrum = view.spectrum.then(|| stem.spectrum.clone());
         let has_lyrics = !self.lyrics.is_empty();
 
         // What the checks found, named in a word; the full text is in the tooltip.
@@ -5700,45 +5691,90 @@ impl DawView {
                 cx.notify();
             }));
 
-        // What the lane shows, one of these at a time.
-        let views = [TrackView::Notes, TrackView::Wave, TrackView::Spectrum];
+        // What the lane shows: the notes or not, over the waveform or the spectrum.
+        let notes_button = {
+            let (label, tooltip) = if is_drums {
+                (
+                    "Hits",
+                    "Show the drum hits, a row per piece of the kit (N switches all tracks)",
+                )
+            } else if has_notes {
+                (
+                    "Notes",
+                    "Show the detected notes, over the waveform or the spectrum (N switches \
+                     all tracks)",
+                )
+            } else {
+                (
+                    "Notes",
+                    "No notes detected yet: analyse the song in Analysis",
+                )
+            };
+            let b = Button::new(("notes", i));
+            let b = if view_notes {
+                filled(b.primary(), true, cx)
+            } else {
+                b
+            };
+            b.xsmall()
+                .label(label)
+                .tooltip(tooltip)
+                .disabled(!has_notes)
+                .selected(view_notes)
+                .toggled(view_notes)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let view = this.stems.get(i).map(|s| s.view);
+                    if let Some(view) = view {
+                        this.set_stem_view(
+                            i,
+                            TrackView {
+                                notes: !view.notes,
+                                ..view
+                            },
+                            cx,
+                        );
+                    }
+                }))
+        };
+        let backdrops = [
+            ("Wave", "Show the waveform", false),
+            (
+                "Spectrum",
+                "Show which frequencies sound when: low at the bottom, high at the top, a \
+                 semitone as high as a row of notes; loud is bright",
+                true,
+            ),
+        ];
         let view_group = ButtonGroup::new(("view", i))
             .xsmall()
-            .children(views.iter().enumerate().map(|(k, v)| {
-                let (label, tooltip) = match v {
-                    TrackView::Notes if is_drums => (
-                        "Hits",
-                        "Show the drum hits, a row per piece of the kit (N switches all tracks)",
-                    ),
-                    TrackView::Notes if has_notes => {
-                        ("Notes", "Show the detected notes (N switches all tracks)")
-                    }
-                    TrackView::Notes => (
-                        "Notes",
-                        "No notes detected yet: analyse the song in Analysis",
-                    ),
-                    TrackView::Wave => ("Wave", "Show the waveform"),
-                    TrackView::Spectrum => (
-                        "Spectrum",
-                        "Show which frequencies sound when: low at the bottom, high at the \
-                         top, loud is bright",
-                    ),
-                };
-                let on = *v == view;
-                let b = Button::new(v.key())
-                    .label(label)
-                    .tooltip(tooltip)
-                    .disabled(*v == TrackView::Notes && !has_notes)
-                    .selected(on);
-                if on {
-                    filled(b.primary(), k == 0, cx)
-                } else {
-                    b
-                }
-            }))
+            .children(
+                backdrops
+                    .iter()
+                    .enumerate()
+                    .map(|(k, (label, tooltip, on_spectrum))| {
+                        let on = *on_spectrum == view.spectrum;
+                        let b = Button::new(*label)
+                            .label(*label)
+                            .tooltip(*tooltip)
+                            .selected(on);
+                        if on {
+                            filled(b.primary(), k == 0, cx)
+                        } else {
+                            b
+                        }
+                    }),
+            )
             .on_click(cx.listener(move |this, clicked: &Vec<usize>, _, cx| {
-                if let Some(v) = clicked.first().and_then(|k| views.get(*k)) {
-                    this.set_stem_view(i, *v, cx);
+                let view = this.stems.get(i).map(|s| s.view);
+                if let (Some(view), Some(k)) = (view, clicked.first()) {
+                    this.set_stem_view(
+                        i,
+                        TrackView {
+                            spectrum: *k == 1,
+                            ..view
+                        },
+                        cx,
+                    );
                 }
             }));
         let edit_button = is_drums.then(|| {
@@ -5873,7 +5909,8 @@ impl DawView {
             } else {
                 div()
                     .h_flex()
-                    .gap_2()
+                    .gap_1()
+                    .child(notes_button)
                     .child(view_group)
                     .child(div().flex_1())
                     .children(fold_button)
@@ -5990,7 +6027,10 @@ impl DawView {
                         // The spectrum fills the lane, the grid over it; otherwise the grid
                         // is below the waveform.
                         if let Some(SpectrumState::Ready(spectrum)) = &spectrum {
-                            spectrum.paint(&p, bounds, window);
+                            // Over notes, the same pitch at the same height.
+                            let pitches = (view_notes && !is_drums)
+                                .then_some((high as f32 + 0.5, low as f32 - 0.5));
+                            spectrum.paint(&p, bounds, pitches, window);
                         }
                         p.paint(bounds, window, false, true);
                         // a strip along the top wherever the stem plays
@@ -6859,7 +6899,7 @@ impl Render for DawView {
         self.sync_click_track();
         self.sync_inputs(window, cx);
         for i in 0..self.stems.len() {
-            if self.stems[i].view == TrackView::Spectrum {
+            if self.stems[i].view.spectrum {
                 self.ensure_spectrum(i, cx);
             }
         }

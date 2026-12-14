@@ -81,20 +81,22 @@ pub fn spectrogram(x: &[f32], sample_rate: u32, nfft: usize, hop: usize) -> Spec
     }
 }
 
-/// A spectrogram on the mel scale, in decibels, laid out `[frame][band]` with the lowest
-/// band first. Frame `t` is centred on `t * hop_s`.
+/// A spectrogram on a pitch axis, in decibels, laid out `[frame][band]` with the lowest band
+/// first: band `j` is centred on MIDI pitch `low + j / per_semitone`. Frame `t` is centred on
+/// `t * hop_s`.
 ///
-/// The mel scale spaces the bands as the ear tells pitches apart: about evenly below 1 kHz,
-/// and ever wider above, so that a kick, a snare and a cymbal each get a fair share of the
-/// picture instead of the cymbals taking up most of it, as on a linear frequency axis.
-pub struct MelSpectrogram {
+/// Every semitone gets the same share of the picture, as on a piano roll, so that notes can
+/// be laid over it: an octave of bass takes as much room as an octave of cymbals.
+pub struct PitchSpectrogram {
+    pub low: f64,
+    pub per_semitone: usize,
     pub bands: usize,
     pub frames: usize,
     pub hop_s: f64,
     pub db: Vec<f32>,
 }
 
-impl MelSpectrogram {
+impl PitchSpectrogram {
     pub fn frame(&self, t: usize) -> &[f32] {
         &self.db[t * self.bands..(t + 1) * self.bands]
     }
@@ -105,42 +107,37 @@ impl MelSpectrogram {
     }
 }
 
-fn hz_to_mel(hz: f64) -> f64 {
-    2595.0 * (1.0 + hz / 700.0).log10()
-}
-
-fn mel_to_hz(mel: f64) -> f64 {
-    700.0 * (10f64.powf(mel / 2595.0) - 1.0)
-}
-
-/// The mel spectrogram of `x`: `bands` triangular bands from `min_hz` to `max_hz` (at most
-/// half the sample rate), a frame every `hop_s` seconds over a window of about 23 ms, short
-/// enough to keep drum hits apart.
+/// The spectrogram of `x` on a pitch axis (see [`PitchSpectrogram`]) from MIDI pitch `low` to
+/// `high`, `per_semitone` bands to a semitone, a frame every `hop_s` seconds over a window
+/// of about `window_s` seconds. A short window keeps drum hits apart in time; a long one
+/// tells low notes apart in pitch: no window does both.
 #[profiling::function]
-pub fn mel_spectrogram(
+pub fn pitch_spectrogram(
     x: &[f32],
     sample_rate: u32,
     hop_s: f64,
-    bands: usize,
-    min_hz: f64,
-    max_hz: f64,
-) -> MelSpectrogram {
-    let nfft = ((sample_rate as f64 * 0.023) as usize)
+    window_s: f64,
+    (low, high): (f64, f64),
+    per_semitone: usize,
+) -> PitchSpectrogram {
+    let nfft = ((sample_rate as f64 * window_s) as usize)
         .next_power_of_two()
         .max(256);
     let hop = ((sample_rate as f64 * hop_s).round() as usize).max(1);
     let spec = spectrogram(x, sample_rate, nfft, hop);
-    let max_hz = max_hz.min(sample_rate as f64 / 2.0);
-    let (lo, hi) = (hz_to_mel(min_hz), hz_to_mel(max_hz));
-    // Band b spans edges b to b + 2 and peaks at edge b + 1.
-    let edges: Vec<f64> = (0..bands + 2)
-        .map(|i| mel_to_hz(lo + (hi - lo) * i as f64 / (bands + 1) as f64) / spec.bin_hz)
-        .collect();
-    // Bins and weights of each band. A band narrower than a bin (the lowest ones) takes the
-    // two bins around its centre instead, so that it is not left empty.
+    let step = 1.0 / per_semitone as f64;
+    let nyquist = midi(sample_rate as f64 / 2.0);
+    let bands = (((high.min(nyquist) - low) / step).floor() as usize + 1).max(1);
+    // In bins: band j spans the centres of its neighbours and peaks at its own.
+    let bin = |pitch: f64| 440.0 * 2f64.powf((pitch - 69.0) / 12.0) / spec.bin_hz;
     let filters: Vec<Vec<(usize, f32)>> = (0..bands)
-        .map(|b| {
-            let (left, centre, right) = (edges[b], edges[b + 1], edges[b + 2]);
+        .map(|j| {
+            let centre_pitch = low + j as f64 * step;
+            let (left, centre, right) = (
+                bin(centre_pitch - step),
+                bin(centre_pitch),
+                bin(centre_pitch + step),
+            );
             let mut weights: Vec<(usize, f32)> = (left.ceil() as usize..=right.floor() as usize)
                 .filter(|k| *k < spec.bins)
                 .filter_map(|k| {
@@ -153,6 +150,8 @@ pub fn mel_spectrogram(
                     (w > 0.0).then_some((k, w as f32))
                 })
                 .collect();
+            // A band narrower than a bin (the low ones) takes the two bins around its
+            // centre instead, so that it is not left empty.
             if weights.is_empty() {
                 let k = (centre.floor() as usize).min(spec.bins - 2);
                 let frac = (centre - k as f64).clamp(0.0, 1.0) as f32;
@@ -171,7 +170,9 @@ pub fn mel_spectrogram(
             db.push(power_to_db(sum / total.max(1e-9)));
         }
     }
-    MelSpectrogram {
+    PitchSpectrogram {
+        low,
+        per_semitone,
         bands,
         frames: spec.frames,
         hop_s: spec.hop_s,
@@ -321,22 +322,19 @@ mod tests {
 
     #[test]
     fn a_tone_lights_up_the_band_of_its_pitch() {
-        // A4 and A6: the higher tone sits in a higher band, and each band near a tone is
-        // louder than the bands far from both.
-        let x = testing::tones(&[69.0], 1.0, 44100, 0.0);
-        let mel = mel_spectrogram(&x, 44100, 0.01, 64, 30.0, 16000.0);
-        let loudest = |frame: &[f32]| {
-            (0..frame.len())
+        // A2, A4 and A6, each loudest in the band of its pitch, the low one included.
+        for (pitch, window_s) in [(45.0, 0.093), (69.0, 0.023), (93.0, 0.023)] {
+            let x = testing::tones(&[pitch], 1.0, 44100, 0.0);
+            let spec = pitch_spectrogram(&x, 44100, 0.01, window_s, (24.0, 132.0), 2);
+            let frame = spec.frame(spec.frames / 2);
+            let loudest = (0..frame.len())
                 .max_by(|a, b| frame[*a].total_cmp(&frame[*b]))
-                .unwrap()
-        };
-        let a4 = loudest(mel.frame(mel.frames / 2));
-        let x = testing::tones(&[93.0], 1.0, 44100, 0.0);
-        let a6 = loudest(mel_spectrogram(&x, 44100, 0.01, 64, 30.0, 16000.0).frame(50));
-        assert!(a6 > a4 + 10, "A4 in band {a4}, A6 in band {a6}");
-        assert!((mel.frames as f64 * mel.hop_s - 1.0).abs() < 0.02);
-        // Every band has a value, the lowest ones included.
-        assert!(mel.db.iter().all(|v| v.is_finite()));
+                .unwrap();
+            let got = spec.low + loudest as f64 / spec.per_semitone as f64;
+            assert!((got - pitch).abs() <= 0.5, "{pitch} came out as {got}");
+            assert!((spec.frames as f64 * spec.hop_s - 1.0).abs() < 0.02);
+            assert!(spec.db.iter().all(|v| v.is_finite()));
+        }
     }
 
     #[test]

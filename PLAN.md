@@ -26,7 +26,7 @@ be wrong, what is not built, and which decisions could have gone another way.
 | Reading the chords against the key: Roman numerals, progressions known by name, cadences, chords from outside the key, key changes described, the scale of the sung melody | `crates/core/src/theory.rs`; shown by `render_chords_lane` and the Harmony part of `stems_dialog_body` in `crates/app/src/daw.rs` |
 | Actions and their shortcuts (keys and MIDI), how a keystroke finds its action | `crates/app/src/actions.rs`; MIDI input: `midi.rs`; the search: `search_bar.rs`; the page: `shortcuts_view.rs` |
 | Drum hits drawn by hand: the kit, the note maps (General MIDI, Roland V-Drums) | `crates/core/src/drum_kit.rs`; the editor: `crates/app/src/daw/drum_editor.rs` |
-| The spectrum of a track (mel spectrogram) | `mel_spectrogram` in `crates/analysis/src/spectral.rs`; drawn by `crates/app/src/daw/spectrum.rs` |
+| The spectrum of a track (on a pitch axis, under the notes) | `pitch_spectrogram` in `crates/analysis/src/spectral.rs`; drawn by `crates/app/src/daw/spectrum.rs` |
 | Performance instrumentation, profiling with Tracy | `crates/core/src/profiler.rs` |
 | Running the app for a check, development variables | `.claude/skills/run-headless/SKILL.md` |
 
@@ -209,7 +209,11 @@ or by operating the app in the headless session.
   articulations elsewhere; they were not added because their notes could not be checked
   against their makers' documents.
 - The spectrum is made anew each time a song is opened (a second or two per track, in the
-  background) and kept in memory, about 15 MB per track for a four-minute song.
+  background) and kept in memory, about 20 MB per track for a four-minute song.
+- The spectrum's window is 23 ms for the drums (hits stay sharp in time) and 93 ms for the
+  rest (notes apart in pitch). Even so, below about 100 Hz two neighbouring semitones fall
+  into the same frequency bin, so the lowest bass notes show as a broad band; a constant-Q
+  transform would separate them.
 
 **Speed and pitch**
 
