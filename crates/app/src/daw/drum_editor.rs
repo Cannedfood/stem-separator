@@ -25,6 +25,9 @@ const SPECTRUM_H: f32 = 120.0;
 const MIN_ROW_H: f32 = 18.0;
 /// How close to a hit (in pixels) a click takes that hit away instead of adding one.
 const HIT_PX: f32 = 5.0;
+/// Hits of a row closer together than this (in pixels) look like one; a click does not add
+/// one that close to another. Zoomed out, the grid's bars can be closer than that.
+const APART_PX: f32 = 8.0;
 /// Velocity of a drawn hit.
 const DRAWN_VELOCITY: f32 = 0.8;
 /// Length of a drawn hit: drums have no length, but a MIDI note needs one.
@@ -421,9 +424,8 @@ impl DawView {
             h.pitch == pitch && (((h.start_s - scroll_s) * pps) as f32 - x).abs() <= HIT_PX
         };
         let stem = &self.stems[edit.stem];
-        let remove = event.button == MouseButton::Right || stem.notes.iter().any(near);
-        if remove {
-            // The nearest one, should two be close together.
+        if event.button == MouseButton::Right || stem.notes.iter().any(near) {
+            // Takes the nearest one away, should two be close together.
             let nearest = stem
                 .notes
                 .iter()
@@ -439,14 +441,21 @@ impl DawView {
                     hits.remove(at);
                 });
             }
+            return cx.notify();
+        }
+        let t = self.time_at(x);
+        let t = if event.modifiers.shift {
+            t
         } else {
-            let t = self.time_at(x);
-            let t = if event.modifiers.shift {
-                t
-            } else {
-                self.tempo.snap(t, self.pps, MIN_GRID_PX)
-            };
-            let t = t.clamp(0.0, self.duration_s.max(0.0));
+            self.tempo.snap(t, self.pps, MIN_GRID_PX)
+        };
+        let t = t.clamp(0.0, self.duration_s.max(0.0));
+        // A click beside a hit can snap onto it, or next to it: two hits that look like one.
+        let taken = stem
+            .notes
+            .iter()
+            .any(|h| h.pitch == pitch && (((h.start_s - t) * pps).abs() as f32) < APART_PX);
+        if !taken {
             self.edit_drums(|_, hits| {
                 hits.push(StemNote {
                     start_s: t,
@@ -455,6 +464,11 @@ impl DawView {
                     velocity: DRAWN_VELOCITY,
                 });
             });
+        }
+        // The playhead follows, so that Space plays from the hit just drawn; not while the
+        // song plays, where it would jump with every hit.
+        if !self.backend.transport.is_playing() {
+            self.backend.transport.seek(t);
         }
         cx.notify();
     }
@@ -500,7 +514,7 @@ impl DawView {
                     .text_xs()
                     .text_color(muted_fg)
                     .child(
-                        "Click a row to add a hit on the grid (with Shift: off the grid); click a hit, or right-click it, to take it away.",
+                        "Click a row to add a hit on the grid (with Shift: off the grid) and move the playhead there; click a hit, or right-click it, to take it away; click the spectrum to move the playhead.",
                     ),
             )
             .child(
@@ -587,6 +601,14 @@ impl DawView {
                     .overflow_hidden()
                     .border_b_1()
                     .border_color(border)
+                    // As over a track: a click moves the playhead, a drag selects.
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, e: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.begin_range_drag(e, false, window, cx)
+                        }),
+                    )
                     .child(
                         canvas(
                             |_, _, _| {},
