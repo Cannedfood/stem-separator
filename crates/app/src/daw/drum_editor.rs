@@ -50,7 +50,10 @@ pub(super) struct DrumEdit {
     dragging: Option<(usize, usize)>,
     /// Where the rows are on screen, for telling which one was clicked.
     rows_bounds: Rc<Cell<Bounds<Pixels>>>,
-    _subscriptions: Vec<Subscription>,
+    /// Those of the lists of choices, for as long as the editor is open.
+    _choices: Vec<Subscription>,
+    /// Those of the fields of the rows, made anew with them.
+    _rows: Vec<Subscription>,
 }
 
 impl DawView {
@@ -128,6 +131,12 @@ impl DawView {
                     this.refresh_drum_rows(window, cx);
                 },
             ),
+            cx.on_focus(&map_choice.focus_handle(cx), window, |this, window, cx| {
+                this.leave_choice(window, cx)
+            }),
+            cx.on_focus(&add.focus_handle(cx), window, |this, window, cx| {
+                this.leave_choice(window, cx)
+            }),
         ];
         self.drum_edit = Some(DrumEdit {
             stem: i,
@@ -137,7 +146,8 @@ impl DawView {
             confirm_remove: None,
             dragging: None,
             rows_bounds: Rc::default(),
-            _subscriptions: subscriptions,
+            _choices: subscriptions,
+            _rows: Vec::new(),
         });
         // The spectrum is what the hits are drawn from.
         self.ensure_spectrum(i, cx);
@@ -203,9 +213,7 @@ impl DawView {
         });
         edit.rows = rows;
         edit.confirm_remove = None;
-        // The first two subscriptions are those of the selects, kept.
-        edit._subscriptions.truncate(2);
-        edit._subscriptions.extend(subscriptions);
+        edit._rows = subscriptions;
         cx.notify();
     }
 
@@ -304,6 +312,21 @@ impl DawView {
             }
             _ => self.refresh_drum_rows(window, cx),
         }
+    }
+
+    /// Gives the keys back to the timeline (Space plays) when a list of choices has closed.
+    /// A list hands the keys to its button when it closes, however it was closed, and to its
+    /// search field when it opens: the button keeping them means the list is closed.
+    fn leave_choice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.defer_in(window, |this, window, cx| {
+            let Some(edit) = &this.drum_edit else { return };
+            let on_button = [edit.add.focus_handle(cx), edit.map.focus_handle(cx)]
+                .iter()
+                .any(|f| f.is_focused(window));
+            if on_button {
+                this.focus.focus(window, cx);
+            }
+        });
     }
 
     /// The gap between rows nearest to the pointer, while a row is dragged.
@@ -514,6 +537,10 @@ impl DawView {
         };
         let spectrum_lane = div()
             .h_flex()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.focus.focus(window, cx)),
+            )
             .h(px(SPECTRUM_H))
             .flex_none()
             .child(
@@ -678,15 +705,17 @@ impl DawView {
             .bg(bg)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                cx.listener(|this, e: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
+                    this.focus.focus(window, cx);
                     this.click_drum_rows(e, cx)
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                cx.listener(|this, e: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
+                    this.focus.focus(window, cx);
                     this.click_drum_rows(e, cx)
                 }),
             )
