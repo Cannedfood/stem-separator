@@ -419,54 +419,52 @@ impl DawView {
             return;
         };
         let x = self.lane_x(event.position);
-        let (pps, scroll_s) = (self.pps, self.scroll_s);
-        let near = |h: &StemNote| {
-            h.pitch == pitch && (((h.start_s - scroll_s) * pps) as f32 - x).abs() <= HIT_PX
-        };
-        let stem = &self.stems[edit.stem];
-        if event.button == MouseButton::Right || stem.notes.iter().any(near) {
-            // Takes the nearest one away, should two be close together.
-            let nearest = stem
-                .notes
-                .iter()
-                .enumerate()
-                .filter(|(_, h)| near(h))
-                .min_by(|a, b| {
-                    let d = |h: &StemNote| (((h.start_s - scroll_s) * pps) as f32 - x).abs();
-                    d(a.1).total_cmp(&d(b.1))
-                })
-                .map(|(i, _)| i);
-            if let Some(at) = nearest {
-                self.edit_drums(|_, hits| {
-                    hits.remove(at);
-                });
-            }
-            return cx.notify();
-        }
+        let pps = self.pps;
         let t = self.time_at(x);
         let t = if event.modifiers.shift {
             t
         } else {
-            self.tempo.snap(t, self.pps, MIN_GRID_PX)
+            self.tempo.snap(t, pps, MIN_GRID_PX)
         };
         let t = t.clamp(0.0, self.duration_s.max(0.0));
-        // A click beside a hit can snap onto it, or next to it: two hits that look like one.
-        let taken = stem
+        let at_x = self.time_at(x);
+        // A hit is under the click if it is under the pointer, or where the click would put
+        // one (it snaps to the grid): a second click in the same place takes away what the
+        // first one drew, and two hits that would look like one are never made.
+        let under = |h: &StemNote| {
+            h.pitch == pitch
+                && ((((h.start_s - at_x) * pps).abs() as f32) <= HIT_PX
+                    || (((h.start_s - t) * pps).abs() as f32) < APART_PX)
+        };
+        let stem = &self.stems[edit.stem];
+        // The nearest one, should two be close together.
+        let hit = stem
             .notes
             .iter()
-            .any(|h| h.pitch == pitch && (((h.start_s - t) * pps).abs() as f32) < APART_PX);
-        if !taken {
-            self.edit_drums(|_, hits| {
+            .enumerate()
+            .filter(|(_, h)| under(h))
+            .min_by(|a, b| {
+                (a.1.start_s - at_x)
+                    .abs()
+                    .total_cmp(&(b.1.start_s - at_x).abs())
+            })
+            .map(|(i, _)| i);
+        match hit {
+            Some(at) => self.edit_drums(|_, hits| {
+                hits.remove(at);
+            }),
+            None if event.button == MouseButton::Left => self.edit_drums(|_, hits| {
                 hits.push(StemNote {
                     start_s: t,
                     end_s: t + HIT_S,
                     pitch,
                     velocity: DRAWN_VELOCITY,
                 });
-            });
+            }),
+            None => {}
         }
-        // The playhead follows, so that Space plays from the hit just drawn; not while the
-        // song plays, where it would jump with every hit.
+        // Any click moves the playhead there, so that Space plays from it; not while the song
+        // plays, where it would jump with every hit.
         if !self.backend.transport.is_playing() {
             self.backend.transport.seek(t);
         }
