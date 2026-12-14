@@ -1335,6 +1335,8 @@ impl DawView {
                         Ok(spectrum) => SpectrumState::Ready(Arc::new(spectrum)),
                         Err(e) => SpectrumState::Failed(format!("{e:#}")),
                     };
+                    // The drum editor guesses hits from it.
+                    this.drum_guesses_stale();
                 }
                 cx.notify();
             })
@@ -6960,6 +6962,7 @@ impl Render for DawView {
                 self.ensure_spectrum(i, cx);
             }
         }
+        self.refresh_drum_guesses(cx);
         let playing = self.backend.transport.is_playing();
         if self.fit_pending && self.lane_bounds.get().size.width > px(1.0) {
             self.fit_pending = false;

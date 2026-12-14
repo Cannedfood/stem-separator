@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use gpui_kit::*;
+use stem_analysis::drum_guess::{self, Onsets};
 use stem_analysis::spectral::{mono, pitch_spectrogram};
 use stem_audio::decode;
 
@@ -42,6 +43,8 @@ pub(super) struct Spectrum {
     /// The pitch of the bottom row's centre, and the number of rows.
     low: f64,
     rows: usize,
+    /// Of the drums: their onsets, which the drum editor guesses hits from.
+    pub(super) onsets: Option<Arc<Onsets>>,
 }
 
 /// Reads the audio file at `path` and makes its spectrum. Slow: run it in the background.
@@ -59,6 +62,7 @@ pub(super) fn compute(path: &Path, drums: bool) -> Result<Spectrum> {
     );
     let rows = spec.bands;
     drop(audio);
+    let onsets = drums.then(|| Arc::new(drum_guess::onsets(&spec)));
     let top = spec.max_db();
     let tiles = (0..spec.frames)
         .step_by(TILE)
@@ -83,6 +87,7 @@ pub(super) fn compute(path: &Path, drums: bool) -> Result<Spectrum> {
         hop_s: spec.hop_s,
         low: spec.low,
         rows,
+        onsets,
     })
 }
 

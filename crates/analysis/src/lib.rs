@@ -13,6 +13,7 @@ pub mod basic_pitch;
 pub mod beats;
 pub mod checks;
 pub mod chords;
+pub mod drum_guess;
 pub mod key;
 pub mod loudness;
 pub mod lyrics;

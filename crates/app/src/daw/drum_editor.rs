@@ -15,6 +15,7 @@ use gpui_kit::component::searchable_list::{
     SearchableListDelegate, SearchableListItem, SearchableVec,
 };
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
+use stem_analysis::drum_guess::{self, Guess};
 use stem_core::drum_kit::{self, KitPiece, NoteMap};
 
 use super::*;
@@ -64,6 +65,13 @@ pub(super) struct DrumEdit {
     dragging: Option<(usize, usize)>,
     /// A left drag along a row, drawing or taking away hits wherever it passes.
     painting: Option<Paint>,
+    /// The hits the drawn ones suggest (`stem_analysis::drum_guess`), shown faintly.
+    guesses: Rc<Vec<Guess>>,
+    /// The drawn hits or the spectrum changed since the guesses were made.
+    guesses_stale: bool,
+    /// Counts the times guessing was started: one that ends after a later one began is
+    /// dropped.
+    guess_run: u64,
     /// Where the rows are on screen, for telling which one was clicked.
     rows_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Those of the lists of choices, for as long as the editor is open.
@@ -162,6 +170,9 @@ impl DawView {
             confirm_remove: None,
             dragging: None,
             painting: None,
+            guesses: Rc::default(),
+            guesses_stale: true,
+            guess_run: 0,
             rows_bounds: Rc::default(),
             _choices: subscriptions,
             _rows: Vec::new(),
@@ -268,6 +279,56 @@ impl DawView {
         hits.sort_by(|a, b| a.start_s.total_cmp(&b.start_s).then(a.pitch.cmp(&b.pitch)));
         stem.kit = Rc::new(kit);
         stem.notes = Rc::new(hits);
+        self.drum_guesses_stale();
+    }
+
+    /// The guesses are to be made anew: the drawn hits changed, or the spectrum arrived.
+    pub(super) fn drum_guesses_stale(&mut self) {
+        if let Some(edit) = &mut self.drum_edit {
+            edit.guesses_stale = true;
+        }
+    }
+
+    /// Guesses the hits not drawn yet from those that are, in the background, when they are
+    /// stale and no drag is drawing more. Called before the editor is drawn.
+    #[profiling::function]
+    pub(super) fn refresh_drum_guesses(&mut self, cx: &mut Context<Self>) {
+        let Some(edit) = &mut self.drum_edit else {
+            return;
+        };
+        if !edit.guesses_stale || edit.painting.is_some() {
+            return;
+        }
+        let Some(stem) = self.stems.get(edit.stem) else {
+            return;
+        };
+        // Without the spectrum there is nothing to guess from yet; it says when it is there.
+        let SpectrumState::Ready(spectrum) = &stem.spectrum else {
+            return;
+        };
+        let Some(onsets) = spectrum.onsets.clone() else {
+            return;
+        };
+        edit.guesses_stale = false;
+        edit.guess_run += 1;
+        let run = edit.guess_run;
+        let drawn: Vec<(f64, u8)> = stem.notes.iter().map(|h| (h.start_s, h.pitch)).collect();
+        let generation = self.load_generation;
+        let task = cx.background_spawn(async move { drum_guess::guess_hits(&onsets, &drawn) });
+        cx.spawn(async move |this, cx| {
+            let guesses = task.await;
+            this.update(cx, |this, cx| {
+                if this.load_generation != generation {
+                    return;
+                }
+                if let Some(edit) = this.drum_edit.as_mut().filter(|e| e.guess_run == run) {
+                    edit.guesses = Rc::new(guesses);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Saves the kit and the hits of the edited track.
@@ -930,6 +991,7 @@ impl DawView {
         let rows_bounds = edit.rows_bounds.clone();
         let row_line = border;
         let pitches: Vec<u8> = kit.iter().map(|k| k.pitch).collect();
+        let guesses = edit.guesses.clone();
         let lane = div()
             .id("drum-rows")
             .relative()
@@ -995,6 +1057,31 @@ impl DawView {
                         }
                         // A hit is a block as tall as its row, more opaque when louder.
                         let mark_w = 6.0f32.min((0.05 * p.pps) as f32).max(3.0);
+                        // A guess is an outline of one, fainter the less sure it is.
+                        for guess in guesses.iter() {
+                            let Some(row) = pitches.iter().position(|p| *p == guess.pitch) else {
+                                continue;
+                            };
+                            let x = p.x(guess.time_s);
+                            if x < -mark_w || x > w {
+                                continue;
+                            }
+                            window.paint_quad(
+                                fill(
+                                    Bounds::new(
+                                        point(
+                                            bounds.origin.x + px(x - mark_w / 2.0),
+                                            bounds.origin.y + px(row as f32 * row_h + 2.0),
+                                        ),
+                                        size(px(mark_w), px((row_h - 4.0).max(2.0))),
+                                    ),
+                                    color.opacity(0.08 + 0.12 * guess.confidence),
+                                )
+                                .corner_radii(px(2.0))
+                                .border_widths(px(1.0))
+                                .border_color(color.opacity(0.3 + 0.3 * guess.confidence)),
+                            );
+                        }
                         for hit in hits.iter() {
                             let Some(row) = pitches.iter().position(|p| *p == hit.pitch) else {
                                 continue;

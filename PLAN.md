@@ -27,6 +27,7 @@ be wrong, what is not built, and which decisions could have gone another way.
 | Actions and their shortcuts (keys and MIDI), how a keystroke finds its action | `crates/app/src/actions.rs`; MIDI input: `midi.rs`; the search: `search_bar.rs`; the page: `shortcuts_view.rs` |
 | Drum hits drawn by hand: the kit, the note maps (General MIDI, Roland V-Drums) | `crates/core/src/drum_kit.rs`; the editor: `crates/app/src/daw/drum_editor.rs` |
 | The spectrum of a track (on a pitch axis, under the notes) | `pitch_spectrogram` in `crates/analysis/src/spectral.rs`; drawn by `crates/app/src/daw/spectrum.rs` |
+| Drum hits guessed from the drawn ones | `crates/analysis/src/drum_guess.rs`; made and drawn by the editor |
 | Performance instrumentation, profiling with Tracy | `crates/core/src/profiler.rs` |
 | Running the app for a check, development variables | `.claude/skills/run-headless/SKILL.md` |
 
@@ -208,6 +209,20 @@ or by operating the app in the headless session.
   Logic's Drummer have maps of their own, mostly General MIDI for the main pieces but with
   articulations elsewhere; they were not added because their notes could not be checked
   against their makers' documents.
+- Guessed hits (`drum_guess`): every onset of the drum stem is described by how much
+  louder each two semitones of the spectrum got and how loud they are right after. A piece
+  of the kit with at least four drawn hits gets a weight per value (a least-squares fit
+  with the weights held small) that tells the onsets of its drawn hits from the other
+  onsets between its first and its last drawn hit; an onset elsewhere that scores above
+  0.2 (1 is a typical drawn hit, -1 a typical other onset) is drawn as an outline on the
+  piece's row, fainter the lower its score. They cannot be accepted yet, only looked at.
+  Measured on one song only (Black Magic Woman, bongos, 85 hits drawn over 25 seconds of
+  a repeating pattern): from the hits before 0:30, all 19 of 0:30 to 0:36 were found, with
+  4 guesses too many; from those before 0:15, 59 of 66 with 9 too many. In the six bars
+  after the drawn ones, all 12 high bongo hits of the pattern and 4 of the 6 low ones.
+  Known to be weak: a stretch counts as drawn completely between a piece's first and last
+  hit, so a piece left out in the middle teaches the wrong thing; the guesses are only as
+  good as the separation of the drums; and nothing was tried on a full kit.
 - The spectrum is made anew each time a song is opened (a second or two per track, in the
   background) and kept in memory, about 20 MB per track for a four-minute song.
 - The spectrum's window is 23 ms for the drums (hits stay sharp in time) and 93 ms for the
@@ -279,21 +294,22 @@ Roughly by value; the first group is what the app feels incomplete without.
       Dorian); marking a single numeral or progression as unsure; the numerals in exported
       files.
     * Editing notes, lyrics and key markers by hand; a manual edit survives a new run.
-    * **Suggested drum hits, learned from the hits drawn by hand.** The next step for the
-      drums. Every drawn hit marks a stretch of the drum stem's spectrum with what it is
-      (the row it is on). Take the spectrum around each drawn hit (some tens of
-      milliseconds, the mel bands of `spectral::mel_spectrogram`) as an example of its piece
-      of the kit; look through the rest of the song for onsets whose spectrum is close to
-      the examples of one piece (nearest examples, or the average per piece and a distance
-      to it), and offer them as suggestions: drawn faintly on their row, accepted one by
-      one, all in a bar or all in a section, or dismissed. Each hit drawn or accepted
-      improves the next suggestions; a dismissed one counts as an example of "not this
-      piece". Open questions: how many examples a piece needs before suggesting is worth
-      it; hits that sound together (a kick under a crash), whose spectra mix and need the
-      sum of two pieces' examples rather than one; and whether examples from other songs
-      with the same kit (a band's album) help or mislead. Unlike the detection that was
-      removed, this needs no rules about what a snare sounds like, and the user always
-      decides.
+    * **Guessed drum hits, the rest.** The guesses are made and shown (see Known limits,
+      Drum editor); what is missing:
+      * Accepting them: one by one (a click on a guess), all of a row in a bar, in a section
+        or in the selection, and dismissing them. A dismissed guess counts as an example of
+        "not this piece" for the next guesses, also outside the stretch that is drawn.
+      * Moving drawn hits onto their onsets. A hit drawn by hand snaps to the grid, and the
+        playing is rarely on it: the guesses already know which onset each drawn hit is
+        about (the strongest within 60 ms), so the hit could be moved there, on request for
+        a row or a selection, and shown before it is done.
+      * Hits that sound together (a kick under a crash): a piece's weights are fitted on
+        whatever sounded with it in the drawn examples, so a combination that was never
+        drawn may be missed or taken for the wrong piece.
+      * Velocity: a guess has none. The loudness of its onset in the piece's bands,
+        against that of the drawn hits, would give one.
+      * Whether examples from other songs with the same kit (a band's album) help or
+        mislead.
     * Better word times and the rest of "Candidates for further analysis" below.
 12. **GPU, remaining**:
     * picking the adapter on machines with several GPUs (Dawn chooses; it took the discrete
