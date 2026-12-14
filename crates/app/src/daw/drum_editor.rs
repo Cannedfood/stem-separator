@@ -191,7 +191,7 @@ impl DawView {
             .pieces()
             .iter()
             .filter(|p| !kit.iter().any(|k| k.pitch == p.note))
-            .map(|p| format!("{} · {}", p.name, p.note).into())
+            .map(|p| choice_title(p).into())
             .collect();
         choices.push(CUSTOM.into());
         let Some(edit) = &mut self.drum_edit else {
@@ -250,7 +250,7 @@ impl DawView {
                 match map
                     .pieces()
                     .iter()
-                    .find(|p| format!("{} · {}", p.name, p.note) == choice.as_ref())
+                    .find(|p| choice_title(p) == choice.as_ref())
                 {
                     Some(p) => KitPiece::from(*p),
                     None => return,
@@ -613,11 +613,16 @@ impl DawView {
                         .id(("kit-note", row))
                         .w(px(38.0))
                         .flex_none()
-                        .tooltip(|window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(
-                                "The MIDI note its hits are written as",
-                            )
-                            .build(window, cx)
+                        .tooltip({
+                            let text = format!(
+                                "The MIDI note its hits are written as: {} is {}",
+                                piece.pitch,
+                                note_name(piece.pitch)
+                            );
+                            move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(text.clone())
+                                    .build(window, cx)
+                            }
                         })
                         .children(note.map(|n| Input::new(&n).xsmall())),
                 )
@@ -784,4 +789,10 @@ impl DawView {
             .children(dragging.map(|_| div().absolute().inset_0().cursor(CursorStyle::ClosedHand)))
             .into_any_element()
     }
+}
+
+/// How a piece is listed among those to add: its name, its MIDI note as a number and as a
+/// note name ("Kick · 36 · C2"; 60 is C4, as everywhere in the app).
+fn choice_title(p: &drum_kit::Piece) -> String {
+    format!("{} · {} · {}", p.name, p.note, note_name(p.note))
 }
