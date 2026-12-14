@@ -611,7 +611,7 @@ impl DawView {
                     })),
             );
 
-        // A header per row, at its top: a handle to drag it by, name, note, remove.
+        // A header per row: a handle to drag it by, beside the remove button above name and note.
         let rows = kit.len();
         let dragging = edit.dragging;
         let accent = theme.primary;
@@ -623,11 +623,10 @@ impl DawView {
             div()
                 .flex_1()
                 .min_h(px(MIN_ROW_H))
-                .h_flex()
-                .items_start()
+                .flex()
                 .gap_1()
                 .pr_1()
-                .pt(px(2.0))
+                .overflow_hidden()
                 .border_b_1()
                 .border_color(border)
                 .when(held, |d| d.opacity(0.5))
@@ -638,8 +637,8 @@ impl DawView {
                         .w(px(18.0))
                         .h_full()
                         .flex()
+                        .items_center()
                         .justify_center()
-                        .pt(px(2.0))
                         .text_color(muted_fg)
                         .cursor(CursorStyle::OpenHand)
                         .hover(|s| s.bg(theme.list_hover))
@@ -664,42 +663,56 @@ impl DawView {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .children(name.map(|n| Input::new(&n).xsmall())),
+                        .v_flex()
+                        .pt(px(2.0))
+                        .child(div().h_flex().justify_end().child({
+                            let b = Button::new(("kit-remove", row))
+                                .xsmall()
+                                .label(if confirming { "Sure?" } else { "✕" })
+                                .tooltip(if confirming {
+                                    format!("Click again to remove the row and its {count} hits")
+                                } else if count > 0 {
+                                    format!("Remove the row and its {count} hits")
+                                } else {
+                                    "Remove the row".to_string()
+                                });
+                            let b = if confirming { b.danger() } else { b.ghost() };
+                            b.on_click(cx.listener(move |this, _, window, cx| {
+                                this.remove_kit_piece(row, window, cx)
+                            }))
+                        }))
+                        .child(
+                            div()
+                                .h_flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .children(name.map(|n| Input::new(&n).xsmall())),
+                                )
+                                .child(
+                                    div()
+                                        .id(("kit-note", row))
+                                        .w(px(38.0))
+                                        .flex_none()
+                                        .tooltip({
+                                            let text = format!(
+                                                "The MIDI note its hits are written as: {} is {}",
+                                                piece.pitch,
+                                                note_name(piece.pitch)
+                                            );
+                                            move |window, cx| {
+                                                gpui_kit::component::tooltip::Tooltip::new(
+                                                    text.clone(),
+                                                )
+                                                .build(window, cx)
+                                            }
+                                        })
+                                        .children(note.map(|n| Input::new(&n).xsmall())),
+                                ),
+                        ),
                 )
-                .child(
-                    div()
-                        .id(("kit-note", row))
-                        .w(px(38.0))
-                        .flex_none()
-                        .tooltip({
-                            let text = format!(
-                                "The MIDI note its hits are written as: {} is {}",
-                                piece.pitch,
-                                note_name(piece.pitch)
-                            );
-                            move |window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new(text.clone())
-                                    .build(window, cx)
-                            }
-                        })
-                        .children(note.map(|n| Input::new(&n).xsmall())),
-                )
-                .child({
-                    let b = Button::new(("kit-remove", row))
-                        .xsmall()
-                        .label(if confirming { "Sure?" } else { "✕" })
-                        .tooltip(if confirming {
-                            format!("Click again to remove the row and its {count} hits")
-                        } else if count > 0 {
-                            format!("Remove the row and its {count} hits")
-                        } else {
-                            "Remove the row".to_string()
-                        });
-                    let b = if confirming { b.danger() } else { b.ghost() };
-                    b.on_click(cx.listener(move |this, _, window, cx| {
-                        this.remove_kit_piece(row, window, cx)
-                    }))
-                })
         });
         let header_column = div()
             .w(px(HEADER_W))
