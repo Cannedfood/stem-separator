@@ -217,22 +217,24 @@ or by operating the app in the headless session.
   0.2 (1 is a typical drawn hit, -1 a typical other onset) is drawn as an outline on the
   piece's row, fainter the lower its score. An accepted guess is a hit at the onset, not
   on the grid, so it sits some milliseconds from the hits drawn by hand around it.
-  Two rules are added to the weights: an onset that scores above 2 is no guess (it is
-  something louder in the piece's bands, as a crash is to an open hi-hat), and where a hit
-  of another piece is drawn that the piece never sounded together with among its own drawn
-  hits, there is no guess for it. Subtracting the sound of the known pieces from an onset
-  before scoring it (templates per piece, fitted without negative parts) was tried and
-  left out: it took away as many right guesses as wrong ones.
+  Each piece is guessed on its own: a hit of another piece drawn at an onset does not
+  make a guess there less likely, though much of the sound is that piece's. Two ways of
+  using the other pieces were tried and left out. Subtracting the sound of the known
+  pieces from an onset before scoring it (templates per piece, fitted without negative
+  parts) took away as many right guesses as wrong ones. Two rules (no guess where a piece
+  is drawn that this one never sounded together with; no guess for an onset scoring far
+  above any drawn hit) halved the wrong guesses on one song, but fit that song and not
+  drums in general.
   Measured on two songs with `cargo run -p stem-cli --example drum_guesses` (hits drawn
-  before a time given, those after it to be guessed; "known" means the other pieces' hits
-  were given there too):
+  before a time given, those after it to be guessed; with `known` the other pieces' hits
+  are given there too, which changes nothing while the pieces do not interact):
 
-  | Song, hits given | To find | Found | Wrong, before the rules | Wrong | Wrong, others known |
-  |---|---|---|---|---|---|
-  | Black Magic Woman (two bongos), before 0:15 | 66 | 62 | 8 | 8 | 8 |
-  | Black Magic Woman, before 0:30 | 19 | 19 | 3 | 3 | 3 |
-  | Jesus of Suburbia (full kit), before 0:14 | 73 | 64 | 23 | 16 | 8 (63 found) |
-  | Jesus of Suburbia, before 0:20 | 55 | 48 | 13 | 13 | 6 (47 found) |
+  | Song, hits given | To find | Found | Wrong |
+  |---|---|---|---|
+  | Black Magic Woman (two bongos), before 0:15 | 66 | 62 | 8 |
+  | Black Magic Woman, before 0:30 | 19 | 19 | 3 |
+  | Jesus of Suburbia (full kit), before 0:14 | 73 | 64 | 23 |
+  | Jesus of Suburbia, before 0:20 | 55 | 48 | 13 |
 
   Kick and snare are found almost without a wrong guess; open hi-hat, crash and toms
   carry the wrong ones, and which cymbal is which was not certain in what was drawn.
@@ -324,9 +326,10 @@ Roughly by value; the first group is what the app feels incomplete without.
         a row or a selection, and shown before it is done.
       * Hits that sound together (a kick under a crash): a piece's weights are fitted on
         whatever sounded with it in the drawn examples, so a combination that was never
-        drawn may be missed or taken for the wrong piece. Taking the known pieces' sound
-        away first did not help as tried (see Known limits); two guesses for one onset are
-        not weighed against each other either (tried: no difference).
+        drawn may be missed or taken for the wrong piece, and a known hit of one piece
+        does not make a guess for another less likely where it explains the sound. What
+        was tried is under Known limits; what is wanted is a model of the onset as a sum
+        of the pieces playing, not rules on top of the scores.
       * Velocity: a guess has none. The loudness of its onset in the piece's bands,
         against that of the drawn hits, would give one.
       * Whether examples from other songs with the same kit (a band's album) help or
