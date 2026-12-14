@@ -21,7 +21,12 @@ use lofty::tag::{Accessor, ItemKey, Tag, TagExt, TagType};
 use stem_audio::AudioBuffer;
 use stem_audio::encode::write_flac;
 use stem_core::jobs::JobHandle;
-use stem_core::store::{Chord, DRUM_HAT, DRUM_KICK, DRUM_SNARE, Note, StemActivity, Word};
+use stem_core::store::{Chord, Note, StemActivity, Word};
+
+/// General MIDI notes of the pieces the demo drums play.
+const KICK: u8 = 36;
+const SNARE: u8 = 38;
+const HAT: u8 = 42;
 use stem_core::tempo::TempoMap;
 use stem_core::{Settings, Store, scanner};
 
@@ -340,7 +345,7 @@ fn write_song(store: &Store, track: i64) -> Result<()> {
                             let sweep = 110.0 * (-t * 22.0).exp() + 48.0;
                             0.95 * loud * (TAU * sweep * t).sin() * (-t * 13.0).exp()
                         });
-                        drum_notes.push(note("drums", t, 0.1, DRUM_KICK, loud as f64));
+                        drum_notes.push(note("drums", t, 0.1, KICK, loud as f64));
                     }
                     if (eighth % 4 == 2 && with_drums) || (fill && eighth >= 4) {
                         let mut d = Dice(dice.0 ^ 0xABCD);
@@ -348,12 +353,12 @@ fn write_song(store: &Store, track: i64) -> Result<()> {
                             let body = (TAU * 190.0 * t).sin() * (-t * 30.0).exp();
                             0.7 * loud * (0.75 * d.noise() + 0.5 * body) * (-t * 19.0).exp()
                         });
-                        drum_notes.push(note("drums", t, 0.1, DRUM_SNARE, loud as f64));
+                        drum_notes.push(note("drums", t, 0.1, SNARE, loud as f64));
                     }
                     let mut d = Dice(dice.0 ^ 0x1234);
                     let tick = if eighth % 2 == 0 { 0.16 } else { 0.09 };
                     drums.add(t, 0.06, |t| tick * loud * d.noise() * (-t * 70.0).exp());
-                    drum_notes.push(note("drums", t, 0.05, DRUM_HAT, tick as f64));
+                    drum_notes.push(note("drums", t, 0.05, HAT, tick as f64));
                     dice.next();
                 }
             }

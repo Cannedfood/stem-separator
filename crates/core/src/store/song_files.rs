@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{Analysis, Beat, Check, Chord, KeyChange, Note, Section, StemActivity, Word};
+use crate::drum_kit::KitPiece;
 use crate::tempo::{SignatureEvent, TempoEvent, TempoMap};
 
 pub const SONG_FILE: &str = "song.json";
@@ -225,6 +226,11 @@ pub struct NotesFile {
     #[serde(default = "format")]
     pub format: u32,
     pub stems: BTreeMap<String, Vec<Note>>,
+    /// The pieces of the drum kit of a stem, top row first, with the note of each: the
+    /// stems whose hits are drawn by hand. A stem without one has the kit of the note map
+    /// in the settings.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub kits: BTreeMap<String, Vec<KitPiece>>,
 }
 
 /// `lyrics.json`.

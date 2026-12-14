@@ -24,3 +24,5 @@ stem-audio = { path = "../audio" }
 stem-separation = { path = "../separator" }
 midir = "0.11.2"
 futures = "0.3.34"
+# The pictures of the spectrum are handed to gpui as `image` frames.
+image = { version = "0.25", default-features = false }

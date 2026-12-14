@@ -928,7 +928,11 @@ impl Store {
         self.read_dir(track_id, |dir| song_files::read(&dir.join(SONG_FILE)))
     }
 
-    fn file<T: serde::de::DeserializeOwned>(&self, track_id: i64, name: &str) -> Result<Option<T>> {
+    pub(super) fn file<T: serde::de::DeserializeOwned>(
+        &self,
+        track_id: i64,
+        name: &str,
+    ) -> Result<Option<T>> {
         self.read_dir(track_id, |dir| song_files::read(&dir.join(name)))
     }
 

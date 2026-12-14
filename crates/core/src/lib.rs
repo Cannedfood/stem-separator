@@ -1,6 +1,7 @@
 //! Data model, persistence and background-job plumbing. No UI dependencies.
 
 pub mod covers;
+pub mod drum_kit;
 pub mod harmony;
 pub mod jobs;
 pub mod profiler;

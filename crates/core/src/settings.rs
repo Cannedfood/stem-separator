@@ -137,6 +137,9 @@ pub struct Settings {
     /// What the Left and Right arrow keys move the playhead by: `bar`, `grid`, `section`
     /// or `chord`.
     pub arrow_step: String,
+    /// Which note stands for which piece of a drum kit (`drum_kit::NoteMap`): the kit a
+    /// song's drums start with and the pieces offered to add to it.
+    pub drum_notes: String,
     pub separation: SeparationSettings,
     pub analysis: AnalysisSettings,
     pub audio: AudioSettings,
@@ -266,6 +269,7 @@ impl Default for Settings {
             sidebar_collapsed: false,
             library_order: "artist".into(),
             arrow_step: "bar".into(),
+            drum_notes: "general-midi".into(),
             separation: SeparationSettings::default(),
             analysis: AnalysisSettings::default(),
             audio: AudioSettings::default(),

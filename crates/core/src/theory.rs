@@ -2075,7 +2075,7 @@ mod tests {
         );
 
         // A rare wrong note does not change the scale, and the share says so.
-        let mut pitches = vec![57, 60, 62, 64, 67].repeat(8);
+        let mut pitches = [57, 60, 62, 64, 67].repeat(8);
         pitches.push(58);
         let found = song(Some("A minor"), &["C"])
             .melody(&pitches, 41)

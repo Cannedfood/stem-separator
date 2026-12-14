@@ -8,6 +8,8 @@
 use anyhow::Result;
 
 use super::song_files::{self, BEATS_FILE, BeatsFile, FORMAT, NOTES_FILE, NotesFile};
+use crate::drum_kit::KitPiece;
+
 use super::{Beat, Check, Chord, KeyChange, Note, StemActivity, Store};
 
 impl Store {
@@ -105,6 +107,29 @@ impl Store {
     pub fn delete_notes_except(&self, track_id: i64, stems: &[String]) -> Result<()> {
         self.edit_notes(track_id, |file| {
             file.stems.retain(|stem, _| stems.contains(stem));
+            file.kits.retain(|stem, _| stems.contains(stem));
+        })
+    }
+
+    /// The drum kit of a stem, as [`Self::save_drum_edit`] stored it; `None` until then.
+    #[profiling::function]
+    pub fn drum_kit(&self, track_id: i64, stem: &str) -> Result<Option<Vec<KitPiece>>> {
+        let file: Option<NotesFile> = self.file(track_id, NOTES_FILE)?;
+        Ok(file.and_then(|mut f| f.kits.remove(stem)))
+    }
+
+    /// The hits of a stem drawn by hand, and its kit, in place of the stem's earlier ones.
+    #[profiling::function]
+    pub fn save_drum_edit(
+        &self,
+        track_id: i64,
+        stem: &str,
+        kit: &[KitPiece],
+        hits: &[Note],
+    ) -> Result<()> {
+        self.edit_notes(track_id, |file| {
+            file.stems.insert(stem.to_string(), hits.to_vec());
+            file.kits.insert(stem.to_string(), kit.to_vec());
         })
     }
 

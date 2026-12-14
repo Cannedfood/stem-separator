@@ -25,6 +25,8 @@ be wrong, what is not built, and which decisions could have gone another way.
 | Chords and keys at another pitch | `crates/core/src/harmony.rs` |
 | Reading the chords against the key: Roman numerals, progressions known by name, cadences, chords from outside the key, key changes described, the scale of the sung melody | `crates/core/src/theory.rs`; shown by `render_chords_lane` and the Harmony part of `stems_dialog_body` in `crates/app/src/daw.rs` |
 | Actions and their shortcuts (keys and MIDI), how a keystroke finds its action | `crates/app/src/actions.rs`; MIDI input: `midi.rs`; the search: `search_bar.rs`; the page: `shortcuts_view.rs` |
+| Drum hits drawn by hand: the kit, the note maps (General MIDI, Roland V-Drums) | `crates/core/src/drum_kit.rs`; the editor: `crates/app/src/daw/drum_editor.rs` |
+| The spectrum of a track (mel spectrogram) | `mel_spectrogram` in `crates/analysis/src/spectral.rs`; drawn by `crates/app/src/daw/spectrum.rs` |
 | Performance instrumentation, profiling with Tracy | `crates/core/src/profiler.rs` |
 | Running the app for a check, development variables | `.claude/skills/run-headless/SKILL.md` |
 
@@ -191,8 +193,23 @@ or by operating the app in the headless session.
 
 **Editing**
 
-- Key markers, notes and lyrics cannot be edited by hand yet, which the principle "honest
-  about uncertainty" asks for.
+- Key markers, detected notes and lyrics cannot be edited by hand yet, which the principle
+  "honest about uncertainty" asks for. Only the drum hits are, since they are not detected.
+
+**Drum editor**
+
+- Drawn hits are not heard: nothing plays them back, and they all have the same velocity.
+  A hit can be added and taken away, not moved or made louder.
+- Hits are drawn with the mouse only: there is no way to add one, or to move a row of the
+  kit, from the keyboard.
+- The rows share the height of the editor: with many pieces in the kit they get thin, and
+  past about thirty the row names no longer line up with the rows.
+- Only two note maps are known. Drum software such as Toontrack's, Addictive Drums or
+  Logic's Drummer have maps of their own, mostly General MIDI for the main pieces but with
+  articulations elsewhere; they were not added because their notes could not be checked
+  against their makers' documents.
+- The spectrum is made anew each time a song is opened (a second or two per track, in the
+  background) and kept in memory, about 15 MB per track for a four-minute song.
 
 **Speed and pitch**
 
@@ -258,7 +275,22 @@ Roughly by value; the first group is what the app feels incomplete without.
       Dorian); marking a single numeral or progression as unsure; the numerals in exported
       files.
     * Editing notes, lyrics and key markers by hand; a manual edit survives a new run.
-    * Better drum hits, word times and the rest of "Candidates for further analysis" below.
+    * **Suggested drum hits, learned from the hits drawn by hand.** The next step for the
+      drums. Every drawn hit marks a stretch of the drum stem's spectrum with what it is
+      (the row it is on). Take the spectrum around each drawn hit (some tens of
+      milliseconds, the mel bands of `spectral::mel_spectrogram`) as an example of its piece
+      of the kit; look through the rest of the song for onsets whose spectrum is close to
+      the examples of one piece (nearest examples, or the average per piece and a distance
+      to it), and offer them as suggestions: drawn faintly on their row, accepted one by
+      one, all in a bar or all in a section, or dismissed. Each hit drawn or accepted
+      improves the next suggestions; a dismissed one counts as an example of "not this
+      piece". Open questions: how many examples a piece needs before suggesting is worth
+      it; hits that sound together (a kick under a crash), whose spectra mix and need the
+      sum of two pieces' examples rather than one; and whether examples from other songs
+      with the same kit (a band's album) help or mislead. Unlike the detection that was
+      removed, this needs no rules about what a snare sounds like, and the user always
+      decides.
+    * Better word times and the rest of "Candidates for further analysis" below.
 12. **GPU, remaining**:
     * picking the adapter on machines with several GPUs (Dawn chooses; it took the discrete
       card here);

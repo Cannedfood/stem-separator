@@ -1,0 +1,787 @@
+//! Drawing the drum hits by hand.
+//!
+//! The editor takes the place of the tracks, under the ruler and the lanes of the song, so
+//! that zoom, scroll and grid are those of the song view. At the top is the spectrum of
+//! the drums, which shows where the hits are and roughly what they are (a kick low down, a
+//! cymbal high up); below it a row per piece of the kit. A click on a row adds a hit there,
+//! on the grid unless Shift is held; a click on a hit takes it away.
+//!
+//! The rows are the song's drum kit (`stem_core::drum_kit`): each has a name and the MIDI
+//! note its hits are written as, both changeable, and they can be moved, removed and added.
+//! Every change is saved at once, with the hits, in the song's `notes.json`.
+
+use gpui_kit::component::IndexPath;
+use gpui_kit::component::searchable_list::SearchableVec;
+use gpui_kit::component::select::{Select, SelectEvent, SelectState};
+use stem_core::drum_kit::{self, KitPiece, NoteMap};
+
+use super::*;
+
+/// Height of the spectrum above the rows.
+const SPECTRUM_H: f32 = 120.0;
+/// The rows share the room left; none gets less than this.
+const MIN_ROW_H: f32 = 18.0;
+/// How close to a hit (in pixels) a click takes that hit away instead of adding one.
+const HIT_PX: f32 = 5.0;
+/// Velocity of a drawn hit.
+const DRAWN_VELOCITY: f32 = 0.8;
+/// Length of a drawn hit: drums have no length, but a MIDI note needs one.
+const HIT_S: f64 = 0.05;
+/// What the list of pieces to add ends with.
+const CUSTOM: &str = "Custom instrument";
+
+type Choice = SelectState<SearchableVec<SharedString>>;
+
+/// The open editor.
+pub(super) struct DrumEdit {
+    /// The track whose hits are drawn.
+    pub(super) stem: usize,
+    /// Name and note of each row of the kit, as typed.
+    rows: Vec<(Entity<InputState>, Entity<InputState>)>,
+    /// The pieces that can be added, and the note map.
+    add: Entity<Choice>,
+    map: Entity<Choice>,
+    /// The row whose removal was asked for once: it has hits, which go with it.
+    confirm_remove: Option<usize>,
+    /// A row being dragged to another place: the row, and the gap it would go into (0 is
+    /// above the first row, the number of rows below the last).
+    dragging: Option<(usize, usize)>,
+    /// Where the rows are on screen, for telling which one was clicked.
+    rows_bounds: Rc<Cell<Bounds<Pixels>>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl DawView {
+    fn note_map(&self) -> NoteMap {
+        NoteMap::from_key(&self.backend.settings.borrow().drum_notes)
+    }
+
+    /// The kit a drum track shows: the song's own, or the note map's, with a row for every
+    /// note that has hits.
+    pub(super) fn kit_for(&self, stem: &str, hits: &[StemNote]) -> Vec<KitPiece> {
+        let map = self.note_map();
+        let stored = self
+            .track
+            .as_ref()
+            .and_then(|t| self.backend.store.drum_kit(t.id, stem).ok().flatten());
+        let notes: Vec<Note> = hits.iter().map(|h| h.to_note(stem)).collect();
+        drum_kit::complete_kit(stored.unwrap_or_else(|| map.default_kit()), &notes, map)
+    }
+
+    pub(super) fn toggle_drum_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.drum_edit.is_some() {
+            self.drum_edit = None;
+        } else if let Some(i) = self.stems.iter().position(|s| s.is_drums()) {
+            self.open_drum_editor(i, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn open_drum_editor(
+        &mut self,
+        i: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let map = self.note_map();
+        let names: Vec<SharedString> = NoteMap::ALL.iter().map(|m| m.name().into()).collect();
+        let current = NoteMap::ALL.iter().position(|m| *m == map);
+        let map_choice = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(names),
+                current.map(IndexPath::new),
+                window,
+                cx,
+            )
+        });
+        let add = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(Vec::new()), None, window, cx).searchable(true)
+        });
+        let subscriptions = vec![
+            cx.subscribe_in(
+                &map_choice,
+                window,
+                |this, _, event: &SelectEvent<_>, window, cx| {
+                    let SelectEvent::Confirm(Some(name)) = event else {
+                        return;
+                    };
+                    let Some(map) = NoteMap::ALL.into_iter().find(|m| m.name() == name.as_ref())
+                    else {
+                        return;
+                    };
+                    this.backend.settings.borrow_mut().drum_notes = map.key().into();
+                    this.backend.save_settings();
+                    this.refresh_drum_rows(window, cx);
+                },
+            ),
+            cx.subscribe_in(
+                &add,
+                window,
+                |this, add, event: &SelectEvent<_>, window, cx| {
+                    let SelectEvent::Confirm(Some(choice)) = event else {
+                        return;
+                    };
+                    this.add_kit_piece(choice, cx);
+                    add.update(cx, |add, cx| add.set_selected_index(None, window, cx));
+                    this.refresh_drum_rows(window, cx);
+                },
+            ),
+        ];
+        self.drum_edit = Some(DrumEdit {
+            stem: i,
+            rows: Vec::new(),
+            add,
+            map: map_choice,
+            confirm_remove: None,
+            dragging: None,
+            rows_bounds: Rc::default(),
+            _subscriptions: subscriptions,
+        });
+        // The spectrum is what the hits are drawn from.
+        self.ensure_spectrum(i, cx);
+        self.refresh_drum_rows(window, cx);
+    }
+
+    /// Makes the name and note fields of the rows anew, and the list of pieces to add:
+    /// after the kit changed.
+    fn refresh_drum_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = &self.drum_edit else { return };
+        let i = edit.stem;
+        let Some(stem) = self.stems.get(i) else {
+            return;
+        };
+        let kit = stem.kit.clone();
+        let map = self.note_map();
+        let mut subscriptions = Vec::new();
+        let rows: Vec<_> = kit
+            .iter()
+            .enumerate()
+            .map(|(row, piece)| {
+                let name =
+                    cx.new(|cx| InputState::new(window, cx).default_value(piece.name.clone()));
+                let note =
+                    cx.new(|cx| InputState::new(window, cx).default_value(piece.pitch.to_string()));
+                subscriptions.push(cx.subscribe_in(
+                    &name,
+                    window,
+                    move |this, input, event: &InputEvent, window, cx| {
+                        if !matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                            return;
+                        }
+                        let typed = input.read(cx).value().trim().to_string();
+                        this.rename_kit_piece(row, typed, window, cx);
+                    },
+                ));
+                subscriptions.push(cx.subscribe_in(
+                    &note,
+                    window,
+                    move |this, input, event: &InputEvent, window, cx| {
+                        if !matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                            return;
+                        }
+                        let typed = input.read(cx).value().trim().parse::<u8>().ok();
+                        this.set_kit_note(row, typed.filter(|n| *n <= 127), window, cx);
+                    },
+                ));
+                (name, note)
+            })
+            .collect();
+        // Every piece of the map the kit has no row for, then one made up by hand.
+        let mut choices: Vec<SharedString> = map
+            .pieces()
+            .iter()
+            .filter(|p| !kit.iter().any(|k| k.pitch == p.note))
+            .map(|p| format!("{} · {}", p.name, p.note).into())
+            .collect();
+        choices.push(CUSTOM.into());
+        let Some(edit) = &mut self.drum_edit else {
+            return;
+        };
+        edit.add.update(cx, |add, cx| {
+            add.set_items(SearchableVec::new(choices), window, cx)
+        });
+        edit.rows = rows;
+        edit.confirm_remove = None;
+        // The first two subscriptions are those of the selects, kept.
+        edit._subscriptions.truncate(2);
+        edit._subscriptions.extend(subscriptions);
+        cx.notify();
+    }
+
+    /// Changes the kit and the hits of the edited track and saves both.
+    fn edit_drums(&mut self, f: impl FnOnce(&mut Vec<KitPiece>, &mut Vec<StemNote>)) {
+        let Some(i) = self.drum_edit.as_ref().map(|e| e.stem) else {
+            return;
+        };
+        let Some(stem) = self.stems.get_mut(i) else {
+            return;
+        };
+        let mut kit = (*stem.kit).clone();
+        let mut hits = (*stem.notes).clone();
+        f(&mut kit, &mut hits);
+        hits.sort_by(|a, b| a.start_s.total_cmp(&b.start_s).then(a.pitch.cmp(&b.pitch)));
+        stem.kit = Rc::new(kit);
+        stem.notes = Rc::new(hits);
+        let stem = &self.stems[i];
+        if let Some(track) = &self.track {
+            let notes: Vec<Note> = stem.notes.iter().map(|h| h.to_note(&stem.name)).collect();
+            if let Err(e) = self
+                .backend
+                .store
+                .save_drum_edit(track.id, &stem.name, &stem.kit, &notes)
+            {
+                eprintln!("could not save the drum hits: {e:#}");
+            }
+        }
+    }
+
+    fn add_kit_piece(&mut self, choice: &SharedString, _: &mut Context<Self>) {
+        let map = self.note_map();
+        self.edit_drums(|kit, _| {
+            let piece = if choice.as_ref() == CUSTOM {
+                match drum_kit::free_note(kit) {
+                    Some(pitch) => KitPiece {
+                        name: "Custom".into(),
+                        pitch,
+                    },
+                    None => return,
+                }
+            } else {
+                match map
+                    .pieces()
+                    .iter()
+                    .find(|p| format!("{} · {}", p.name, p.note) == choice.as_ref())
+                {
+                    Some(p) => KitPiece::from(*p),
+                    None => return,
+                }
+            };
+            // Above the bottom row, where the kick usually is.
+            let at = kit.len().saturating_sub(1);
+            kit.insert(at, piece);
+        });
+    }
+
+    fn rename_kit_piece(
+        &mut self,
+        row: usize,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let unchanged = self.edited_kit().get(row).map(|k| k.name == name);
+        if name.is_empty() || unchanged != Some(false) {
+            // An empty name puts the old one back.
+            return self.refresh_drum_rows(window, cx);
+        }
+        self.edit_drums(|kit, _| kit[row].name = name);
+        cx.notify();
+    }
+
+    /// Gives a row another note, and its hits with it. A note that is no number, or that
+    /// another row has, puts the old one back.
+    fn set_kit_note(
+        &mut self,
+        row: usize,
+        note: Option<u8>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let kit = self.edited_kit();
+        let usable = note.filter(|n| {
+            !kit.iter()
+                .enumerate()
+                .any(|(r, k)| r != row && k.pitch == *n)
+        });
+        match (usable, kit.get(row)) {
+            (Some(new), Some(piece)) if piece.pitch != new => {
+                let old = piece.pitch;
+                self.edit_drums(|kit, hits| {
+                    kit[row].pitch = new;
+                    for hit in hits.iter_mut().filter(|h| h.pitch == old) {
+                        hit.pitch = new;
+                    }
+                });
+                cx.notify();
+            }
+            _ => self.refresh_drum_rows(window, cx),
+        }
+    }
+
+    /// The gap between rows nearest to the pointer, while a row is dragged.
+    fn drag_kit_piece(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(edit) = &mut self.drum_edit else {
+            return;
+        };
+        let Some((from, _)) = edit.dragging else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            // Let go outside the window.
+            edit.dragging = None;
+            cx.notify();
+            return;
+        }
+        let rows = self.stems.get(edit.stem).map_or(0, |s| s.kit.len());
+        let bounds = edit.rows_bounds.get();
+        let row_h = f32::from(bounds.size.height) / rows.max(1) as f32;
+        let gap = (f32::from(event.position.y - bounds.origin.y) / row_h).round();
+        let gap = (gap.max(0.0) as usize).min(rows);
+        if edit.dragging != Some((from, gap)) {
+            edit.dragging = Some((from, gap));
+            cx.notify();
+        }
+    }
+
+    /// Puts the dragged row where it was let go.
+    fn drop_kit_piece(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((from, gap)) = self.drum_edit.as_mut().and_then(|e| e.dragging.take()) else {
+            return;
+        };
+        let to = if gap > from { gap - 1 } else { gap };
+        if to != from {
+            self.edit_drums(|kit, _| {
+                let piece = kit.remove(from);
+                kit.insert(to.min(kit.len()), piece);
+            });
+            self.refresh_drum_rows(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Removes a row. One with hits asks first: the hits go with it.
+    fn remove_kit_piece(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = &mut self.drum_edit else {
+            return;
+        };
+        let Some(stem) = self.stems.get(edit.stem) else {
+            return;
+        };
+        let Some(pitch) = stem.kit.get(row).map(|k| k.pitch) else {
+            return;
+        };
+        let has_hits = stem.notes.iter().any(|h| h.pitch == pitch);
+        if has_hits && edit.confirm_remove != Some(row) {
+            edit.confirm_remove = Some(row);
+            cx.notify();
+            return;
+        }
+        self.edit_drums(|kit, hits| {
+            kit.remove(row);
+            hits.retain(|h| h.pitch != pitch);
+        });
+        self.refresh_drum_rows(window, cx);
+    }
+
+    fn edited_kit(&self) -> Rc<Vec<KitPiece>> {
+        self.drum_edit
+            .as_ref()
+            .and_then(|e| self.stems.get(e.stem))
+            .map(|s| s.kit.clone())
+            .unwrap_or_default()
+    }
+
+    /// A click on the rows: a hit added on the row, or the hit under the pointer taken away.
+    fn click_drum_rows(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        let Some(edit) = &self.drum_edit else { return };
+        let bounds = edit.rows_bounds.get();
+        let kit = self.edited_kit();
+        if kit.is_empty() || !bounds.contains(&event.position) {
+            return;
+        }
+        let row_h = f32::from(bounds.size.height) / kit.len() as f32;
+        let row = (f32::from(event.position.y - bounds.origin.y) / row_h) as usize;
+        let Some(pitch) = kit.get(row.min(kit.len() - 1)).map(|k| k.pitch) else {
+            return;
+        };
+        let x = self.lane_x(event.position);
+        let (pps, scroll_s) = (self.pps, self.scroll_s);
+        let near = |h: &StemNote| {
+            h.pitch == pitch && (((h.start_s - scroll_s) * pps) as f32 - x).abs() <= HIT_PX
+        };
+        let stem = &self.stems[edit.stem];
+        let remove = event.button == MouseButton::Right || stem.notes.iter().any(near);
+        if remove {
+            // The nearest one, should two be close together.
+            let nearest = stem
+                .notes
+                .iter()
+                .enumerate()
+                .filter(|(_, h)| near(h))
+                .min_by(|a, b| {
+                    let d = |h: &StemNote| (((h.start_s - scroll_s) * pps) as f32 - x).abs();
+                    d(a.1).total_cmp(&d(b.1))
+                })
+                .map(|(i, _)| i);
+            if let Some(at) = nearest {
+                self.edit_drums(|_, hits| {
+                    hits.remove(at);
+                });
+            }
+        } else {
+            let t = self.time_at(x);
+            let t = if event.modifiers.shift {
+                t
+            } else {
+                self.tempo.snap(t, self.pps, MIN_GRID_PX)
+            };
+            let t = t.clamp(0.0, self.duration_s.max(0.0));
+            self.edit_drums(|_, hits| {
+                hits.push(StemNote {
+                    start_s: t,
+                    end_s: t + HIT_S,
+                    pitch,
+                    velocity: DRAWN_VELOCITY,
+                });
+            });
+        }
+        cx.notify();
+    }
+
+    /// The editor, in place of the tracks.
+    #[profiling::function]
+    pub(super) fn render_drum_editor(
+        &self,
+        paint: &LanePaint,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(edit) = &self.drum_edit else {
+            return div().into_any_element();
+        };
+        let theme = cx.theme();
+        let (border, muted_fg, bg) = (theme.border, theme.muted_foreground, theme.background);
+        let Some(stem) = self.stems.get(edit.stem) else {
+            return div().into_any_element();
+        };
+        let color = stem.color;
+        let kit = stem.kit.clone();
+        let hits = stem.notes.clone();
+
+        let toolbar = div()
+            .h_flex()
+            .gap_3()
+            .px_3()
+            .py_1p5()
+            .border_b_1()
+            .border_color(border)
+            .child(div().text_sm().child(format!("{} · drawing hits", capitalize(&stem.name))))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(muted_fg)
+                    .child(
+                        "Click a row to add a hit on the grid (with Shift: off the grid); click a hit, or right-click it, to take it away.",
+                    ),
+            )
+            .child(
+                div().w(px(190.0)).child(
+                    Select::new(&edit.add)
+                        .small()
+                        .placeholder("Add an instrument…")
+                        .search_placeholder("Kick, ride, cowbell…")
+                        .menu_width(px(260.0))
+                        .accessibility_label("Add an instrument to the kit"),
+                ),
+            )
+            .child(div().text_xs().text_color(muted_fg).child("Note map"))
+            .child(
+                div().w(px(170.0)).child(
+                    Select::new(&edit.map)
+                        .small()
+                        .accessibility_label("Note map: which MIDI note stands for which drum"),
+                ),
+            )
+            .child(
+                Button::new("drums-done")
+                    .small()
+                    .primary()
+                    .label("Done")
+                    .tooltip(tip("Back to all tracks", ActionId::EditDrums, cx))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.drum_edit = None;
+                        cx.notify();
+                    })),
+            );
+
+        // The spectrum, with the grid over it.
+        let spectrum = stem.spectrum.clone();
+        let p = paint.clone();
+        let spectrum_note = match &spectrum {
+            SpectrumState::Ready(_) => None,
+            SpectrumState::Failed(why) => Some(format!("No spectrum: {why}")),
+            _ => Some("Working out the spectrum…".to_string()),
+        };
+        let spectrum_lane = div()
+            .h_flex()
+            .h(px(SPECTRUM_H))
+            .flex_none()
+            .child(
+                self.header_cell("Spectrum", SPECTRUM_H, cx)
+                    .items_start()
+                    .pt_2(),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .h_full()
+                    .overflow_hidden()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| {
+                                if let SpectrumState::Ready(s) = &spectrum {
+                                    s.paint(&p, bounds, window);
+                                }
+                                p.paint(bounds, window, false, true);
+                            },
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                    .children(spectrum_note.map(|text| {
+                        div()
+                            .absolute()
+                            .left(px(8.0))
+                            .top(px(8.0))
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .child(text)
+                    })),
+            );
+
+        // A header per row: a handle to drag it by, name, note, remove.
+        let rows = kit.len();
+        let dragging = edit.dragging;
+        let accent = theme.primary;
+        let headers = kit.iter().enumerate().map(|(row, piece)| {
+            let (name, note) = edit.rows.get(row).cloned().unzip();
+            let count = hits.iter().filter(|h| h.pitch == piece.pitch).count();
+            let confirming = edit.confirm_remove == Some(row);
+            let held = dragging.map(|d| d.0) == Some(row);
+            div()
+                .flex_1()
+                .min_h(px(MIN_ROW_H))
+                .h_flex()
+                .gap_1()
+                .pr_1()
+                .border_b_1()
+                .border_color(border)
+                .when(held, |d| d.opacity(0.5))
+                .child(
+                    div()
+                        .id(("kit-grab", row))
+                        .flex_none()
+                        .w(px(18.0))
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(muted_fg)
+                        .cursor(CursorStyle::OpenHand)
+                        .hover(|s| s.bg(theme.list_hover))
+                        .tooltip(|window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new("Drag to move the row")
+                                .build(window, cx)
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(edit) = &mut this.drum_edit {
+                                    edit.dragging = Some((row, row));
+                                    edit.confirm_remove = None;
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .child("⋮⋮"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .children(name.map(|n| Input::new(&n).xsmall())),
+                )
+                .child(
+                    div()
+                        .id(("kit-note", row))
+                        .w(px(38.0))
+                        .flex_none()
+                        .tooltip(|window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(
+                                "The MIDI note its hits are written as",
+                            )
+                            .build(window, cx)
+                        })
+                        .children(note.map(|n| Input::new(&n).xsmall())),
+                )
+                .child({
+                    let b = Button::new(("kit-remove", row))
+                        .xsmall()
+                        .label(if confirming { "Sure?" } else { "✕" })
+                        .tooltip(if confirming {
+                            format!("Click again to remove the row and its {count} hits")
+                        } else if count > 0 {
+                            format!("Remove the row and its {count} hits")
+                        } else {
+                            "Remove the row".to_string()
+                        });
+                    let b = if confirming { b.danger() } else { b.ghost() };
+                    b.on_click(cx.listener(move |this, _, window, cx| {
+                        this.remove_kit_piece(row, window, cx)
+                    }))
+                })
+        });
+        let header_column = div()
+            .w(px(HEADER_W))
+            .flex_none()
+            .h_full()
+            .v_flex()
+            .relative()
+            .border_r_1()
+            .border_color(border)
+            .children(headers)
+            // Where the dragged row would go.
+            .children(dragging.map(|(_, gap)| {
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(relative(gap as f32 / rows.max(1) as f32))
+                    .mt(px(-1.5))
+                    .h(px(3.0))
+                    .bg(accent)
+            }));
+
+        // The hits, a row per piece of the kit; the waveform of the drums as a backdrop.
+        let p = paint.clone();
+        let peaks = stem.peaks.clone();
+        let rate = peaks.sample_rate.max(1) as f64;
+        let rows_bounds = edit.rows_bounds.clone();
+        let row_line = border;
+        let pitches: Vec<u8> = kit.iter().map(|k| k.pitch).collect();
+        let lane = div()
+            .id("drum-rows")
+            .relative()
+            .flex_1()
+            .h_full()
+            .overflow_hidden()
+            .bg(bg)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.click_drum_rows(e, cx)
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.click_drum_rows(e, cx)
+                }),
+            )
+            .child(
+                canvas(
+                    move |bounds, _, _| rows_bounds.set(bounds),
+                    move |bounds, _, window, _| {
+                        profiling::scope!("paint drum rows");
+                        let w = f32::from(bounds.size.width);
+                        let h = f32::from(bounds.size.height);
+                        let rows = pitches.len().max(1) as f32;
+                        let row_h = h / rows;
+                        // The drums' waveform, faint, across all rows.
+                        let frames_per_px = rate / p.pps;
+                        let mid = h / 2.0;
+                        let mut x = 0.0f32;
+                        while x < w {
+                            let f0 = (p.scroll_s + x as f64 / p.pps) * rate;
+                            if let Some((lo, hi)) =
+                                peaks.range(f0, f0 + frames_per_px, frames_per_px)
+                            {
+                                let top = mid - hi.clamp(-1.0, 1.0) * mid;
+                                let bottom = mid - lo.clamp(-1.0, 1.0) * mid;
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(bounds.origin.x + px(x), bounds.origin.y + px(top)),
+                                        size(px(1.0), px((bottom - top).max(1.0))),
+                                    ),
+                                    color.opacity(0.08),
+                                ));
+                            }
+                            x += 1.0;
+                        }
+                        p.paint(bounds, window, false, true);
+                        for r in 1..pitches.len() {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(bounds.origin.x, bounds.origin.y + px(r as f32 * row_h)),
+                                    size(px(w), px(1.0)),
+                                ),
+                                row_line,
+                            ));
+                        }
+                        // A hit is a block as tall as its row, more opaque when louder.
+                        let mark_w = 6.0f32.min((0.05 * p.pps) as f32).max(3.0);
+                        for hit in hits.iter() {
+                            let Some(row) = pitches.iter().position(|p| *p == hit.pitch) else {
+                                continue;
+                            };
+                            let x = p.x(hit.start_s);
+                            if x < -mark_w || x > w {
+                                continue;
+                            }
+                            window.paint_quad(
+                                fill(
+                                    Bounds::new(
+                                        point(
+                                            bounds.origin.x + px(x - mark_w / 2.0),
+                                            bounds.origin.y + px(row as f32 * row_h + 2.0),
+                                        ),
+                                        size(px(mark_w), px((row_h - 4.0).max(2.0))),
+                                    ),
+                                    color.opacity(0.5 + 0.5 * hit.velocity),
+                                )
+                                .corner_radii(px(2.0)),
+                            );
+                        }
+                    },
+                )
+                .absolute()
+                .size_full(),
+            );
+
+        div()
+            .id("drum-editor")
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .v_flex()
+            .on_mouse_move(
+                cx.listener(|this, e: &MouseMoveEvent, _, cx| this.drag_kit_piece(e, cx)),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.drop_kit_piece(window, cx)),
+            )
+            .child(toolbar)
+            .child(spectrum_lane)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .h_flex()
+                    .child(header_column)
+                    .child(lane),
+            )
+            // While a row is dragged, the pointer holds it wherever it is.
+            .children(dragging.map(|_| div().absolute().inset_0().cursor(CursorStyle::ClosedHand)))
+            .into_any_element()
+    }
+}

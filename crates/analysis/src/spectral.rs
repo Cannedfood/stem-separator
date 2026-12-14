@@ -81,6 +81,104 @@ pub fn spectrogram(x: &[f32], sample_rate: u32, nfft: usize, hop: usize) -> Spec
     }
 }
 
+/// A spectrogram on the mel scale, in decibels, laid out `[frame][band]` with the lowest
+/// band first. Frame `t` is centred on `t * hop_s`.
+///
+/// The mel scale spaces the bands as the ear tells pitches apart: about evenly below 1 kHz,
+/// and ever wider above, so that a kick, a snare and a cymbal each get a fair share of the
+/// picture instead of the cymbals taking up most of it, as on a linear frequency axis.
+pub struct MelSpectrogram {
+    pub bands: usize,
+    pub frames: usize,
+    pub hop_s: f64,
+    pub db: Vec<f32>,
+}
+
+impl MelSpectrogram {
+    pub fn frame(&self, t: usize) -> &[f32] {
+        &self.db[t * self.bands..(t + 1) * self.bands]
+    }
+
+    /// The loudest value, for scaling the picture.
+    pub fn max_db(&self) -> f32 {
+        self.db.iter().copied().fold(f32::MIN, f32::max)
+    }
+}
+
+fn hz_to_mel(hz: f64) -> f64 {
+    2595.0 * (1.0 + hz / 700.0).log10()
+}
+
+fn mel_to_hz(mel: f64) -> f64 {
+    700.0 * (10f64.powf(mel / 2595.0) - 1.0)
+}
+
+/// The mel spectrogram of `x`: `bands` triangular bands from `min_hz` to `max_hz` (at most
+/// half the sample rate), a frame every `hop_s` seconds over a window of about 23 ms, short
+/// enough to keep drum hits apart.
+#[profiling::function]
+pub fn mel_spectrogram(
+    x: &[f32],
+    sample_rate: u32,
+    hop_s: f64,
+    bands: usize,
+    min_hz: f64,
+    max_hz: f64,
+) -> MelSpectrogram {
+    let nfft = ((sample_rate as f64 * 0.023) as usize)
+        .next_power_of_two()
+        .max(256);
+    let hop = ((sample_rate as f64 * hop_s).round() as usize).max(1);
+    let spec = spectrogram(x, sample_rate, nfft, hop);
+    let max_hz = max_hz.min(sample_rate as f64 / 2.0);
+    let (lo, hi) = (hz_to_mel(min_hz), hz_to_mel(max_hz));
+    // Band b spans edges b to b + 2 and peaks at edge b + 1.
+    let edges: Vec<f64> = (0..bands + 2)
+        .map(|i| mel_to_hz(lo + (hi - lo) * i as f64 / (bands + 1) as f64) / spec.bin_hz)
+        .collect();
+    // Bins and weights of each band. A band narrower than a bin (the lowest ones) takes the
+    // two bins around its centre instead, so that it is not left empty.
+    let filters: Vec<Vec<(usize, f32)>> = (0..bands)
+        .map(|b| {
+            let (left, centre, right) = (edges[b], edges[b + 1], edges[b + 2]);
+            let mut weights: Vec<(usize, f32)> = (left.ceil() as usize..=right.floor() as usize)
+                .filter(|k| *k < spec.bins)
+                .filter_map(|k| {
+                    let f = k as f64;
+                    let w = if f <= centre {
+                        (f - left) / (centre - left)
+                    } else {
+                        (right - f) / (right - centre)
+                    };
+                    (w > 0.0).then_some((k, w as f32))
+                })
+                .collect();
+            if weights.is_empty() {
+                let k = (centre.floor() as usize).min(spec.bins - 2);
+                let frac = (centre - k as f64).clamp(0.0, 1.0) as f32;
+                weights = vec![(k, 1.0 - frac), (k + 1, frac)];
+            }
+            weights
+        })
+        .collect();
+    let mut db = Vec::with_capacity(spec.frames * bands);
+    for t in 0..spec.frames {
+        let frame = spec.frame(t);
+        for weights in &filters {
+            let (sum, total) = weights.iter().fold((0f32, 0f32), |(s, w), (k, wk)| {
+                (s + frame[*k] * frame[*k] * wk, w + wk)
+            });
+            db.push(power_to_db(sum / total.max(1e-9)));
+        }
+    }
+    MelSpectrogram {
+        bands,
+        frames: spec.frames,
+        hop_s: spec.hop_s,
+        db,
+    }
+}
+
 /// Spectral peaks of one frame within `[fmin, fmax]`: `(frequency in Hz, magnitude)`, with the
 /// frequency refined by parabolic interpolation.
 fn peaks(spec: &Spectrogram, t: usize, fmin: f64, fmax: f64, out: &mut Vec<(f64, f32)>) {
@@ -219,6 +317,26 @@ mod tests {
         let mut top = order[..3].to_vec();
         top.sort();
         assert_eq!(top, [0, 4, 7]);
+    }
+
+    #[test]
+    fn a_tone_lights_up_the_band_of_its_pitch() {
+        // A4 and A6: the higher tone sits in a higher band, and each band near a tone is
+        // louder than the bands far from both.
+        let x = testing::tones(&[69.0], 1.0, 44100, 0.0);
+        let mel = mel_spectrogram(&x, 44100, 0.01, 64, 30.0, 16000.0);
+        let loudest = |frame: &[f32]| {
+            (0..frame.len())
+                .max_by(|a, b| frame[*a].total_cmp(&frame[*b]))
+                .unwrap()
+        };
+        let a4 = loudest(mel.frame(mel.frames / 2));
+        let x = testing::tones(&[93.0], 1.0, 44100, 0.0);
+        let a6 = loudest(mel_spectrogram(&x, 44100, 0.01, 64, 30.0, 16000.0).frame(50));
+        assert!(a6 > a4 + 10, "A4 in band {a4}, A6 in band {a6}");
+        assert!((mel.frames as f64 * mel.hop_s - 1.0).abs() < 0.02);
+        // Every band has a value, the lowest ones included.
+        assert!(mel.db.iter().all(|v| v.is_finite()));
     }
 
     #[test]

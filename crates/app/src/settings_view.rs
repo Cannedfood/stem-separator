@@ -17,6 +17,8 @@ use stem_core::settings::{LibraryFolder, STEMS_FOLDER, default_models_dir, free_
 use stem_separation::app_data::{self, AppData};
 use stem_separation::models::{ANALYSIS_MODELS, CATALOG, CatalogEntry, ModelManifest, is_url};
 
+use stem_core::drum_kit::NoteMap;
+
 use crate::actions::{ActionId, Step, tip};
 use crate::backend::{Backend, ModelState, model_state};
 use crate::wizard::{
@@ -87,6 +89,8 @@ pub struct SettingsView {
     ram_percent: u32,
     /// What the arrow keys move the playhead by.
     arrow_step: Step,
+    /// Which note stands for which piece of a drum kit.
+    drum_notes: NoteMap,
     source: Entity<InputState>,
     error: Option<String>,
     focus: FocusHandle,
@@ -153,6 +157,7 @@ impl SettingsView {
             cores_percent: settings.queue.cores_percent,
             ram_percent: settings.queue.ram_percent,
             arrow_step: Step::from_key(&settings.arrow_step),
+            drum_notes: NoteMap::from_key(&settings.drum_notes),
             source,
             delete: AppData::default(),
             delete_armed: false,
@@ -209,6 +214,9 @@ impl SettingsView {
         s.queue.ram_percent = self.ram_percent;
         if Step::from_key(&s.arrow_step) != self.arrow_step {
             s.arrow_step = self.arrow_step.key().into();
+        }
+        if NoteMap::from_key(&s.drum_notes) != self.drum_notes {
+            s.drum_notes = self.drum_notes.key().into();
         }
         // Leave an untouched setting as it was written, so "no change" is recognised.
         if device_choice(&s.separation.device).0 != self.device {
@@ -1037,7 +1045,23 @@ impl Render for SettingsView {
                                 "When off, use \"Analyse\" in a song's data dialog. A tempo map you made yourself is never replaced automatically.",
                             )),
                     )
-                    .children(analysis_rows),
+                    .children(analysis_rows)
+                    .child(
+                        div()
+                            .v_flex()
+                            .gap_1()
+                            .child(div().text_sm().child("Drum hits are written as the notes of"))
+                            .child(div().h_flex().flex_wrap().gap_2().children(NoteMap::ALL.into_iter().enumerate().map(|(i, map)| {
+                                let b = Button::new(("drum-notes", i)).small().label(map.name());
+                                (if map == self.drum_notes { b.primary() } else { b }).on_click(cx.listener(move |this, _, _, cx| {
+                                    this.drum_notes = map;
+                                    cx.notify();
+                                }))
+                            })))
+                            .child(div().text_xs().text_color(muted_fg).child(
+                                "The kit a song's drums start with, and the pieces offered when adding one in the drum editor, which can also change this. Each song keeps the notes its kit was given; where both maps have a piece, it is on the same note.",
+                            )),
+                    ),
             )
             .child(
                 div()

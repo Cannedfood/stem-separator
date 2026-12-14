@@ -6,9 +6,7 @@ use std::path::Path;
 use anyhow::{Result, anyhow};
 use midly::num::{u4, u7, u15, u24, u28};
 use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
-use stem_core::store::{
-    DRUM_CRASH, DRUM_HAT, DRUM_KICK, DRUM_OPEN_HAT, DRUM_RIDE, DRUM_SNARE, DRUM_TOM, Note,
-};
+use stem_core::store::Note;
 use stem_core::tempo::TempoMap;
 
 use crate::key::NOTE_NAMES;
@@ -23,20 +21,6 @@ pub fn note_name(pitch: u8) -> String {
         NOTE_NAMES[pitch as usize % 12],
         pitch as i32 / 12 - 1
     )
-}
-
-/// Name of a drum hit by its General MIDI number.
-pub fn drum_name(pitch: u8) -> &'static str {
-    match pitch {
-        DRUM_KICK => "Kick",
-        DRUM_SNARE => "Snare",
-        DRUM_HAT => "Hi-hat",
-        DRUM_OPEN_HAT => "Open hi-hat",
-        DRUM_CRASH => "Crash",
-        DRUM_TOM => "Tom",
-        DRUM_RIDE => "Ride",
-        _ => "Drum",
-    }
 }
 
 /// General MIDI instrument for a stem (0-based program number).
@@ -253,7 +237,6 @@ mod tests {
         assert_eq!(note_name(60), "C4");
         assert_eq!(note_name(28), "E1");
         assert_eq!(note_name(70), "Bb4");
-        assert_eq!(drum_name(DRUM_SNARE), "Snare");
     }
 
     #[test]

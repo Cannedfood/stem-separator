@@ -16,25 +16,29 @@ use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use stem_analysis::Overwrite;
-use stem_analysis::midi::{drum_name, note_name};
+use stem_analysis::midi::note_name;
 use stem_audio::encode::StemFormat;
 use stem_audio::engine::effective_gains;
 use stem_audio::export::{Export, ExportStem, Target};
 use stem_audio::loader;
 use stem_audio::peaks::Peaks;
+use stem_core::drum_kit::KitPiece;
 use stem_core::jobs::{JobStatus, format_eta};
 use stem_core::stem_layout;
 use stem_core::store::song_files::{OriginalMix, Practice};
-use stem_core::store::{
-    Analysis, Check, Chord, DRUM_CRASH, DRUM_HAT, DRUM_KICK, DRUM_OPEN_HAT, DRUM_RIDE, DRUM_SNARE,
-    DRUM_TOM, KeyChange, NO_CHORD, Section, Track, Word,
-};
+use stem_core::store::{Analysis, Check, Chord, KeyChange, NO_CHORD, Note, Section, Track, Word};
 use stem_core::tempo::{GridKind, GridLevel, GridLine, Position, TempoMap};
 use stem_core::{harmony, settings, theory};
 use stem_separation::models::CATALOG;
 
 use crate::actions::{ActionId, Step, tip};
 use crate::backend::{Backend, format_time};
+
+mod drum_editor;
+mod spectrum;
+
+use drum_editor::DrumEdit;
+use spectrum::Spectrum;
 
 /// How far Left and Right move the playhead.
 const SEEK_STEP_S: f64 = 5.0;
@@ -82,6 +86,7 @@ impl DawView {
             ActionId::ExportTracks => self.open_export_dialog(window, cx),
             ActionId::ToggleNotes => self.toggle_all_notes(cx),
             ActionId::ToggleLyrics => self.toggle_lyrics(cx),
+            ActionId::EditDrums => self.toggle_drum_editor(window, cx),
             ActionId::ToggleClick => self.toggle_click(cx),
             ActionId::ToggleCountIn => self.toggle_count_in(cx),
             ActionId::ClickQuieter => self.step_click_volume(-1, cx),
@@ -409,10 +414,15 @@ struct StemUi {
     color: Hsla,
     /// Detected time ranges in which the stem plays.
     active: Rc<Vec<(f64, f64)>>,
-    /// Detected notes (drums: hits), ordered by start.
+    /// The stem's file (the music file for the original recording).
+    path: std::path::PathBuf,
+    /// Detected notes (drums: hits drawn by hand), ordered by start.
     notes: Rc<Vec<StemNote>>,
-    /// The track shows its notes instead of the waveform.
-    view_notes: bool,
+    /// The drums: the pieces of the kit, a row each, top row first.
+    kit: Rc<Vec<KitPiece>>,
+    /// What the track shows.
+    view: TrackView,
+    spectrum: SpectrumState,
     /// Vocals: the lyrics lane under the track is shown.
     show_lyrics: bool,
     /// What the quality checks found about this stem.
@@ -432,9 +442,70 @@ struct StemNote {
     velocity: f32,
 }
 
+impl StemNote {
+    fn to_note(self, stem: &str) -> Note {
+        Note {
+            stem: stem.to_string(),
+            start_s: self.start_s,
+            end_s: self.end_s,
+            pitch: self.pitch,
+            velocity: self.velocity as f64,
+        }
+    }
+}
+
+/// What a track shows in its lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrackView {
+    Wave,
+    /// The notes, or the hits of the drums.
+    Notes,
+    /// Which frequencies sound when (`spectrum`).
+    Spectrum,
+}
+
+impl TrackView {
+    /// As the song files have it.
+    fn key(self) -> &'static str {
+        match self {
+            Self::Wave => "wave",
+            Self::Notes => "notes",
+            Self::Spectrum => "spectrum",
+        }
+    }
+
+    fn from_key(key: &str) -> Self {
+        match key {
+            "notes" => Self::Notes,
+            "spectrum" => Self::Spectrum,
+            _ => Self::Wave,
+        }
+    }
+}
+
+/// The spectrum of a track, made the first time it is shown.
+#[derive(Clone)]
+enum SpectrumState {
+    NotMade,
+    Making,
+    Ready(Arc<Spectrum>),
+    Failed(String),
+}
+
 impl StemUi {
     fn silent(&self) -> bool {
         self.findings.iter().any(|c| c.kind == "silent")
+    }
+
+    /// The drums: their hits are drawn by hand, a row per piece of the kit.
+    fn is_drums(&self) -> bool {
+        self.name == "drums" && !self.original
+    }
+
+    /// Whether the track can show notes: it has some, or it is the drums, whose hits can
+    /// be drawn.
+    fn has_notes(&self) -> bool {
+        !self.notes.is_empty() || self.is_drums()
     }
 }
 
@@ -661,6 +732,8 @@ pub struct DawView {
     selected_event_bar: Option<u32>,
     selected_chord: Option<i64>,
     drag: Option<Drag>,
+    /// The editor of the drum hits, in place of the tracks, while it is open.
+    drum_edit: Option<DrumEdit>,
 
     bpm_input: Entity<InputState>,
     signature_input: Entity<InputState>,
@@ -809,6 +882,7 @@ impl DawView {
             scroll_s: 0.0,
             fit_pending: false,
             lane_bounds: Rc::new(Cell::new(Bounds::default())),
+            drum_edit: None,
             selection: None,
             selected_section: None,
             deselect_on_release: None,
@@ -906,6 +980,7 @@ impl DawView {
         self.load_generation += 1;
         self.stems.clear();
         self.stem_subscriptions.clear();
+        self.drum_edit = None;
         self.original_error = None;
         if !again {
             self.selection = None;
@@ -1085,6 +1160,8 @@ impl DawView {
     ) {
         self.duration_s = load.song.frames as f64 / load.song.sample_rate as f64;
         self.stem_subscriptions.clear();
+        // The tracks are made anew: the editor would point at one that is gone.
+        self.drum_edit = None;
         self.original_error = load.original_error();
         let mut tracks: Vec<stem_core::store::Stem> =
             separation.map(|s| s.stems.clone()).unwrap_or_default();
@@ -1165,8 +1242,11 @@ impl DawView {
                     },
                     original: load.original() == Some(i),
                     active: Rc::new(Vec::new()),
+                    path: stem.path.clone(),
                     notes: Rc::new(Vec::new()),
-                    view_notes: stem.view == "notes",
+                    kit: Rc::new(Vec::new()),
+                    view: TrackView::from_key(&stem.view),
+                    spectrum: SpectrumState::NotMade,
                     show_lyrics: stem.show_lyrics,
                     findings: Vec::new(),
                     unfolded: false,
@@ -1211,6 +1291,41 @@ impl DawView {
     }
 
     /// Picks up waveforms that grew since the last look (stems without cached peaks).
+    /// Starts making the spectrum of track `i` in the background, if it has none yet.
+    fn ensure_spectrum(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(stem) = self.stems.get_mut(i) else {
+            return;
+        };
+        if !matches!(stem.spectrum, SpectrumState::NotMade) {
+            return;
+        }
+        stem.spectrum = SpectrumState::Making;
+        let path = stem.path.clone();
+        let generation = self.load_generation;
+        let task = cx.background_spawn({
+            let path = path.clone();
+            async move { spectrum::compute(&path) }
+        });
+        cx.spawn(async move |this, cx| {
+            let made = task.await;
+            this.update(cx, |this, cx| {
+                // Unless another song was opened in the meantime.
+                if this.load_generation != generation {
+                    return;
+                }
+                if let Some(stem) = this.stems.get_mut(i).filter(|s| s.path == path) {
+                    stem.spectrum = match made {
+                        Ok(spectrum) => SpectrumState::Ready(Arc::new(spectrum)),
+                        Err(e) => SpectrumState::Failed(format!("{e:#}")),
+                    };
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     #[profiling::function]
     fn refresh_peaks(&mut self, load: &loader::SongLoad) {
         for (i, stem) in self.stems.iter_mut().enumerate().take(load.stem_count()) {
@@ -1264,6 +1379,15 @@ impl DawView {
                 .filter(|c| c.stem == stem.name)
                 .cloned()
                 .collect();
+        }
+        // The drums show their kit; the others have none.
+        let kits: Vec<Option<Vec<KitPiece>>> = self
+            .stems
+            .iter()
+            .map(|s| s.is_drums().then(|| self.kit_for(&s.name, &s.notes)))
+            .collect();
+        for (stem, kit) in self.stems.iter_mut().zip(kits) {
+            stem.kit = Rc::new(kit.unwrap_or_default());
         }
     }
 
@@ -1413,7 +1537,7 @@ impl DawView {
                 track.id,
                 &self.model,
                 &stem.name,
-                if stem.view_notes { "notes" } else { "wave" },
+                stem.view.key(),
                 stem.show_lyrics,
             )
         {
@@ -1421,9 +1545,9 @@ impl DawView {
         }
     }
 
-    fn set_stem_view(&mut self, i: usize, notes: bool, cx: &mut Context<Self>) {
+    fn set_stem_view(&mut self, i: usize, view: TrackView, cx: &mut Context<Self>) {
         if let Some(stem) = self.stems.get_mut(i) {
-            stem.view_notes = notes;
+            stem.view = view;
         }
         self.save_stem_view(i);
         cx.notify();
@@ -1433,11 +1557,17 @@ impl DawView {
     /// of them show notes already.
     fn toggle_all_notes(&mut self, cx: &mut Context<Self>) {
         let with_notes: Vec<usize> = (0..self.stems.len())
-            .filter(|i| !self.stems[*i].notes.is_empty())
+            .filter(|i| self.stems[*i].has_notes())
             .collect();
-        let all = with_notes.iter().all(|i| self.stems[*i].view_notes);
+        let all = with_notes
+            .iter()
+            .all(|i| self.stems[*i].view == TrackView::Notes);
         for i in with_notes {
-            self.stems[i].view_notes = !all;
+            self.stems[i].view = if all {
+                TrackView::Wave
+            } else {
+                TrackView::Notes
+            };
             self.save_stem_view(i);
         }
         cx.notify();
@@ -5488,10 +5618,15 @@ impl DawView {
         let active = stem.active.clone();
         let p = paint.clone();
 
-        let is_drums = stem.name == "drums";
+        let is_drums = stem.is_drums();
         let is_vocals = stem.name == "vocals";
-        let has_notes = !stem.notes.is_empty();
-        let view_notes = stem.view_notes && has_notes;
+        let has_notes = stem.has_notes();
+        let view = match stem.view {
+            TrackView::Notes if !has_notes => TrackView::Wave,
+            view => view,
+        };
+        let view_notes = view == TrackView::Notes;
+        let spectrum = (view == TrackView::Spectrum).then(|| stem.spectrum.clone());
         let has_lyrics = !self.lyrics.is_empty();
 
         // What the checks found, named in a word; the full text is in the tooltip.
@@ -5565,39 +5700,61 @@ impl DawView {
                 cx.notify();
             }));
 
-        // What the lane shows. One of these at a time; more kinds of view can join the group.
+        // What the lane shows, one of these at a time.
+        let views = [TrackView::Notes, TrackView::Wave, TrackView::Spectrum];
         let view_group = ButtonGroup::new(("view", i))
             .xsmall()
-            .child({
-                let b = Button::new("notes")
-                    .label(if is_drums { "Hits" } else { "Notes" })
-                    .tooltip(if has_notes {
-                        "Show the detected notes (N switches all tracks)"
-                    } else {
-                        "No notes detected yet: analyse the song in Analysis"
-                    })
-                    .disabled(!has_notes)
-                    .selected(view_notes);
-                if view_notes {
-                    filled(b.primary(), true, cx)
+            .children(views.iter().enumerate().map(|(k, v)| {
+                let (label, tooltip) = match v {
+                    TrackView::Notes if is_drums => (
+                        "Hits",
+                        "Show the drum hits, a row per piece of the kit (N switches all tracks)",
+                    ),
+                    TrackView::Notes if has_notes => {
+                        ("Notes", "Show the detected notes (N switches all tracks)")
+                    }
+                    TrackView::Notes => (
+                        "Notes",
+                        "No notes detected yet: analyse the song in Analysis",
+                    ),
+                    TrackView::Wave => ("Wave", "Show the waveform"),
+                    TrackView::Spectrum => (
+                        "Spectrum",
+                        "Show which frequencies sound when: low at the bottom, high at the \
+                         top, loud is bright",
+                    ),
+                };
+                let on = *v == view;
+                let b = Button::new(v.key())
+                    .label(label)
+                    .tooltip(tooltip)
+                    .disabled(*v == TrackView::Notes && !has_notes)
+                    .selected(on);
+                if on {
+                    filled(b.primary(), k == 0, cx)
                 } else {
                     b
                 }
-            })
-            .child({
-                let b = Button::new("wave")
-                    .label("Wave")
-                    .tooltip("Show the waveform")
-                    .selected(!view_notes);
-                if view_notes {
-                    b
-                } else {
-                    filled(b.primary(), false, cx)
-                }
-            })
+            }))
             .on_click(cx.listener(move |this, clicked: &Vec<usize>, _, cx| {
-                this.set_stem_view(i, clicked.contains(&0), cx);
+                if let Some(v) = clicked.first().and_then(|k| views.get(*k)) {
+                    this.set_stem_view(i, *v, cx);
+                }
             }));
+        let edit_button = is_drums.then(|| {
+            Button::new(("edit-drums", i))
+                .xsmall()
+                .label("Edit")
+                .tooltip(tip(
+                    "Draw the hits, and change the pieces of the kit and their MIDI notes",
+                    ActionId::EditDrums,
+                    cx,
+                ))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_drum_editor(i, window, cx);
+                    cx.notify();
+                }))
+        });
 
         let lyrics_shown = if has_lyrics {
             stem.show_lyrics
@@ -5664,6 +5821,8 @@ impl DawView {
                             .child(capitalize(&stem.name)),
                     )
                     .children(finding_mark)
+                    .children(edit_button)
+                    .children(lyrics_button)
                     .child(mix_group),
             )
             .child(
@@ -5716,7 +5875,6 @@ impl DawView {
                     .h_flex()
                     .gap_2()
                     .child(view_group)
-                    .children(lyrics_button)
                     .child(div().flex_1())
                     .children(fold_button)
             });
@@ -5741,55 +5899,28 @@ impl DawView {
         // Where a pitch sits in the lane, as a share of its height (centre of its row).
         let pitch_y =
             move |pitch: u8| (high.saturating_sub(pitch.clamp(low, high)) as f32 + 0.5) / rows;
-        // A row per piece of the kit, from the cymbals down to the kick: hi-hat, snare and
-        // kick always, the others if the song has them. An open hi-hat is a wider mark in
-        // the row of the hi-hat.
-        let row_of = |pitch: u8| {
-            if pitch == DRUM_OPEN_HAT {
-                DRUM_HAT
-            } else {
-                pitch
-            }
+        // A row per piece of the kit, in the kit's order.
+        let kit = stem.kit.clone();
+        let drum_row_count = kit.len().max(1) as f32;
+        let drum_row = {
+            let kit = kit.clone();
+            move |pitch: u8| kit.iter().position(|k| k.pitch == pitch).map(|r| r as f32)
         };
-        let drum_rows: Vec<u8> = [
-            DRUM_CRASH, DRUM_RIDE, DRUM_HAT, DRUM_TOM, DRUM_SNARE, DRUM_KICK,
-        ]
-        .into_iter()
-        .filter(|row| {
-            matches!(*row, DRUM_HAT | DRUM_SNARE | DRUM_KICK)
-                || (is_drums && notes.iter().any(|n| row_of(n.pitch) == *row))
-        })
-        .collect();
-        let drum_row_count = drum_rows.len() as f32;
-        let drum_row = move |pitch: u8| {
-            drum_rows
-                .iter()
-                .position(|row| *row == row_of(pitch))
-                .unwrap_or(drum_rows.len() - 1) as f32
-        };
-        let drum_width = |pitch: u8| if pitch == DRUM_OPEN_HAT { 4.0 } else { 1.5 };
 
         // Names: every note that is wide enough, the pieces of the kit once at the left.
         let width = self.lane_width();
         let mut labels: Vec<Div> = Vec::new();
         if view_notes && is_drums {
-            for pitch in [
-                DRUM_CRASH, DRUM_RIDE, DRUM_HAT, DRUM_TOM, DRUM_SNARE, DRUM_KICK,
-            ] {
-                let row = drum_row(pitch);
-                // A piece the song does not have has no row (it falls onto the last one).
-                if pitch != DRUM_KICK && row == drum_row_count - 1.0 {
-                    continue;
-                }
+            for (row, piece) in kit.iter().enumerate() {
                 labels.push(
                     div()
                         .absolute()
                         .left(px(4.0))
-                        .top(relative(row / drum_row_count))
-                        .mt(px(1.0))
+                        .top(relative(row as f32 / drum_row_count))
                         .text_size(px(10.0))
+                        .line_height(px(11.0))
                         .text_color(muted_fg)
-                        .child(drum_name(pitch)),
+                        .child(piece.name.clone()),
                 );
             }
         } else if view_notes {
@@ -5856,7 +5987,11 @@ impl DawView {
                         let mid = bounds.origin.y + px(h / 2.0);
                         let half = h / 2.0 - 3.0;
                         let frames_per_px = rate / p.pps;
-                        // grid below the waveform
+                        // The spectrum fills the lane, the grid over it; otherwise the grid
+                        // is below the waveform.
+                        if let Some(SpectrumState::Ready(spectrum)) = &spectrum {
+                            spectrum.paint(&p, bounds, window);
+                        }
                         p.paint(bounds, window, false, true);
                         // a strip along the top wherever the stem plays
                         for (start, end) in active.iter() {
@@ -5877,7 +6012,7 @@ impl DawView {
                         } else {
                             color
                         };
-                        let mut x = 0.0f32;
+                        let mut x = if spectrum.is_some() { w } else { 0.0f32 };
                         while x < w {
                             let f0 = (p.scroll_s + x as f64 / p.pps) * rate;
                             if let Some((lo, hi)) =
@@ -5904,15 +6039,18 @@ impl DawView {
                                 if x < -3.0 || x > w {
                                     continue;
                                 }
-                                let mark = (row_h - 5.0).max(3.0) * (0.35 + 0.65 * n.velocity);
-                                let bottom = (drum_row(n.pitch) + 1.0) * row_h - 2.0;
+                                let Some(row) = drum_row(n.pitch) else {
+                                    continue;
+                                };
+                                let mark = (row_h - 3.0).max(2.0) * (0.35 + 0.65 * n.velocity);
+                                let bottom = (row + 1.0) * row_h - 1.0;
                                 window.paint_quad(fill(
                                     Bounds::new(
                                         point(
                                             bounds.origin.x + px(x),
                                             bounds.origin.y + px(bottom - mark),
                                         ),
-                                        size(px(drum_width(n.pitch)), px(mark)),
+                                        size(px(2.0), px(mark)),
                                     ),
                                     color,
                                 ));
@@ -6720,6 +6858,11 @@ impl Render for DawView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_click_track();
         self.sync_inputs(window, cx);
+        for i in 0..self.stems.len() {
+            if self.stems[i].view == TrackView::Spectrum {
+                self.ensure_spectrum(i, cx);
+            }
+        }
         let playing = self.backend.transport.is_playing();
         if self.fit_pending && self.lane_bounds.get().size.width > px(1.0) {
             self.fit_pending = false;
@@ -6768,7 +6911,9 @@ impl Render for DawView {
         {
             timeline = timeline.child(self.render_original_missing(why, cx));
         }
-        if playable {
+        if playable && self.drum_edit.is_some() {
+            timeline = timeline.child(self.render_drum_editor(&paint, cx));
+        } else if playable {
             // The original recording is the last track of the song and the first lane.
             let original = self.stems.iter().position(|s| s.original);
             let stems = (0..self.stems.len()).filter(|i| Some(*i) != original);

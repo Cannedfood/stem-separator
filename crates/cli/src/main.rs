@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow, bail};
 use stem_audio::engine::{Engine, Song};
 use stem_audio::loader;
+use stem_core::drum_kit::NoteMap;
 use stem_core::jobs::JobHandle;
 use stem_core::{Settings, Store, scanner};
 use stem_separation::{Demucs, Device, models, pipeline};
@@ -408,12 +409,16 @@ fn main() -> Result<()> {
             stems.dedup();
             for stem in stems {
                 let of_stem: Vec<_> = notes.iter().filter(|n| n.stem == stem).collect();
+                let kit = store.drum_kit(id, stem)?.unwrap_or_default();
                 let first: Vec<String> = of_stem
                     .iter()
                     .take(16)
                     .map(|n| {
                         if stem == "drums" {
-                            stem_analysis::midi::drum_name(n.pitch).to_string()
+                            kit.iter()
+                                .find(|k| k.pitch == n.pitch)
+                                .map(|k| k.name.clone())
+                                .unwrap_or_else(|| NoteMap::GeneralMidi.name_of(n.pitch))
                         } else {
                             stem_analysis::midi::note_name(n.pitch)
                         }

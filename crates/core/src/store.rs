@@ -277,8 +277,8 @@ pub struct Beat {
     pub downbeat: bool,
 }
 
-/// A detected note of one stem. For the drums, `pitch` is the General MIDI drum number
-/// ([`DRUM_KICK`], [`DRUM_SNARE`], [`DRUM_HAT`]).
+/// A note of one stem: detected, or for the drums a hit drawn by hand, whose `pitch` is the
+/// note of its piece of the kit (see [`crate::drum_kit`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Note {
     /// In `notes.json` the notes are grouped by stem instead.
@@ -291,16 +291,6 @@ pub struct Note {
     /// Loudness from 0 to 1.
     pub velocity: f64,
 }
-
-pub const DRUM_KICK: u8 = 36;
-pub const DRUM_SNARE: u8 = 38;
-pub const DRUM_HAT: u8 = 42;
-/// An open hi-hat and a crash cymbal: kinds of [`DRUM_HAT`] that ring.
-pub const DRUM_OPEN_HAT: u8 = 46;
-pub const DRUM_CRASH: u8 = 49;
-/// A tom of any size, and a ride cymbal.
-pub const DRUM_TOM: u8 = 45;
-pub const DRUM_RIDE: u8 = 51;
 
 /// From `start_s` on (until the next change) the song is in `key`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

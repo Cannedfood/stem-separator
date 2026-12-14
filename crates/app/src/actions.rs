@@ -89,6 +89,7 @@ pub enum ActionId {
     ZoomFit,
     ToggleNotes,
     ToggleLyrics,
+    EditDrums,
     ToggleSidebar,
     // Song
     OpenStems,
@@ -471,6 +472,15 @@ fn build() -> Vec<ActionInfo> {
         &["l"],
     )
     .explain("Under the vocal track.");
+    list.add(
+        EditDrums,
+        "edit-drums",
+        "Draw the drum hits",
+        g,
+        Main,
+        &["d"],
+    )
+    .explain("Opens the editor of the drum hits in place of the tracks, or closes it again.");
     list.add(
         ToggleSidebar,
         "sidebar",
