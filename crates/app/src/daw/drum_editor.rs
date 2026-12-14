@@ -611,7 +611,7 @@ impl DawView {
                     })),
             );
 
-        // A header per row: a handle to drag it by, name, note, remove.
+        // A header per row, at its top: a handle to drag it by, name, note, remove.
         let rows = kit.len();
         let dragging = edit.dragging;
         let accent = theme.primary;
@@ -624,8 +624,10 @@ impl DawView {
                 .flex_1()
                 .min_h(px(MIN_ROW_H))
                 .h_flex()
+                .items_start()
                 .gap_1()
                 .pr_1()
+                .pt(px(2.0))
                 .border_b_1()
                 .border_color(border)
                 .when(held, |d| d.opacity(0.5))
@@ -636,8 +638,8 @@ impl DawView {
                         .w(px(18.0))
                         .h_full()
                         .flex()
-                        .items_center()
                         .justify_center()
+                        .pt(px(2.0))
                         .text_color(muted_fg)
                         .cursor(CursorStyle::OpenHand)
                         .hover(|s| s.bg(theme.list_hover))
