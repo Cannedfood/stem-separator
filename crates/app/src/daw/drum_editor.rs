@@ -38,6 +38,16 @@ const CUSTOM: &str = "Custom instrument";
 type Choice = SelectState<SearchableVec<SharedString>>;
 
 /// The open editor.
+/// A left drag along a row of the drum editor. It draws if it began where there was no hit,
+/// and takes hits away if it began on one, as one click there would.
+#[derive(Clone, Copy)]
+struct Paint {
+    pitch: u8,
+    erase: bool,
+    /// Where the pointer was last, in pixels across the lane.
+    last_x: f32,
+}
+
 pub(super) struct DrumEdit {
     /// The track whose hits are drawn.
     pub(super) stem: usize,
@@ -51,6 +61,8 @@ pub(super) struct DrumEdit {
     /// A row being dragged to another place: the row, and the gap it would go into (0 is
     /// above the first row, the number of rows below the last).
     dragging: Option<(usize, usize)>,
+    /// A left drag along a row, drawing or taking away hits wherever it passes.
+    painting: Option<Paint>,
     /// Where the rows are on screen, for telling which one was clicked.
     rows_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Those of the lists of choices, for as long as the editor is open.
@@ -148,6 +160,7 @@ impl DawView {
             map: map_choice,
             confirm_remove: None,
             dragging: None,
+            painting: None,
             rows_bounds: Rc::default(),
             _choices: subscriptions,
             _rows: Vec::new(),
@@ -222,6 +235,13 @@ impl DawView {
 
     /// Changes the kit and the hits of the edited track and saves both.
     fn edit_drums(&mut self, f: impl FnOnce(&mut Vec<KitPiece>, &mut Vec<StemNote>)) {
+        self.change_drums(f);
+        self.save_drums();
+    }
+
+    /// Changes the kit and the hits of the edited track without saving them (as a drag does
+    /// until it ends).
+    fn change_drums(&mut self, f: impl FnOnce(&mut Vec<KitPiece>, &mut Vec<StemNote>)) {
         let Some(i) = self.drum_edit.as_ref().map(|e| e.stem) else {
             return;
         };
@@ -234,7 +254,16 @@ impl DawView {
         hits.sort_by(|a, b| a.start_s.total_cmp(&b.start_s).then(a.pitch.cmp(&b.pitch)));
         stem.kit = Rc::new(kit);
         stem.notes = Rc::new(hits);
-        let stem = &self.stems[i];
+    }
+
+    /// Saves the kit and the hits of the edited track.
+    fn save_drums(&self) {
+        let Some(i) = self.drum_edit.as_ref().map(|e| e.stem) else {
+            return;
+        };
+        let Some(stem) = self.stems.get(i) else {
+            return;
+        };
         if let Some(track) = &self.track {
             let notes: Vec<Note> = stem.notes.iter().map(|h| h.to_note(&stem.name)).collect();
             if let Err(e) = self
@@ -455,19 +484,90 @@ impl DawView {
             })
             .map(|(i, _)| i);
         match hit {
-            Some(at) => self.edit_drums(|_, hits| {
+            Some(at) => self.change_drums(|_, hits| {
                 hits.remove(at);
             }),
-            None => self.edit_drums(|_, hits| {
-                hits.push(StemNote {
-                    start_s: t,
-                    end_s: t + HIT_S,
-                    pitch,
-                    velocity: DRAWN_VELOCITY,
-                });
+            None => self.change_drums(|_, hits| {
+                hits.push(drawn_hit(t, pitch));
             }),
         }
+        // Dragging on goes on doing the same along the row; saved when it ends.
+        if let Some(edit) = &mut self.drum_edit {
+            edit.painting = Some(Paint {
+                pitch,
+                erase: hit.is_some(),
+                last_x: x,
+            });
+        }
         cx.notify();
+    }
+
+    /// Draws hits on the grid lines a left drag passes over, or takes away the hits it
+    /// passes over if it began on one.
+    fn paint_drum_rows(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(paint) = self.drum_edit.as_ref().and_then(|e| e.painting) else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            // Let go outside the window.
+            return self.end_paint(cx);
+        }
+        let x = self.lane_x(event.position);
+        let pps = self.pps;
+        let (a, b) = (
+            self.time_at(paint.last_x.min(x)),
+            self.time_at(paint.last_x.max(x)),
+        );
+        let pitch = paint.pitch;
+        if paint.erase {
+            let reach = HIT_PX as f64 / pps;
+            self.change_drums(|_, hits| {
+                hits.retain(|h| h.pitch != pitch || h.start_s < a - reach || h.start_s > b + reach)
+            });
+        } else {
+            // Every grid line passed since the last move, as a quick drag skips some.
+            let mut places: Vec<f64> = if event.modifiers.shift {
+                vec![self.time_at(x)]
+            } else {
+                let mut lines: Vec<f64> = self
+                    .tempo
+                    .grid_lines(a, b, pps, MIN_GRID_PX)
+                    .iter()
+                    .map(|l| l.time)
+                    .collect();
+                lines.push(self.tempo.snap(self.time_at(x), pps, MIN_GRID_PX));
+                lines
+            };
+            let end = self.duration_s.max(0.0);
+            places.retain(|t| (0.0..=end).contains(t));
+            self.change_drums(|_, hits| {
+                for t in places {
+                    let free = !hits.iter().any(|h| {
+                        h.pitch == pitch && (((h.start_s - t) * pps).abs() as f32) < APART_PX
+                    });
+                    if free {
+                        hits.push(drawn_hit(t, pitch));
+                    }
+                }
+            });
+        }
+        if let Some(edit) = &mut self.drum_edit {
+            edit.painting = Some(Paint { last_x: x, ..paint });
+        }
+        cx.notify();
+    }
+
+    /// Ends a drag along a row and saves what it drew.
+    fn end_paint(&mut self, cx: &mut Context<Self>) {
+        if self
+            .drum_edit
+            .as_mut()
+            .and_then(|e| e.painting.take())
+            .is_some()
+        {
+            self.save_drums();
+            cx.notify();
+        }
     }
 
     /// The editor, in place of the tracks.
@@ -511,7 +611,7 @@ impl DawView {
                     .text_xs()
                     .text_color(muted_fg)
                     .child(
-                        "Click a row to add a hit on the grid (with Shift: off the grid), click a hit to take it away; right-click anywhere to move the playhead there.",
+                        "Click or drag along a row to add hits on the grid (with Shift: off the grid), click or drag over hits to take them away; right-click anywhere to move the playhead there.",
                     ),
             )
             .child(
@@ -867,12 +967,16 @@ impl DawView {
             .flex_1()
             .min_h_0()
             .v_flex()
-            .on_mouse_move(
-                cx.listener(|this, e: &MouseMoveEvent, _, cx| this.drag_kit_piece(e, cx)),
-            )
+            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                this.drag_kit_piece(e, cx);
+                this.paint_drum_rows(e, cx);
+            }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.drop_kit_piece(window, cx)),
+                cx.listener(|this, _, window, cx| {
+                    this.drop_kit_piece(window, cx);
+                    this.end_paint(cx);
+                }),
             )
             .child(toolbar)
             .child(spectrum_lane)
@@ -962,6 +1066,16 @@ impl SearchableListDelegate for AddChoices {
             .collect();
         self.shown.push(custom_title(query));
         Task::ready(())
+    }
+}
+
+/// A hit drawn by hand.
+fn drawn_hit(t: f64, pitch: u8) -> StemNote {
+    StemNote {
+        start_s: t,
+        end_s: t + HIT_S,
+        pitch,
+        velocity: DRAWN_VELOCITY,
     }
 }
 
