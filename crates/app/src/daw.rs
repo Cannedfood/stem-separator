@@ -4543,13 +4543,19 @@ impl DawView {
     fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(px(24.0));
         let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
-        if event.modifiers.control || event.modifiers.platform {
-            let factor = (dy as f64 * 0.01).exp();
-            self.zoom_by(factor, self.lane_x(event.position).max(0.0));
-        } else {
+        // As in most audio editors: the wheel zooms around the pointer, Shift+wheel and a
+        // sideways swipe of the touchpad move along the song. Some systems already turn
+        // Shift+wheel into a sideways delta, others do not.
+        if event.modifiers.shift {
             let d = if dx.abs() > dy.abs() { dx } else { dy };
             self.scroll_s -= d as f64 / self.pps;
             self.clamp_view();
+        } else if dx.abs() > dy.abs() {
+            self.scroll_s -= dx as f64 / self.pps;
+            self.clamp_view();
+        } else {
+            let factor = (dy as f64 * 0.01).exp();
+            self.zoom_by(factor, self.lane_x(event.position).max(0.0));
         }
         cx.notify();
     }
