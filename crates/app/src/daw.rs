@@ -5618,6 +5618,24 @@ impl DawView {
         let view = stem.view;
         let view_notes = view.notes && has_notes;
         let spectrum = view.spectrum.then(|| stem.spectrum.clone());
+        // Over the spectrum, whose colours run from black through purple and red to yellow,
+        // notes are cyan with a dark outline, a colour it never has; over the waveform they
+        // are the track's colour.
+        let (note_color, note_outline) = if view.spectrum {
+            (
+                hsla(188.0 / 360.0, 0.9, 0.68, 1.0),
+                Some(hsla(0.0, 0.0, 0.0, 0.85)),
+            )
+        } else {
+            (color, None)
+        };
+        let note_paint = move |bounds: Bounds<Pixels>, opacity: f32| {
+            let q = fill(bounds, note_color.opacity(opacity));
+            match note_outline {
+                Some(outline) => q.border_widths(px(1.0)).border_color(outline),
+                None => q,
+            }
+        };
         let has_lyrics = !self.lyrics.is_empty();
 
         // What the checks found, named in a word; the full text is in the tooltip.
@@ -5957,6 +5975,9 @@ impl DawView {
                         .text_size(px(10.0))
                         .line_height(px(11.0))
                         .text_color(muted_fg)
+                        .when(view.spectrum, |d| {
+                            d.px(px(2.0)).rounded_sm().bg(hsla(0.0, 0.0, 0.0, 0.6))
+                        })
                         .child(piece.name.clone()),
                 );
             }
@@ -5991,6 +6012,12 @@ impl DawView {
                         .mt(px(-16.0))
                         .text_size(px(10.0))
                         .text_color(muted_fg)
+                        .when(view.spectrum, |d| {
+                            d.px(px(2.0))
+                                .rounded_sm()
+                                .bg(hsla(0.0, 0.0, 0.0, 0.6))
+                                .text_color(note_color)
+                        })
                         .child(name),
                 );
                 if labels.len() >= 400 {
@@ -6084,35 +6111,38 @@ impl DawView {
                                 };
                                 let mark = (row_h - 3.0).max(2.0) * (0.35 + 0.65 * n.velocity);
                                 let bottom = (row + 1.0) * row_h - 1.0;
-                                window.paint_quad(fill(
+                                let width = if note_outline.is_some() { 4.0 } else { 2.0 };
+                                window.paint_quad(note_paint(
                                     Bounds::new(
                                         point(
                                             bounds.origin.x + px(x),
                                             bounds.origin.y + px(bottom - mark),
                                         ),
-                                        size(px(2.0), px(mark)),
+                                        size(px(width), px(mark)),
                                     ),
-                                    color,
+                                    1.0,
                                 ));
                             }
                         } else if view_notes {
-                            let bar_h = (h / rows).clamp(2.0, 7.0);
+                            // Outlined, a bar needs room for its fill between the lines.
+                            let min_h = if note_outline.is_some() { 4.0 } else { 2.0 };
+                            let bar_h = (h / rows).clamp(min_h, 7.0);
                             for n in notes.iter() {
                                 let (xa, xb) = (p.x(n.start_s), p.x(n.end_s));
                                 if xb < 0.0 || xa > w {
                                     continue;
                                 }
                                 let (xa, xb) = (xa.max(0.0), xb.min(w));
-                                window.paint_quad(fill(
+                                window.paint_quad(note_paint(
                                     Bounds::new(
                                         point(
                                             bounds.origin.x + px(xa),
                                             bounds.origin.y
                                                 + px(pitch_y(n.pitch) * h - bar_h / 2.0),
                                         ),
-                                        size(px((xb - xa - 1.0).max(1.5)), px(bar_h)),
+                                        size(px((xb - xa - 1.0).max(min_h)), px(bar_h)),
                                     ),
-                                    color.opacity(0.45 + 0.55 * n.velocity),
+                                    0.45 + 0.55 * n.velocity,
                                 ));
                             }
                         }
