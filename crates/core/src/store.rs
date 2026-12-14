@@ -309,16 +309,6 @@ pub struct KeyChange {
     pub key: String,
 }
 
-/// From `start_s` to `end_s` the drums play something close to the beat called `name`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct DrumBeat {
-    pub start_s: f64,
-    pub end_s: f64,
-    pub name: String,
-    /// How close, from 0 (not at all) to 1 (exactly that beat).
-    pub similarity: f64,
-}
-
 /// Something a quality check found. `stem` is empty for a finding about the whole song.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Check {

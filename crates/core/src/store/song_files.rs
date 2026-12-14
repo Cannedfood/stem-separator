@@ -27,7 +27,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{Analysis, Beat, Check, Chord, DrumBeat, KeyChange, Note, Section, StemActivity, Word};
+use super::{Analysis, Beat, Check, Chord, KeyChange, Note, Section, StemActivity, Word};
 use crate::tempo::{SignatureEvent, TempoEvent, TempoMap};
 
 pub const SONG_FILE: &str = "song.json";
@@ -170,9 +170,6 @@ pub struct SongFile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub analysis: Option<Analysis>,
     pub key_changes: Vec<KeyChange>,
-    /// The common drum beats the drums are close to, stretch by stretch.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub drum_beats: Vec<DrumBeat>,
     pub stem_activity: Vec<StemActivity>,
     pub checks: Vec<Check>,
     #[serde(skip_serializing_if = "Practice::is_default")]
@@ -194,7 +191,6 @@ impl Default for SongFile {
             chords: Vec::new(),
             analysis: None,
             key_changes: Vec::new(),
-            drum_beats: Vec::new(),
             stem_activity: Vec::new(),
             checks: Vec::new(),
             practice: Practice::default(),

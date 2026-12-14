@@ -27,7 +27,7 @@ use stem_core::stem_layout;
 use stem_core::store::song_files::{OriginalMix, Practice};
 use stem_core::store::{
     Analysis, Check, Chord, DRUM_CRASH, DRUM_HAT, DRUM_KICK, DRUM_OPEN_HAT, DRUM_RIDE, DRUM_SNARE,
-    DRUM_TOM, DrumBeat, KeyChange, NO_CHORD, Section, Track, Word,
+    DRUM_TOM, KeyChange, NO_CHORD, Section, Track, Word,
 };
 use stem_core::tempo::{GridKind, GridLevel, GridLine, Position, TempoMap};
 use stem_core::{harmony, settings, theory};
@@ -117,8 +117,6 @@ const HEADER_W: f32 = 200.0;
 const RULER_H: f32 = 26.0;
 const TEMPO_H: f32 = 24.0;
 const SECTION_H: f32 = 28.0;
-/// Height of the lane of the drum beats.
-const ANALYSIS_H: f32 = 24.0;
 const CHORD_H: f32 = 24.0;
 /// Height of the row under the chords that names the progressions known by a name; only
 /// there in a song that has one.
@@ -629,8 +627,6 @@ pub struct DawView {
     chords: Vec<Chord>,
     /// Stretches in different keys; empty if the song stays in one.
     key_changes: Vec<KeyChange>,
-    /// The common drum beats the drums are close to, stretch by stretch.
-    drum_beats: Vec<DrumBeat>,
     /// What the chords say when read against the key (`harmony_reading`), with a
     /// fingerprint of everything it was read from: it is read again only when that changed.
     reading: RefCell<Option<(u64, Rc<theory::Reading>)>>,
@@ -800,7 +796,6 @@ impl DawView {
             analysis: None,
             chords: Vec::new(),
             key_changes: Vec::new(),
-            drum_beats: Vec::new(),
             reading: RefCell::new(None),
             lyrics: Rc::new(Vec::new()),
             lyrics_info: None,
@@ -924,7 +919,6 @@ impl DawView {
         self.analysis = None;
         self.chords.clear();
         self.key_changes.clear();
-        self.drum_beats.clear();
         self.lyrics = Rc::new(Vec::new());
         self.lyrics_info = None;
         self.lyrics_prompt = false;
@@ -1239,7 +1233,6 @@ impl DawView {
         self.analysis = store.analysis(track.id).ok().flatten();
         self.chords = store.chords(track.id).unwrap_or_default();
         self.key_changes = store.key_changes(track.id).unwrap_or_default();
-        self.drum_beats = store.drum_beats(track.id).unwrap_or_default();
         self.checks = store.checks(track.id).unwrap_or_default();
         self.lyrics = Rc::new(store.lyrics(track.id).unwrap_or_default());
         self.lyrics_info = store.lyrics_info(track.id).ok().flatten();
@@ -2053,7 +2046,8 @@ impl DawView {
             })
             .child(div().text_xs().text_color(muted_fg).child(if midi {
                 "The detected notes with the tempo map, not audio. Always the whole song, at \
-                 the recorded speed and pitch. The notes are estimates, the drums most of all."
+                 the recorded speed and pitch. Detected notes are estimates; drum hits are the ones \
+                 drawn by hand."
                     .to_string()
             } else {
                 format!("{} Stereo, 16 bit.", format.note(self.export_kbps()))
@@ -2868,7 +2862,7 @@ impl DawView {
             .child(div().text_sm().child("Analysis"))
             .child(div().text_xs().text_color(muted_fg).child(
                 "Detects tempo and bars, key and key changes, chords, sections, loudness, the notes \
-                 of each stem and drum hits, and checks the stems. The tempo and bars, sections \
+                 of each pitched stem, and checks the stems. The tempo and bars, sections \
                  and chords the song already has are kept as they are, with everything you \
                  changed by hand, unless you tick them below.",
             ))
@@ -3003,9 +2997,8 @@ impl DawView {
             .child(div().text_sm().child("Notes"))
             .child(div().text_xs().text_color(muted_fg).child(
                 "Bass and vocals are followed with SwiftF0, the other pitched stems with Basic \
-                 Pitch; drum hits are sorted into kick, snare and hi-hat by their sound. Each \
-                 track shows them with Notes, and Export saves them as a MIDI file. They are \
-                 estimates, the drums most of all.",
+                 Pitch. Each track shows them with Notes, and Export saves them as a MIDI file, \
+                 with the drum hits drawn by hand. They are estimates.",
             ))
             .child(
                 div()
@@ -5210,70 +5203,6 @@ impl DawView {
         out
     }
 
-    /// The common drum beats the drums are close to, each over its stretch of the song,
-    /// with how close it is.
-    #[profiling::function]
-    fn render_drum_beats_lane(
-        &self,
-        paint: &LanePaint,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let theme = cx.theme();
-        let (border, fg, muted) = (theme.border, theme.muted_foreground, theme.muted);
-        let width = self.lane_width();
-        let blocks: Vec<_> = self
-            .drum_beats
-            .iter()
-            .filter_map(|b| {
-                let x0 = paint.x(b.start_s).max(-4.0);
-                let x1 = paint.x(b.end_s).min(width + 4.0);
-                (x1 - x0 >= 1.0).then(|| {
-                    div()
-                        .absolute()
-                        .left(px(x0))
-                        .top(px(3.0))
-                        .w(px(x1 - x0 - 1.0))
-                        .h(px(ANALYSIS_H - 7.0))
-                        .overflow_hidden()
-                        .rounded_sm()
-                        .bg(muted)
-                        .px_1p5()
-                        .h_flex()
-                        .text_size(px(11.0))
-                        .text_color(fg)
-                        .child(div().truncate().child(format!(
-                            "{} · {:.0}% alike",
-                            b.name,
-                            b.similarity * 100.0
-                        )))
-                })
-            })
-            .collect();
-        let p = paint.clone();
-        div()
-            .h_flex()
-            .child(self.header_cell("Drum beat", ANALYSIS_H, cx))
-            .child(
-                div()
-                    .id("drum-beats-lane")
-                    .relative()
-                    .flex_1()
-                    .h(px(ANALYSIS_H))
-                    .overflow_hidden()
-                    .border_b_1()
-                    .border_color(border)
-                    .child(
-                        canvas(
-                            |_, _, _| {},
-                            move |bounds, _, window, _| p.paint(bounds, window, false, false),
-                        )
-                        .absolute()
-                        .size_full(),
-                    )
-                    .children(blocks),
-            )
-    }
-
     /// A nearly silent stem, folded up to one thin row.
     #[profiling::function]
     fn render_folded_track(&self, i: usize, cx: &mut Context<Self>) -> impl IntoElement {
@@ -6850,10 +6779,6 @@ impl Render for DawView {
                     continue;
                 }
                 timeline = timeline.child(self.render_track(i, &paint, cx));
-                // The beat the drums are close to sits right under the drums.
-                if stem.name == "drums" && !self.drum_beats.is_empty() {
-                    timeline = timeline.child(self.render_drum_beats_lane(&paint, cx));
-                }
                 // The lyrics belong to the voice: they sit right under the vocal track.
                 if stem.name == "vocals" {
                     if self.lyrics.is_empty() && self.lyrics_prompt {

@@ -30,8 +30,8 @@ use super::song_files::{
     TempoFile,
 };
 use super::{
-    Analysis, AutoSection, Beat, Check, Chord, DrumBeat, KeyChange, Note, Section, Separation,
-    Stem, StemActivity, Store, Track, Word,
+    Analysis, AutoSection, Beat, Check, Chord, KeyChange, Note, Section, Separation, Stem,
+    StemActivity, Store, Track, Word,
 };
 use crate::settings::LibraryFolder;
 use crate::stem_layout::song_folder_name;
@@ -1367,14 +1367,6 @@ impl Store {
                 .sort_by(|a, b| a.start_s.total_cmp(&b.start_s).then(a.pitch.cmp(&b.pitch)));
         }
         Ok(notes)
-    }
-
-    #[profiling::function]
-    pub fn drum_beats(&self, track_id: i64) -> Result<Vec<DrumBeat>> {
-        Ok(self
-            .song(track_id)?
-            .map(|s| s.drum_beats)
-            .unwrap_or_default())
     }
 
     #[profiling::function]

@@ -201,9 +201,8 @@ impl Wizard {
         let mut models_now = BTreeSet::new();
         models_now.insert(base.separation.default_model.clone());
         // The analysis runs by default, and its model is small.
-        // The beat model is small and every analysis uses it; the lyrics model and the one
-        // that splits the drums are large and only wanted by some, so they are offered but
-        // not ticked.
+        // The beat model is small and every analysis uses it; the lyrics model is large and
+        // only wanted by some, so it is offered but not ticked.
         models_now.extend(
             ANALYSIS_MODELS
                 .iter()

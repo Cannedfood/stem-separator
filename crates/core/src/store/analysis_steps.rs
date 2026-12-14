@@ -8,7 +8,7 @@
 use anyhow::Result;
 
 use super::song_files::{self, BEATS_FILE, BeatsFile, FORMAT, NOTES_FILE, NotesFile};
-use super::{Beat, Check, Chord, DrumBeat, KeyChange, Note, StemActivity, Store};
+use super::{Beat, Check, Chord, KeyChange, Note, StemActivity, Store};
 
 impl Store {
     /// The detected beats and the main tempo (`None` if no tempo could be fitted).
@@ -91,16 +91,7 @@ impl Store {
         })
     }
 
-    /// The drum beats the drums are close to, stretch by stretch.
-    #[profiling::function]
-    pub fn save_drum_beats(&self, track_id: i64, drum_beats: &[DrumBeat]) -> Result<()> {
-        self.store_results(track_id, |song, _| {
-            song.drum_beats = drum_beats.to_vec();
-            Ok(())
-        })
-    }
-
-    /// The detected notes (or drum hits) of one stem.
+    /// The notes of one stem: detected, or for the drums drawn by hand.
     #[profiling::function]
     pub fn save_stem_notes(&self, track_id: i64, stem: &str, notes: &[Note]) -> Result<()> {
         self.edit_notes(track_id, |file| {

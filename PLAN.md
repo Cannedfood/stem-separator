@@ -179,7 +179,10 @@ or by operating the app in the headless session.
 
 - A voice that slides and wobbles is cut into more notes than were sung.
 - Basic Pitch on the "other" stem reports many notes that are overtones.
-- Toms land with the kick or the snare, and a hi-hat on a snare hit is not reported.
+- Drum hits are not detected. Onsets sorted by rules, and later onsets in the pieces
+  DrumSep (MDX23C) split the drum stem into, were tried and removed on 2026-12-14: on
+  real songs they were too unreliable to be of use, and DrumSep's licence was never
+  settled. The hits are drawn by hand.
 
 **Lyrics**
 
@@ -278,7 +281,7 @@ Roughly by value; the first group is what the app feels incomplete without.
     at all); Alt+1–9 for solo may type characters on macOS keyboards.
 15. **Licences/attribution screen** — the app is GPL-3.0-or-later; credit Demucs (MIT), Beat
     This! (MIT), the model weights, ONNX Runtime and the other dependencies.
-16. **Other separation models** (e.g. MDX / Roformer families, DrumSep).
+16. **Other separation models** (e.g. MDX / Roformer families).
 
 ## Candidates for further analysis
 
@@ -286,8 +289,7 @@ Looked at on 2026-12-06 and not built:
 
 | Feature | Candidate | Licence | Notes |
 |---|---|---|---|
-| Better drum transcription | **ADTOF** | CC BY-NC-SA 4.0 | No cleanly licensed model (see the licence rule below). Alternatives: YourMT3 (GPL-3.0, multi-instrument, large), Magenta OaF Drums (TensorFlow, weight licence unconfirmed), or onsets on DrumSep's kick/snare/cymbal stems instead of on the one drum stem. |
-| Finer drum separation | **DrumSep** (`inagoy/drumsep`, 4 stems) | MIT | Separation rather than analysis; an ONNX conversion exists. The better 5–6 stem MDX23C DrumSep weights are community-trained with unclear terms. Needs a design for sub-stems of the drum track. |
+| Better drum transcription | **ADTOF** | CC BY-NC-SA 4.0 | No cleanly licensed model (see the licence rule below). Alternatives: YourMT3 (GPL-3.0, multi-instrument, large), Magenta OaF Drums (TensorFlow, weight licence unconfirmed). Onsets on the pieces of the 6-stem MDX23C DrumSep were tried and removed (see Known limits, Notes). |
 | Better word times | an alignment model (WhisperX style), or word times from Whisper's attention | | Needs an export of the decoder that also returns its attention; the published ONNX files do not. |
 | Piano notes | Transkun (MIT), MT3 (Apache-2.0) | | No ONNX export confirmed; Basic Pitch covers the piano stem for now. |
 | Section names from a model | none worth it | | `all-in-one` (MIT) needs madmom (non-commercial models); SongFormer pulls in two large foundation models with unclear weight licences. Repeated lyrics would be a cheap, strong hint for the chorus. |

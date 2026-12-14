@@ -1,7 +1,7 @@
 //! A test bench for the detectors: runs them on songs that have been separated and prints
 //! what they find next to what is stored, without writing anything.
 //!
-//!   cargo run --release -p stem-analysis --example lab -- [chords|keys|drums]… <Song.stems>…
+//!   cargo run --release -p stem-analysis --example lab -- [chords|keys]… <Song.stems>…
 //!
 //! A song's folder is read as the app wrote it: `song.json`, `beats.json`, and the stems of
 //! its first separation.
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use stem_analysis::spectral::{self, Chroma};
-use stem_analysis::{chords, drums, key};
+use stem_analysis::{chords, key};
 use stem_audio::{AudioBuffer, decode, resample};
 
 const RATE: u32 = 22050;
@@ -166,7 +166,7 @@ fn main() -> Result<()> {
     let what: Vec<&str> = args
         .iter()
         .map(|a| a.as_str())
-        .filter(|a| ["chords", "keys", "drums", "bars"].contains(a))
+        .filter(|a| ["chords", "keys"].contains(a))
         .collect();
     let wants = |w: &str| what.is_empty() || what.contains(&w);
     for dir in args.iter().filter(|a| !what.contains(&a.as_str())) {
@@ -214,58 +214,6 @@ fn main() -> Result<()> {
                 .collect();
             println!("chords stored: {}", chart(&song, &song.stored_chords));
             println!("chords now:    {}", chart(&song, &found));
-        }
-        if wants("drums")
-            && let Some((_, samples)) = song.stems.iter().find(|s| s.0 == "drums")
-        {
-            let hits = drums::detect_hits(samples, RATE, "drums");
-            let mut counts = std::collections::BTreeMap::new();
-            for h in &hits {
-                *counts.entry(h.pitch).or_insert(0usize) += 1;
-            }
-            println!("drum hits: {counts:?}");
-            let bars = bars(&song);
-            let grid: Vec<(f64, f64, bool)> = bars.iter().map(|b| (b.0, b.1, true)).collect();
-            for beat in stem_analysis::drum_beats::name_beats(&hits, &grid) {
-                println!(
-                    "  {:>4.0}–{:<4.0} s  {} ({:.0}%)",
-                    beat.start_s,
-                    beat.end_s,
-                    beat.name,
-                    beat.similarity * 100.0
-                );
-            }
-            if !args.iter().any(|a| a == "bars") {
-                continue;
-            }
-            // Bars from the middle of the song, sixteen steps each.
-            let names = [
-                (36u8, "kick "),
-                (38, "snare"),
-                (42, "hat  "),
-                (46, "open "),
-                (49, "crash"),
-                (45, "tom  "),
-            ];
-            for (b, (start, end)) in bars.iter().enumerate().skip(bars.len() / 3).take(6) {
-                println!("bar {}", b + 1);
-                for (pitch, name) in names {
-                    let mut row = ['.'; 16];
-                    let mut any = false;
-                    for h in hits.iter().filter(|h| h.pitch == pitch) {
-                        let at = (h.start_s - start) / (end - start) * 16.0;
-                        if (-0.5..15.5).contains(&at) {
-                            let cell = at.round() as usize;
-                            let on = (at - at.round()).abs() < 0.3;
-                            row[cell] = if on { 'x' } else { '?' };
-                            any = true;
-                        }
-                    }
-                    if any || pitch <= 42 {
-                        println!("  {name} {}", row.iter().collect::<String>());
-                    }
-                }
-            }
         }
     }
     Ok(())

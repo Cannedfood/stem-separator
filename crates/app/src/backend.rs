@@ -347,11 +347,10 @@ impl Backend {
             path: path.clone(),
             priority,
             batch,
-            heavy: self.heavy(),
         };
         // Filled in below, for the separation to queue the notes of stems it was the first
         // to know of.
-        let late_notes: Arc<Mutex<Option<[u64; 3]>>> = Arc::default();
+        let late_notes: Arc<Mutex<Option<[u64; 2]>>> = Arc::default();
 
         let store = self.store.clone();
         let model_name = model.to_string();
@@ -367,23 +366,22 @@ impl Backend {
                 let separation =
                     pipeline::separate_track(&store, &settings, track_id, &model_name, job)?;
                 let late = late.lock().unwrap_or_else(|e| e.into_inner()).take();
-                if let Some([separation_task, key_task, beats_task]) = late {
+                if let Some([separation_task, key_task]) = late {
                     let stems: Vec<String> =
                         separation.stems.iter().map(|s| s.name.clone()).collect();
-                    late_plan.notes(&stems, Some(separation_task), key_task, beats_task);
+                    late_plan.notes(&stems, Some(separation_task), key_task);
                 }
                 Ok(())
             },
         );
         if analyse {
             let beat_model = self.model_task(stem_analysis::beats::MODEL_NAME, batch);
-            let (key_task, beats_task) =
-                plan.all_but_notes(Overwrite::NONE, Some(separation), beat_model);
+            let key_task = plan.all_but_notes(Overwrite::NONE, Some(separation), beat_model);
             match stems {
-                Some(stems) => plan.notes(&stems, Some(separation), key_task, beats_task),
+                Some(stems) => plan.notes(&stems, Some(separation), key_task),
                 None => {
                     *late_notes.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some([separation, key_task, beats_task])
+                        Some([separation, key_task])
                 }
             }
         }
@@ -441,7 +439,6 @@ impl Backend {
             path: self.groups(track_id, title),
             priority,
             batch,
-            heavy: self.heavy(),
         };
         // A separation of the song that is still in the queue comes first.
         let separation = self
@@ -450,7 +447,7 @@ impl Backend {
             .filter(|j| j.is_active())
             .map(|j| j.id);
         let beat_model = self.model_task(stem_analysis::beats::MODEL_NAME, batch);
-        let (key_task, beats_task) = plan.all_but_notes(overwrite, separation, beat_model);
+        let key_task = plan.all_but_notes(overwrite, separation, beat_model);
         let stems: Vec<String> = self
             .store
             .separation_for_track(track_id)
@@ -458,7 +455,7 @@ impl Backend {
             .flatten()
             .map(|s| s.stems.into_iter().map(|s| s.name).collect())
             .unwrap_or_default();
-        plan.notes(&stems, separation, key_task, beats_task);
+        plan.notes(&stems, separation, key_task);
     }
 
     pub fn lyrics_key(track_id: i64) -> String {
@@ -614,8 +611,6 @@ struct AnalysisPlan {
     path: Vec<Group>,
     priority: Priority,
     batch: u64,
-    /// What a step that runs a large model uses ([`Backend::heavy`]).
-    heavy: Resources,
 }
 
 impl AnalysisPlan {
@@ -665,8 +660,8 @@ impl AnalysisPlan {
         }
     }
 
-    /// Queues every step except the notes and returns the ids of the key step and of the
-    /// beat step, which the notes of some stems wait for. `separation` is a separation of the song that is still
+    /// Queues every step except the notes and returns the id of the key step, which the
+    /// notes of some stems wait for. `separation` is a separation of the song that is still
     /// in the queue, `beat_model` the download of the beat model if it is needed. The beat
     /// step does not wait for the separation: beats are found in the song, not the stems.
     fn all_but_notes(
@@ -674,7 +669,7 @@ impl AnalysisPlan {
         overwrite: Overwrite,
         separation: Option<u64>,
         beat_model: Option<u64>,
-    ) -> (u64, u64) {
+    ) -> u64 {
         let id = self.track_id;
         let me = self.clone();
         let beats = self.add(
@@ -728,35 +723,24 @@ impl AnalysisPlan {
                 Ok(())
             },
         );
-        (key, beats)
+        key
     }
 
-    /// Queues the notes of each stem. They wait for `separation` (one that is still in the
-    /// queue); the stems whose notes are tuned to the song also wait for the key step, and
-    /// the drums, whose beats are laid on the bar grid, for the beats.
-    fn notes(&self, stems: &[String], separation: Option<u64>, key: u64, beats: u64) {
+    /// Queues the notes of each stem that has a step for them. They wait for `separation`
+    /// (one that is still in the queue); the stems whose notes are tuned to the song also
+    /// wait for the key step.
+    fn notes(&self, stems: &[String], separation: Option<u64>, key: u64) {
         let id = self.track_id;
-        for stem in stems {
-            let title = match stem.as_str() {
-                "drums" => "Drum hits".to_string(),
-                name => format!("Notes: {name}"),
-            };
+        for stem in stems.iter().filter(|s| steps::has_notes(s)) {
             let tuning = steps::notes_need_tuning(stem).then_some(key);
-            let grid = (stem == "drums").then_some(beats);
-            let after = separation.into_iter().chain(tuning).chain(grid);
+            let after = separation.into_iter().chain(tuning);
             let name = stem.clone();
-            // Splitting the drums into the pieces of the kit is the work of a large model.
-            let uses = if stem == "drums" && steps::drums_are_split(&self.settings) {
-                self.heavy
-            } else {
-                uses::ANALYSIS_STEP
-            };
             self.add_using(
-                uses,
+                uses::ANALYSIS_STEP,
                 &format!("notes:{stem}"),
-                title,
+                format!("Notes: {stem}"),
                 after,
-                move |store, settings, job| steps::notes(store, settings, id, &name, job),
+                move |store, _, job| steps::notes(store, id, &name, job),
             );
         }
     }
@@ -891,11 +875,10 @@ mod tests {
             path: vec![Group::new("song:7", "Song")],
             priority: Priority::Normal,
             batch: jobs.new_batch(),
-            heavy: Resources::cores(2).gpu(),
         };
-        let (key, beats_task) = plan.all_but_notes(Overwrite::NONE, Some(separation), None);
+        let key = plan.all_but_notes(Overwrite::NONE, Some(separation), None);
         let stems = ["drums", "bass", "other", "vocals"].map(String::from);
-        plan.notes(&stems, Some(separation), key, beats_task);
+        plan.notes(&stems, Some(separation), key);
 
         let tasks = jobs.snapshot();
         let id = |step: &str| {
@@ -922,13 +905,13 @@ mod tests {
         for step in ["levels", "notes:other"] {
             assert_eq!(deps(step), [separation], "{step}");
         }
-        for step in ["key", "chords", "keys", "sections", "notes:drums"] {
+        for step in ["key", "chords", "keys", "sections"] {
             assert_eq!(deps(step), [separation, beats], "{step}");
         }
         for step in ["notes:bass", "notes:vocals"] {
             assert_eq!(deps(step), [separation, key], "{step}");
         }
-        assert_eq!(tasks.len(), 11);
+        assert_eq!(tasks.len(), 10);
 
         // Cancelling the separation takes every step that reads the stems along; the beats
         // (which fail here for want of a song, as they would not in the app) are not

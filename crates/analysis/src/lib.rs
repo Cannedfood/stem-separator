@@ -1,5 +1,5 @@
 //! Automatic analysis of a song: beats and tempo map, key (and key changes) and tuning,
-//! chords, sections, loudness, where each stem plays, the notes of each stem, drum hits and
+//! chords, sections, loudness, where each stem plays, the notes of each pitched stem and
 //! quality checks; separately, the lyrics. No UI dependencies.
 //!
 //! Three steps use a model through ONNX Runtime: beat tracking (Beat This!, installed like a
@@ -13,8 +13,6 @@ pub mod basic_pitch;
 pub mod beats;
 pub mod checks;
 pub mod chords;
-pub mod drum_beats;
-pub mod drums;
 pub mod key;
 pub mod loudness;
 pub mod lyrics;
@@ -29,13 +27,10 @@ pub mod whisper_onnx;
 use anyhow::{Context, Result, anyhow, bail};
 use stem_audio::{AudioBuffer, decode, resample};
 use stem_core::jobs::JobHandle;
-use stem_core::store::{
-    Analysis, AutoSection, Beat, Check, Chord, DrumBeat, KeyChange, Note, StemActivity,
-};
+use stem_core::store::{Analysis, AutoSection, Beat, Check, Chord, KeyChange, Note, StemActivity};
 use stem_core::tempo::TempoMap;
 use stem_core::{Settings, Store};
 use stem_separation::pipeline::ensure_model;
-use stem_separation::{Device, DrumSplit, ModelManifest};
 
 use crate::beats::BeatTracker;
 use crate::spectral::{Chroma, l2_normalize, mono, power_envelope, power_to_db};
@@ -50,7 +45,7 @@ const ENVELOPE_HOP_S: f64 = 0.05;
 /// These are the kinds that can be edited by hand. Each is written when the song has none of
 /// it; where it has some, it is left completely alone unless its flag is set, and then all
 /// of it is replaced by what was detected. Everything else an analysis finds (key and key
-/// changes, beats, notes, drum hits, loudness, where stems play, checks) cannot be edited
+/// changes, beats, notes, loudness, where stems play, checks) cannot be edited
 /// and is replaced by every run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Overwrite {
@@ -181,7 +176,7 @@ pub struct Report {
     pub sections: usize,
     /// False if the song had sections and they were not to be overwritten, or none were found.
     pub sections_written: bool,
-    /// Detected notes and drum hits, over all stems.
+    /// Detected notes, over all stems.
     pub notes: usize,
     /// Stretches in different keys; 0 if the song stays in one key.
     pub key_changes: usize,
@@ -335,12 +330,16 @@ pub fn analyze_track(
     let mut notes = 0;
     let stems: Vec<String> = store
         .separation_for_track(track_id)?
-        .map(|s| s.stems.into_iter().map(|s| s.name).collect())
-        .unwrap_or_default();
+        .map(|s| s.stems)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.name)
+        .filter(|s| steps::has_notes(s))
+        .collect();
     for (k, stem) in stems.iter().enumerate() {
         let share = 0.3 / stems.len() as f32;
         let part = job.part(0.6 + share * k as f32, 0.6 + share * (k + 1) as f32);
-        match steps::notes(store, settings, track_id, stem, &part) {
+        match steps::notes(store, track_id, stem, &part) {
             Ok(found) => notes += found,
             Err(e) => {
                 job.check_cancelled()?;
