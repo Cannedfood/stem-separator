@@ -51,8 +51,9 @@ struct Paint {
 pub(super) struct DrumEdit {
     /// The track whose hits are drawn.
     pub(super) stem: usize,
-    /// Name and note of each row of the kit, as typed.
-    rows: Vec<(Entity<InputState>, Entity<InputState>)>,
+    /// Name and note of each row of the kit: the name is chosen from the note map's pieces or
+    /// typed, the note typed.
+    rows: Vec<(Entity<SelectState<AddChoices>>, Entity<InputState>)>,
     /// The pieces that can be added, and the note map.
     add: Entity<SelectState<AddChoices>>,
     map: Entity<Choice>,
@@ -185,20 +186,33 @@ impl DawView {
             .iter()
             .enumerate()
             .map(|(row, piece)| {
-                let name =
-                    cx.new(|cx| InputState::new(window, cx).default_value(piece.name.clone()));
+                // The row's own name first, then the pieces of the map it could become: those
+                // whose note no other row has.
+                let choices: Vec<SharedString> = map
+                    .pieces()
+                    .iter()
+                    .filter(|p| p.note == piece.pitch || !kit.iter().any(|k| k.pitch == p.note))
+                    .map(|p| choice_title(p).into())
+                    .collect();
+                let own = AddChoices::new(choices).with_current(piece.name.clone().into());
+                let name = cx.new(|cx| {
+                    SelectState::new(own, Some(IndexPath::new(0)), window, cx).searchable(true)
+                });
                 let note =
                     cx.new(|cx| InputState::new(window, cx).default_value(piece.pitch.to_string()));
                 subscriptions.push(cx.subscribe_in(
                     &name,
                     window,
-                    move |this, input, event: &InputEvent, window, cx| {
-                        if !matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                            return;
+                    move |this, _, event: &SelectEvent<_>, window, cx| {
+                        if let SelectEvent::Confirm(Some(choice)) = event {
+                            this.choose_kit_piece(row, choice, window, cx);
                         }
-                        let typed = input.read(cx).value().trim().to_string();
-                        this.rename_kit_piece(row, typed, window, cx);
                     },
+                ));
+                subscriptions.push(cx.on_focus(
+                    &name.focus_handle(cx),
+                    window,
+                    |this, window, cx| this.leave_choice(window, cx),
                 ));
                 subscriptions.push(cx.subscribe_in(
                     &note,
@@ -300,19 +314,46 @@ impl DawView {
         });
     }
 
-    fn rename_kit_piece(
+    /// Makes a row the piece of the note map chosen for it, with that piece's name and
+    /// note (its hits move to the note), or gives it the name typed.
+    fn choose_kit_piece(
         &mut self,
         row: usize,
-        name: String,
+        choice: &SharedString,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let unchanged = self.edited_kit().get(row).map(|k| k.name == name);
-        if name.is_empty() || unchanged != Some(false) {
-            // An empty name puts the old one back.
-            return self.refresh_drum_rows(window, cx);
+        let kit = self.edited_kit();
+        let Some(old) = kit.get(row).cloned() else {
+            return;
+        };
+        let chosen = if let Some(name) = custom_name(choice) {
+            Some(KitPiece {
+                name,
+                pitch: old.pitch,
+            })
+        } else {
+            self.note_map()
+                .pieces()
+                .iter()
+                .find(|p| choice_title(p) == choice.as_ref())
+                .map(|p| KitPiece::from(*p))
+        };
+        // The row's own name, or a note another row has: nothing to do.
+        let taken = |n: u8| {
+            kit.iter()
+                .enumerate()
+                .any(|(r, k)| r != row && k.pitch == n)
+        };
+        if let Some(new) = chosen.filter(|n| *n != old && !taken(n.pitch)) {
+            self.edit_drums(|kit, hits| {
+                for hit in hits.iter_mut().filter(|h| h.pitch == old.pitch) {
+                    hit.pitch = new.pitch;
+                }
+                kit[row] = new;
+            });
         }
-        self.edit_drums(|kit, _| kit[row].name = name);
+        self.refresh_drum_rows(window, cx);
         cx.notify();
     }
 
@@ -353,7 +394,8 @@ impl DawView {
         cx.defer_in(window, |this, window, cx| {
             let Some(edit) = &this.drum_edit else { return };
             let on_button = [edit.add.focus_handle(cx), edit.map.focus_handle(cx)]
-                .iter()
+                .into_iter()
+                .chain(edit.rows.iter().map(|(name, _)| name.focus_handle(cx)))
                 .any(|f| f.is_focused(window));
             if on_button {
                 this.focus.focus(window, cx);
@@ -611,7 +653,7 @@ impl DawView {
                     .text_xs()
                     .text_color(muted_fg)
                     .child(
-                        "Click or drag along a row to add hits on the grid (with Shift: off the grid), click or drag over hits to take them away; right-click anywhere to move the playhead there.",
+                        "Click or drag along a row to add hits on the grid (with Shift: off the grid), click or drag over hits to take them away; click the spectrum or right-click anywhere to move the playhead there.",
                     ),
             )
             .child(
@@ -698,7 +740,15 @@ impl DawView {
                     .overflow_hidden()
                     .border_b_1()
                     .border_color(border)
-                    // As over the hits: a right click moves the playhead.
+                    // As over a track: a click moves the playhead, a drag selects; a right click
+                    // moves it too, as over the hits.
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, e: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.begin_range_drag(e, false, window, cx)
+                        }),
+                    )
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(|this, e: &MouseDownEvent, window, cx| {
@@ -811,12 +861,13 @@ impl DawView {
                             div()
                                 .h_flex()
                                 .gap_1()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .children(name.map(|n| Input::new(&n).xsmall())),
-                                )
+                                .child(div().flex_1().min_w_0().children(name.map(|n| {
+                                    Select::new(&n)
+                                        .xsmall()
+                                        .search_placeholder("Another instrument, or a name…")
+                                        .menu_width(px(260.0))
+                                        .accessibility_label("The instrument of the row")
+                                })))
                                 .child(
                                     div()
                                         .id(("kit-note", row))
@@ -1022,6 +1073,8 @@ fn custom_name(choice: &str) -> Option<String> {
 /// The pieces that can be added, as the search narrows them down, and always one made up
 /// by hand at the end, named as typed: a search that finds no piece still offers that.
 pub(super) struct AddChoices {
+    /// The name a row has, listed first; none for the list of pieces to add.
+    current: Option<SharedString>,
     pieces: Vec<SharedString>,
     shown: Vec<SharedString>,
 }
@@ -1030,7 +1083,17 @@ impl AddChoices {
     fn new(pieces: Vec<SharedString>) -> Self {
         let mut shown = pieces.clone();
         shown.push(custom_title(""));
-        Self { pieces, shown }
+        Self {
+            current: None,
+            pieces,
+            shown,
+        }
+    }
+
+    fn with_current(mut self, name: SharedString) -> Self {
+        self.shown.insert(0, name.clone());
+        self.current = Some(name);
+        self
     }
 }
 
@@ -1059,8 +1122,9 @@ impl SearchableListDelegate for AddChoices {
     fn perform_search(&mut self, query: &str, _: &mut Window, _: &mut App) -> Task<()> {
         let lower = query.trim().to_lowercase();
         self.shown = self
-            .pieces
+            .current
             .iter()
+            .chain(&self.pieces)
             .filter(|p| p.to_lowercase().contains(&lower))
             .cloned()
             .collect();
