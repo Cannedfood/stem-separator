@@ -57,6 +57,12 @@ impl DawView {
         match id {
             ActionId::TogglePlay => self.toggle_play(cx),
             ActionId::Rewind => self.rewind(cx),
+            // Escape: out of the drum editor, if it is open (a list or a field in it that
+            // is open or being typed in takes the key first, and gives it no further).
+            ActionId::ClearSelection if self.drum_edit.is_some() => {
+                self.drum_edit = None;
+                cx.notify();
+            }
             ActionId::ClearSelection => {
                 self.deselect_markers();
                 self.set_selection(None);

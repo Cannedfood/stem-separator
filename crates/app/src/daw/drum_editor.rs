@@ -873,6 +873,17 @@ impl DawView {
                                         .id(("kit-note", row))
                                         .w(px(38.0))
                                         .flex_none()
+                                        // Escape drops what was typed and gives the keys
+                                        // back to the timeline; a second one leaves the editor.
+                                        .capture_key_down(cx.listener(
+                                            |this, e: &KeyDownEvent, window, cx| {
+                                                if e.keystroke.key == "escape" {
+                                                    cx.stop_propagation();
+                                                    this.focus.focus(window, cx);
+                                                    this.refresh_drum_rows(window, cx);
+                                                }
+                                            },
+                                        ))
                                         .tooltip({
                                             let text = format!(
                                                 "The MIDI note its hits are written as: {} is {}",

@@ -353,7 +353,7 @@ fn build() -> Vec<ActionInfo> {
     list.add(
         ClearSelection,
         "clear-selection",
-        "Clear the loop and the selection",
+        "Clear the loop and the selection; leave the drum editor",
         g,
         Main,
         &["escape"],
