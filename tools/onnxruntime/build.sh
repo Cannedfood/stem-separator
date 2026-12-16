@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds ONNX Runtime for the app as one static library, onnxruntime/lib/libonnxruntime.a,
-# and checks that every model loads with it.
+# and checks that every model in ./models loads with it.
 #
 # Why: the ONNX Runtime that the `ort` crate downloads holds every operator there is and
 # needs the GPU code (Dawn) as a shared library next to the executable. This build links
@@ -73,6 +73,12 @@ ls -l "$lib/libonnxruntime.a"
 # cargo does not notice that the library changed.
 (cd "$root" && cargo clean --release -p ort-sys)
 
-# Every model has to load with it, without and with the graphics card.
-(cd "$root" && cargo run --release -p stem-cli -- load-models models crates/analysis/models)
+# Every model has to load with it, without and with the graphics card. Where the models are
+# not there (the release builds on GitHub, which have no graphics card either) this is left
+# out: the same operators were checked where operators.config was made.
+if [[ -d $root/models ]]; then
+  (cd "$root" && cargo run --release -p stem-cli -- load-models models crates/analysis/models)
+else
+  echo "no ./models: not checked whether the models load (tools/export/fetch-models.sh makes them)"
+fi
 echo "built $lib/libonnxruntime.a"

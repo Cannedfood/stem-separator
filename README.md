@@ -3,7 +3,7 @@
 A free, open-source desktop app for musicians: split songs into drums, bass, vocals and more, to
 sample, learn a part or play along. Everything runs on your own computer.
 
-**Website and downloads: <https://aze.band/stems>**
+**Website: <https://aze.band/stems>** · **Downloads: <https://github.com/Cannedfood/stem-separator/releases/latest>**
 
 ## Building from source
 
@@ -23,8 +23,9 @@ cargo run --release -p stem-app
 ```
 
 - `node tools/publish.mjs` builds and publishes the website, uploading only what changed
-  (`--bundle` also builds the app and publishes it and the models, `--dry-run` only shows
-  what would happen).
+  (`--models` also publishes the models, `--dry-run` only shows what would happen).
+- `.github/workflows/release.yml` builds the app for Linux, Windows and macOS on GitHub and
+  publishes it as a release, every night that there are new commits.
 - `tools/screenshots.sh` takes the website's screenshots anew (Linux only); `tools/publish.mjs` runs it.
 - `packaging/arch/PKGBUILD` builds a package for Arch Linux; the website says how to install
   it with paru straight from this repository. The menu entry and icon are in `packaging/`.

@@ -343,7 +343,7 @@ Roughly by value; the first group is what the app feels incomplete without.
     * a benchmark hint in the wizard ("~40 s per song on this machine");
     * vendor providers (CUDA/TensorRT, MIGraphX) if WebGPU turns out too slow somewhere.
 13. **Packaging** — a Linux package that installs (AppImage or Flatpak). What there is: the
-    archive `tools/publish.mjs --bundle` publishes, and the Arch package
+    archives of the GitHub releases (`.github/workflows/release.yml`), and the Arch package
     (`packaging/arch/PKGBUILD`). ONNX Runtime and Dawn are linked into the executable
     (decision 31), so a package of the published build has no libraries to ship beside it.
     Only a build with the ONNX Runtime the `ort` crate downloads, as the Arch package is,

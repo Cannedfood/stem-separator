@@ -4,12 +4,10 @@
 //
 //   node tools/publish.mjs              take the website's screenshots anew, build the
 //                                       website, then publish website/dist
-//   node tools/publish.mjs --bundle     also build the app and publish it with the website:
-//                                       dist/site is put together from the website, the
-//                                       app download (the executable and the shared
-//                                       libraries it needs, as an archive for this
-//                                       machine's system) and the models in ./models
-//                                       (tools/export/fetch-models.sh makes them)
+//   node tools/publish.mjs --models     also publish the models in ./models, which the app
+//                                       downloads from there (tools/export/fetch-models.sh
+//                                       makes them): dist/site is put together from the
+//                                       website and the models
 //   --skip-build                        do not build and take no screenshots: publish
 //                                       website/dist, or dist/site, as it is
 //   --dry-run                           only print what would be uploaded and deleted
@@ -21,12 +19,11 @@
 // installed only when website/package-lock.json changed, and the build converts only the
 // pictures that changed (website/.cache keeps the others).
 //
-// The app is built as every build of this checkout is: with the project's own ONNX Runtime
-// (onnxruntime/lib, which tools/onnxruntime/build.sh makes), unless that was turned
-// off in .cargo/config.toml. With it, the archive holds the executable alone.
+// The app itself is not published here: GitHub builds it for every system and keeps the
+// downloads (.github/workflows/release.yml), and the website links there.
 //
 // The screenshots (website/src/assets/*.png) are taken from the app as this checkout builds
-// it, by tools/screenshots.sh, so the website never shows an older app than it offers. That
+// it, by tools/screenshots.sh, so the website never shows an older app than this checkout. That
 // script runs on Linux only and needs sway, grim, wtype and ImageMagick: elsewhere, or
 // without them, the pictures that are checked in are published and the script says so. A
 // picture that changed is a changed file in the working tree, to be committed.
@@ -38,7 +35,8 @@
 // What is deleted: a remote file that the local folder does not have, unless it is under
 // models/ or download/. Those two folders are never deleted from: the website build does not
 // produce them, the app downloads its models from there (older versions may ask for files a
-// newer bundle no longer has), and each platform's app archive is built on another machine.
+// newer ./models no longer has), and download/ holds the app as it was published before the
+// releases on GitHub.
 // Remove a file from them by hand in the Bunny dashboard. Everything else under stems/ is
 // taken to belong to the website.
 //
@@ -57,20 +55,18 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
-  copyFileSync,
   cpSync,
   createReadStream,
   existsSync,
   linkSync,
   mkdirSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
@@ -83,17 +79,17 @@ const PARALLEL = 4;
 const PURGE = ['https://aze.band/stems', 'https://aze.band/stems/*'];
 const secrets = join(homedir(), '.bunny-cdn');
 
-const known = ['--bundle', '--skip-build', '--dry-run', '--purge'];
+const known = ['--models', '--skip-build', '--dry-run', '--purge'];
 const args = process.argv.slice(2);
 const unknown = args.filter((a) => !known.includes(a));
 if (unknown.length) {
   console.error(`unknown option ${unknown.join(' ')}\nusage: node tools/publish.mjs [${known.join('] [')}]`);
   process.exit(2);
 }
-const [bundle, skipBuild, dryRun, forcePurge] = known.map((k) => args.includes(k));
+const [withModels, skipBuild, dryRun, forcePurge] = known.map((k) => args.includes(k));
 
 const repo = fileURLToPath(new URL('..', import.meta.url));
-const local = join(repo, bundle ? 'dist/site' : 'website/dist');
+const local = join(repo, withModels ? 'dist/site' : 'website/dist');
 
 // The only place an address is made. `path` is relative to stems/; a folder ends in a slash.
 function remoteUrl(path) {
@@ -195,39 +191,11 @@ function installPackages() {
   writeFileSync(stamp, lock);
 }
 
-// Puts dist/site together: the website, download/<archive> with the app, and models/.
+// Puts dist/site together: the website and models/.
 function bundleSite() {
-  const os = { linux: 'linux', darwin: 'macos', win32: 'windows' }[process.platform];
-  if (!os) throw new Error(`no app download for ${process.platform}`);
-  const arch = { x64: 'x86_64', arm64: 'arm64' }[process.arch] ?? process.arch;
-  const release = join(repo, 'target/release');
-  const exe = os === 'windows' ? 'stem.exe' : 'stem';
-
   rmSync(local, { recursive: true, force: true });
-  mkdirSync(join(local, 'download'), { recursive: true });
+  mkdirSync(local, { recursive: true });
   cpSync(join(repo, 'website/dist'), local, { recursive: true });
-
-  // Only the app: the executable and the shared libraries next to it (the GPU runtime).
-  // Links are followed, as the libraries are links into a cache.
-  const staging = mkdtempSync(join(tmpdir(), 'stem-separator-'));
-  try {
-    const app = join(staging, 'stem-separator');
-    mkdirSync(app);
-    // With the project's own ONNX Runtime there are none to take: what lies in the folder
-    // then is left from other builds.
-    const libraries = ownRuntime
-      ? []
-      : readdirSync(release).filter((name) => /\.(so(\.[\d.]+)?|dylib|dll)$/.test(name));
-    for (const name of [exe, ...libraries]) {
-      copyFileSync(join(release, name), join(app, name));
-    }
-    const archive = `stem-separator-${os}-${arch}.${os === 'windows' ? 'zip' : 'tar.gz'}`;
-    // tar is there on all three systems; on Windows it writes a zip with -a.
-    const flags = os === 'windows' ? '-a -cf' : '-czf';
-    run(`tar ${flags} "${join(local, 'download', archive)}" -C "${staging}" stem-separator`);
-  } finally {
-    rmSync(staging, { recursive: true, force: true });
-  }
 
   // The models, but not models/reference (data for tests). Hard links where that works:
   // they are over a gigabyte.
@@ -248,17 +216,11 @@ function bundleSite() {
   }
 }
 
-// Whether the app links the project's own ONNX Runtime: .cargo/config.toml says so.
-const ownRuntime = /^ORT_LIB_LOCATION\s*=/m.test(readFileSync(join(repo, '.cargo/config.toml'), 'utf8'));
-
 if (!skipBuild) {
-  if (bundle) {
-    run('cargo build --release -p stem-app');
-  }
   takeScreenshots();
   installPackages();
   run('npm run build', join(repo, 'website'));
-  if (bundle) bundleSite();
+  if (withModels) bundleSite();
 }
 if (!existsSync(join(local, 'index.html'))) {
   console.error(`${local} has no index.html: run without --skip-build`);

@@ -2,7 +2,7 @@
 import Feature from '../components/Feature.astro';
 import Shot from '../components/Shot.astro';
 import Base from '../layouts/Base.astro';
-import { credits, downloads, site, stems } from '../data/site';
+import { credits, releases, site, stems, systems } from '../data/site';
 import app from '../assets/app.png';
 import chords from '../assets/chords.png';
 import songData from '../assets/song-data.png';
@@ -129,27 +129,22 @@ const principles = [
   <section class="wrap head" id="download">
     <h2>Download</h2>
     <p class="lead">
-      The download is the app alone: unpack it and run <code>stem</code>. The models are fetched in the app on first start.
+      Every release is on GitHub, with a file for each system: unpack it and run <code>stem</code>. The models are fetched in the app on first start.
     </p>
     <ul class="grid os">
       {
-        downloads.map(({ os, needs, files }) => (
+        systems.map(({ os, needs, processors }) => (
           <li>
             <h3>{os}</h3>
             <p>{needs}</p>
-            {files.map(({ label, format, href }) => (
-              href ? (
-                <a class="btn" href={href} download>
-                  {label} (.{format})
-                </a>
-              ) : (
-                <span class="btn ghost off">{label}: not built yet</span>
-              )
-            ))}
+            <small>{processors}</small>
           </li>
         ))
       }
     </ul>
+    <p class="actions">
+      <a class="btn" href={releases}>Download from GitHub</a>
+    </p>
 
     <h3 class="sub" id="source">Install from source</h3>
     <div class="build" id="arch">

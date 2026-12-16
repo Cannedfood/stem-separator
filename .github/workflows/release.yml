@@ -1,0 +1,173 @@
+# Builds the app for every system and publishes it as a GitHub release, every night that
+# there are new commits. https://github.com/Cannedfood/stem-separator/releases/latest is
+# where the website sends people.
+#
+# A release is named after the version in Cargo.toml and the number of commits, as the Arch
+# package is (v0.1.0-r123). If there is one for the newest commit, the run ends there. All
+# systems have to build, or nothing is published and the next night tries again.
+#
+# By hand: "Run workflow" on the Actions tab, or `gh workflow run release.yml`.
+#
+# GitHub turns the schedule off after 60 days without activity in the repository; the Actions
+# tab turns it on again.
+name: Release
+
+on:
+  schedule:
+    # Not on the hour, when GitHub is busiest and may start late or not at all.
+    - cron: '7 3 * * *'
+      timezone: Europe/Berlin
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: release
+
+jobs:
+  check:
+    name: Look for new commits
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      new: ${{ steps.check.outputs.new }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          number=$(sed -n '/^\[workspace.package\]/,/^$/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          version=$number-r$(git rev-list --count HEAD)
+          # Asks for the list, so that an error of GitHub's is not taken for "no release".
+          releases=$(gh release list --limit 1000 --exclude-drafts --json tagName --jq '.[].tagName')
+          if grep -qxF "v$version" <<< "$releases"; then new=false; else new=true; fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "new=$new" >> "$GITHUB_OUTPUT"
+          echo "$version, new: $new" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: ${{ matrix.system }}
+    needs: check
+    if: needs.check.outputs.new == 'true'
+    strategy:
+      # One system failing says nothing about the others.
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest Ubuntu that GitHub still offers for a while: the app runs on systems
+          # with the same or a newer glibc.
+          - { system: linux-x86_64, runner: ubuntu-24.04 }
+          - { system: linux-arm64, runner: ubuntu-24.04-arm }
+          # No Windows on ARM: there is no ONNX Runtime with GPU support to download for it.
+          - { system: windows-x86_64, runner: windows-2025 }
+          # macOS 15, since later Xcodes come without the Metal compiler.
+          - { system: macos-arm64, runner: macos-15 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 300
+    defaults:
+      run:
+        shell: bash
+    env:
+      # What the downloaded ONNX Runtime is built for.
+      MACOSX_DEPLOYMENT_TARGET: '13.4'
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build pkg-config libasound2-dev \
+            libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig-dev
+
+      # Linux links the project's own ONNX Runtime. It takes long to build and rarely changes,
+      # so it is kept until one of the files that define it changes (or GitHub drops it, after
+      # a week without a build). Saved right away, so that a failure further down does not
+      # lose it.
+      - name: Fetch the ONNX Runtime of an earlier run
+        if: runner.os == 'Linux'
+        id: runtime
+        uses: actions/cache/restore@v6
+        with:
+          path: onnxruntime/lib
+          key: onnxruntime-${{ matrix.runner }}-${{ hashFiles('tools/onnxruntime/build.sh', 'tools/onnxruntime/operators.config') }}
+      - name: Build ONNX Runtime
+        if: runner.os == 'Linux' && steps.runtime.outputs.cache-hit != 'true'
+        run: |
+          pipx install uv
+          tools/onnxruntime/build.sh
+      - name: Keep the ONNX Runtime for later runs
+        if: runner.os == 'Linux' && steps.runtime.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: onnxruntime/lib
+          key: ${{ steps.runtime.outputs.cache-primary-key }}
+
+      # Elsewhere that cannot be built yet: without the last section of this file the build
+      # links the one that the `ort` crate downloads, as packaging/arch/PKGBUILD does.
+      - name: Use the ready-made ONNX Runtime
+        if: runner.os != 'Linux'
+        run: |
+          sed '/^\[env\]/,$d' .cargo/config.toml > config.toml
+          mv config.toml .cargo/config.toml
+
+      - name: Build the app
+        run: cargo build --release --locked -p stem-app
+
+      # The executable, and next to it the shared libraries it needs (the GPU runtime of the
+      # ready-made ONNX Runtime; none on Linux). -L: they are links into a cache.
+      - name: Pack
+        run: |
+          shopt -s nullglob
+          mkdir stem-separator
+          cp LICENSE stem-separator/
+          name=stem-separator-${{ matrix.system }}
+          if [[ $RUNNER_OS == Windows ]]; then
+            cp -L target/release/stem.exe target/release/*.dll stem-separator/
+            7z a "$name.zip" stem-separator
+          else
+            cp -L target/release/stem target/release/*.dylib stem-separator/
+            tar -czvf "$name.tar.gz" stem-separator
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.system }}
+          path: stem-separator-*.*
+          if-no-files-found: error
+          # Packed already; and only needed until the release is made.
+          compression-level: 0
+          retention-days: 3
+
+  release:
+    name: Publish the release
+    needs: [check, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
+        with:
+          path: files
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          previous=$(gh release list --limit 1 --exclude-drafts --json tagName --jq '.[].tagName')
+          {
+            cat .github/release-notes.md
+            if [[ -n $previous ]]; then
+              printf '\n## Changes since %s\n\n' "$previous"
+              git log --no-merges --format='- %s' "$previous..HEAD"
+            fi
+          } > notes.md
+          gh release create "v$VERSION" files/* --target "$GITHUB_SHA" --latest \
+            --title "Stem Separator $VERSION" --notes-file notes.md

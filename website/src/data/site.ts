@@ -13,33 +13,14 @@ export const site = {
 /** The folder the site is served from, with a slash at both ends (`base` in astro.config.mjs). */
 export const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
 
-// The files `tools/publish.mjs --bundle` puts into `download/` next to the page, one per system
-// and processor: `stem-separator-<os>-<arch>.<format>`, each built on a machine of that kind.
-// Only the ones listed in `published` are there; the others are shown as not built yet.
-const published = ['stem-separator-linux-x86_64.tar.gz'];
+/** Where the app is downloaded: the newest release, which .github/workflows/release.yml makes. */
+export const releases = `${site.source}/releases/latest`;
 
-/** One download button: `label` names the processor it is for. */
-function file(label: string, os: string, arch: string, format: string) {
-  const name = `stem-separator-${os}-${arch}.${format}`;
-  return { label, format, href: published.includes(name) ? `${base}download/${name}` : undefined };
-}
-
-export const downloads = [
-  {
-    os: 'Linux',
-    needs: 'Any recent distribution',
-    files: [file('x64', 'linux', 'x86_64', 'tar.gz'), file('ARM', 'linux', 'arm64', 'tar.gz')],
-  },
-  {
-    os: 'Windows',
-    needs: 'Windows 10 or 11',
-    files: [file('x64', 'windows', 'x86_64', 'zip'), file('ARM', 'windows', 'arm64', 'zip')],
-  },
-  {
-    os: 'macOS',
-    needs: 'macOS 13 or later',
-    files: [file('Apple Silicon', 'macos', 'arm64', 'tar.gz')],
-  },
+/** The systems there is a build for, as in .github/workflows/release.yml. */
+export const systems = [
+  { os: 'Linux', needs: 'Ubuntu 24.04, Debian 13, Fedora 40 or newer', processors: 'x64 and ARM' },
+  { os: 'Windows', needs: 'Windows 10 or 11', processors: 'x64' },
+  { os: 'macOS', needs: 'macOS 13.4 or newer', processors: 'Apple Silicon' },
 ];
 
 /** The stem colours of the app, used as accents. */
