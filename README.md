@@ -5,6 +5,17 @@ sample, learn a part or play along. Everything runs on your own computer.
 
 **Website: <https://aze.band/stems>** · **Downloads: <https://github.com/Cannedfood/stem-separator/releases/latest>**
 
+![The main window: a song library on the left, and four stems (drums, bass, other, vocals) as coloured waveforms with a beat grid, sections and a looped chorus](website/src/assets/app.png)
+
+- **Hear every part on its own:** each stem has its own track with volume, mute and solo, and
+  is an ordinary audio file that other programs can open.
+- **See how the song is built:** bars and beats, tempo, key, sections and chords are detected.
+  Tempo, sections and chords can be corrected by hand.
+- **Works with any graphics card, or none:** nothing is uploaded, and it runs offline once the
+  models are installed.
+
+![Close-up of the timeline: bar numbers, a chord lane with chord names, and the stem waveforms on a beat grid](website/src/assets/chords.png)
+
 ## Building from source
 
 You need [Rust](https://rustup.rs) for the app, and Node.js for the website.
