@@ -11,6 +11,10 @@
 # once. While a run waits or builds, later pushes only queue one more run behind it. That one
 # ends at once if the first has released its push too, and otherwise waits its own six hours.
 #
+# Do not push a change to .github/workflows while a run builds: GitHub then seems to refuse
+# the release (HTTP 403), as the token of a run may not tag a commit whose workflows differ
+# from those on main.
+#
 # By hand: "Run workflow" on the Actions tab, or `gh workflow run release.yml`; that does
 # not wait.
 name: Release
