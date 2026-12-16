@@ -25,7 +25,7 @@ cargo run --release -p stem-app
 - `node tools/publish.mjs` builds and publishes the website, uploading only what changed
   (`--models` also publishes the models, `--dry-run` only shows what would happen).
 - `.github/workflows/release.yml` builds the app for Linux, Windows and macOS on GitHub and
-  publishes it as a release, every night that there are new commits.
+  publishes it as a release, six hours after a push, with everything pushed until then.
 - `tools/screenshots.sh` takes the website's screenshots anew (Linux only); `tools/publish.mjs` runs it.
 - `packaging/arch/PKGBUILD` builds a package for Arch Linux; the website says how to install
   it with paru straight from this repository. The menu entry and icon are in `packaging/`.

@@ -1,39 +1,48 @@
-# Builds the app for every system and publishes it as a GitHub release, every night that
-# there are new commits. https://github.com/Cannedfood/stem-separator/releases/latest is
-# where the website sends people.
+# Builds the app for every system and publishes it as a GitHub release, six hours after a
+# push, with everything pushed until then. The website sends people to the newest one:
+# https://github.com/Cannedfood/stem-separator/releases/latest
 #
 # A release is named after the version in Cargo.toml and the number of commits, as the Arch
 # package is (v0.1.0-r123). If there is one for the newest commit, the run ends there. All
-# systems have to build, or nothing is published and the next night tries again.
+# systems have to build, or nothing is published until the next push or a run by hand.
 #
-# By hand: "Run workflow" on the Actions tab, or `gh workflow run release.yml`.
+# The six hours are the wait timer of the environment `release-delay` (Settings >
+# Environments on GitHub), during which nothing runs; without the timer the build starts at
+# once. While a run waits, later
+# pushes only queue one more run behind it. That one waits its own six hours and builds what
+# came after the first, if anything, so there is never more than one release in six hours.
 #
-# GitHub turns the schedule off after 60 days without activity in the repository; the Actions
-# tab turns it on again.
+# By hand: "Run workflow" on the Actions tab, or `gh workflow run release.yml`; that does
+# not wait.
 name: Release
 
 on:
-  schedule:
-    # Not on the hour, when GitHub is busiest and may start late or not at all.
-    - cron: '7 3 * * *'
-      timezone: Europe/Berlin
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency: release
+# Apart, so that a run by hand does not queue behind one that waits.
+concurrency: release-${{ github.event_name }}
 
 jobs:
   check:
     name: Look for new commits
     runs-on: ubuntu-24.04
+    environment:
+      name: ${{ github.event_name == 'push' && 'release-delay' || 'release-now' }}
+      deployment: false
     outputs:
+      commit: ${{ steps.check.outputs.commit }}
       version: ${{ steps.check.outputs.version }}
       new: ${{ steps.check.outputs.new }}
     steps:
+      # What is newest now, not what was pushed when the wait began.
       - uses: actions/checkout@v7
         with:
+          ref: main
           fetch-depth: 0
       - id: check
         env:
@@ -44,6 +53,7 @@ jobs:
           # Asks for the list, so that an error of GitHub's is not taken for "no release".
           releases=$(gh release list --limit 1000 --exclude-drafts --json tagName --jq '.[].tagName')
           if grep -qxF "v$version" <<< "$releases"; then new=false; else new=true; fi
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "new=$new" >> "$GITHUB_OUTPUT"
           echo "$version, new: $new" >> "$GITHUB_STEP_SUMMARY"
@@ -75,6 +85,8 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: '13.4'
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.check.outputs.commit }}
 
       - name: Install system libraries
         if: runner.os == 'Linux'
@@ -151,6 +163,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ needs.check.outputs.commit }}
           fetch-depth: 0
       - uses: actions/download-artifact@v8
         with:
@@ -159,6 +172,7 @@ jobs:
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.check.outputs.commit }}
           VERSION: ${{ needs.check.outputs.version }}
         run: |
           previous=$(gh release list --limit 1 --exclude-drafts --json tagName --jq '.[].tagName')
@@ -169,5 +183,5 @@ jobs:
               git log --no-merges --format='- %s' "$previous..HEAD"
             fi
           } > notes.md
-          gh release create "v$VERSION" files/* --target "$GITHUB_SHA" --latest \
+          gh release create "v$VERSION" files/* --target "$COMMIT" --latest \
             --title "Stem Separator $VERSION" --notes-file notes.md
