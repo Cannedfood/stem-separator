@@ -109,7 +109,6 @@ jobs:
           # with the same or a newer glibc.
           - { system: linux-x86_64, runner: ubuntu-24.04 }
           - { system: linux-arm64, runner: ubuntu-24.04-arm }
-          # No Windows on ARM: there is no ONNX Runtime with GPU support to download for it.
           - { system: windows-x86_64, runner: windows-2025 }
           # macOS 15, since later Xcodes come without the Metal compiler.
           - { system: macos-arm64, runner: macos-15 }
@@ -119,7 +118,7 @@ jobs:
       run:
         shell: bash
     env:
-      # What the downloaded ONNX Runtime is built for.
+      # The oldest macOS the app and its ONNX Runtime are built for.
       MACOSX_DEPLOYMENT_TARGET: '13.4'
     steps:
       - uses: actions/checkout@v7
@@ -133,53 +132,42 @@ jobs:
           sudo apt-get install -y --no-install-recommends ninja-build pkg-config libasound2-dev \
             libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig-dev
 
-      # Linux links the project's own ONNX Runtime. It takes long to build and rarely changes,
+      # The app links the project's own ONNX Runtime. It takes long to build and rarely changes,
       # so it is kept until one of the files that define it changes (or GitHub drops it, after
       # a week without a build). Saved right away, so that a failure further down does not
       # lose it.
       - name: Fetch the ONNX Runtime of an earlier run
-        if: runner.os == 'Linux'
         id: runtime
         uses: actions/cache/restore@v6
         with:
           path: onnxruntime/lib
           key: onnxruntime-${{ matrix.runner }}-${{ hashFiles('tools/onnxruntime/build.sh', 'tools/onnxruntime/operators.config') }}
       - name: Build ONNX Runtime
-        if: runner.os == 'Linux' && steps.runtime.outputs.cache-hit != 'true'
+        if: steps.runtime.outputs.cache-hit != 'true'
         run: |
           pipx install uv
           tools/onnxruntime/build.sh
       - name: Keep the ONNX Runtime for later runs
-        if: runner.os == 'Linux' && steps.runtime.outputs.cache-hit != 'true'
+        if: steps.runtime.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: onnxruntime/lib
           key: ${{ steps.runtime.outputs.cache-primary-key }}
 
-      # Elsewhere that cannot be built yet: without the last section of this file the build
-      # links the one that the `ort` crate downloads, as packaging/arch/PKGBUILD does.
-      - name: Use the ready-made ONNX Runtime
-        if: runner.os != 'Linux'
-        run: |
-          sed '/^\[env\]/,$d' .cargo/config.toml > config.toml
-          mv config.toml .cargo/config.toml
-
       - name: Build the app
         run: cargo build --release --locked -p stem-app
 
-      # The executable, and next to it the shared libraries it needs (the GPU runtime of the
-      # ready-made ONNX Runtime; none on Linux). -L: they are links into a cache.
+      # One file, next to the licence: the app brings no libraries of its own.
       - name: Pack
         run: |
-          shopt -s nullglob
           mkdir stem-separator
           cp LICENSE stem-separator/
           name=stem-separator-${{ matrix.system }}
           if [[ $RUNNER_OS == Windows ]]; then
-            cp -L target/release/stem.exe target/release/*.dll stem-separator/
+            cp target/release/stem.exe stem-separator/
             7z a "$name.zip" stem-separator
           else
-            cp -L target/release/stem target/release/*.dylib stem-separator/
+            cp target/release/stem stem-separator/
             tar -czvf "$name.tar.gz" stem-separator
           fi
 

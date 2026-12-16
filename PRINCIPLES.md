@@ -9,8 +9,8 @@ Enable as many people as possible to easily separate stems for learning, DJ-ing 
 Some of the goals described later are not yet met:
 
 * macOS and Windows are built on GitHub, but nobody is known to have run the app there.
-* GPU separation has only been run on an AMD card. The GPU runtime the app builds on exists
-  for 64-bit Windows, 64-bit Linux and Apple Silicon only.
+* GPU separation has only been run on an AMD card. The app is built for
+  64-bit Linux, 64-bit Windows and Apple Silicon only.
 * There is no installer and no macOS app bundle: the download is an archive to unpack, and
   the Windows and macOS builds are not signed, so the system warns about them.
 * Nothing is MIDI-controllable.

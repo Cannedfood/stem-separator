@@ -1,4 +1,7 @@
-//! Works around `ort-sys` 2.0.0-rc.15 being rebuilt on every build, and with it everything
+//! Links the system libraries of the project's own ONNX Runtime (`link_system_libraries`),
+//! and works around a bug of `ort-sys`.
+//!
+//! The bug is `ort-sys` 2.0.0-rc.15 being rebuilt on every build, and with it everything
 //! that uses it.
 //!
 //! Its build script links the libraries of ONNX Runtime (`libwebgpu_dawn.so` and the
@@ -12,10 +15,10 @@
 //! the folder. In a fresh target folder `ort-sys` may be built before this has run; then
 //! it is built once more on the next build, and not again after that.
 //!
-//! Remove this file once `ort-sys` no longer names links it did not make
+//! Remove all but the linking once `ort-sys` no longer names links it did not make
 //! (`copy_dylibs` in its `build/dynamic_link.rs`). So that this is not forgotten, the
 //! build warns when `Cargo.lock` has another version of `ort-sys` than the one this was
-//! written for: then look at that function again, and either remove this file or set
+//! written for: then look at that function again, and either remove the workaround or set
 //! `CHECKED_ORT_SYS` to the new version.
 
 use std::path::{Path, PathBuf};
@@ -32,8 +35,33 @@ fn locked_ort_sys(lock: &Path) -> Option<String> {
     Some(version.trim_end_matches('"').to_string())
 }
 
+/// Links what the project's own ONNX Runtime (`tools/onnxruntime/build.sh`) takes from the
+/// system and `ort-sys` does not know of: it expects Dawn, the GPU code, to be a shared
+/// library that brings its own.
+fn link_system_libraries() {
+    let (kind, libraries): (_, &[&str]) = match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        Ok("macos") => (
+            "framework",
+            &[
+                "Cocoa",
+                "Foundation",
+                "IOKit",
+                "IOSurface",
+                "Metal",
+                "QuartzCore",
+            ],
+        ),
+        Ok("windows") => ("dylib", &["advapi32", "onecore_apiset", "user32"]),
+        _ => return,
+    };
+    for library in libraries {
+        println!("cargo:rustc-link-lib={kind}={library}");
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    link_system_libraries();
     if let Some(manifest_dir) = std::env::var_os("CARGO_MANIFEST_DIR") {
         let lock = Path::new(&manifest_dir).join("../../Cargo.lock");
         println!("cargo:rerun-if-changed={}", lock.display());

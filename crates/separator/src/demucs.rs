@@ -13,7 +13,7 @@ use crate::stft::Stft;
 /// Overlap between consecutive segments, as a fraction of the segment length (Demucs default).
 const OVERLAP: f64 = 0.25;
 
-/// Where inference runs. `Gpu` is ONNX Runtime's WebGPU provider (Vulkan on Linux, D3D12 on
+/// Where inference runs. `Gpu` is ONNX Runtime's WebGPU provider (Vulkan on Linux and
 /// Windows, Metal on macOS), which needs a working graphics driver but no vendor toolkit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Device {

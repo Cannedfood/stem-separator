@@ -11,16 +11,20 @@ rustflags = ["-C", "link-arg=-Wl,-rpath,$ORIGIN:$ORIGIN/.."]
 [target.'cfg(target_os = "macos")']
 rustflags = ["-C", "link-arg=-Wl,-rpath,@executable_path", "-C", "link-arg=-Wl,-rpath,@executable_path/.."]
 
-# Windows needs nothing here: DLLs are found in the executable's own folder.
+# Windows finds DLLs in the executable's own folder. The C++ runtime is linked in, so that the
+# app is one file that runs without the "Visual C++ Redistributable"; tools/onnxruntime/build.sh
+# builds ONNX Runtime to match.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
 
 # Every build links the project's own ONNX Runtime, which tools/onnxruntime/build.sh makes
 # (its top says why): what is developed and tested is what is published. Without the
 # library the build stops in `ort-sys` with "could not link to the ONNX Runtime build":
 # run that script once.
 #
-# The script is for Linux only so far. Elsewhere, and where building ONNX Runtime is too
-# much to ask (the Arch package), remove this section: the build then links the ONNX
-# Runtime that the `ort` crate downloads. Keep the section the last of this file, as
+# Where building ONNX Runtime is too much to ask (the Arch package), remove this section: the
+# build then links the ONNX Runtime that the `ort` crate downloads (on Windows, remove the
+# `crt-static` above as well, which that one is not built for). Keep the section the last of this file, as
 # packaging/arch/PKGBUILD cuts the file off here.
 [env]
 ORT_LIB_LOCATION = { value = "onnxruntime/lib", relative = true }
