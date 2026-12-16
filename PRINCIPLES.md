@@ -14,7 +14,7 @@ Some of the goals described later are not yet met:
 * There is no installer and no macOS app bundle: the download is an archive to unpack, and
   the Windows and macOS builds are not signed, so the system warns about them.
 * Nothing is MIDI-controllable.
-* "Instant" has never been measured.
+* "Instant" has never been measured, and neither has how long the app takes to start.
 * What the setup wizard starts can only be cancelled as a whole, not song by song. A model
   download that has stalled stops only when the connection gives up or delivers again.
 * Only the detected key shows when it is unsure; tempo, chords and sections do not. The key
@@ -67,7 +67,8 @@ You should not need technical knowledge to set it up.
 * **Cross-platform and cross-vendor.**
   * Support macOS, Windows and Linux.
   * Support all GPU vendors (including none).
-* **Use the simplest possible app bundle** which is, notably, never Docker.
+* **Use the simplest possible app bundle**: ideally a single executable that needs nothing
+  else installed, and never Docker.
 
 ## The user's files
 
@@ -83,6 +84,8 @@ The interface should not be in your way: It should not make you wait, it should 
 * **Ergonomics and performance.**
   * The UI should feel not just snappy, but *instant*: it responds in the next possible
     frame (assuming 60 Hz).
+  * The app starts fast: the window is there and usable right away, and anything slow loads
+    in the background.
   * Keyboard shortcuts should be available where possible.
   * Essential features should be MIDI-controllable.
 * **Never block the musician.** Long work (separating, analysing, loading) runs in the
