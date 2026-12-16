@@ -1,5 +1,5 @@
 # Builds the app for every system and publishes it as a GitHub release, six hours after a
-# push, with everything pushed until then. The website sends people to the newest one:
+# push that changes it, with everything pushed until then. The website sends people to the newest one:
 # https://github.com/Cannedfood/stem-separator/releases/latest
 #
 # A release is named after the version in Cargo.toml and the number of commits, as the Arch
@@ -8,9 +8,8 @@
 #
 # The six hours are the wait timer of the environment `release-delay` (Settings >
 # Environments on GitHub), during which nothing runs; without the timer the build starts at
-# once. While a run waits, later
-# pushes only queue one more run behind it. That one waits its own six hours and builds what
-# came after the first, if anything, so there is never more than one release in six hours.
+# once. While a run waits or builds, later pushes only queue one more run behind it. That one
+# ends at once if the first has released its push too, and otherwise waits its own six hours.
 #
 # By hand: "Run workflow" on the Actions tab, or `gh workflow run release.yml`; that does
 # not wait.
@@ -19,6 +18,20 @@ name: Release
 on:
   push:
     branches: [main]
+    # What the published archives are made from, and nothing else: no website, documents,
+    # command line tool or Arch package.
+    paths:
+      - 'crates/**'
+      - '!crates/cli/**'
+      - '!crates/*/examples/**'
+      - '!crates/**/*.md'
+      - Cargo.toml
+      - Cargo.lock
+      - '.cargo/**'
+      - LICENSE
+      - tools/onnxruntime/build.sh
+      - tools/onnxruntime/operators.config
+      - .github/workflows/release.yml
   workflow_dispatch:
 
 permissions:
@@ -28,8 +41,33 @@ permissions:
 concurrency: release-${{ github.event_name }}
 
 jobs:
+  # Before the wait. Asks for the pushed commit rather than the newest, which may be one that
+  # does not change the app.
+  pushed:
+    name: Look whether this push is released
+    runs-on: ubuntu-24.04
+    outputs:
+      released: ${{ steps.look.outputs.released }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: look
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          newest=$(gh release list --limit 1 --exclude-drafts --json tagName --jq '.[].tagName')
+          released=false
+          if [[ -n $newest ]] && git merge-base --is-ancestor "$GITHUB_SHA" "$newest"; then
+            released=true
+          fi
+          echo "released=$released" >> "$GITHUB_OUTPUT"
+          echo "newest release: ${newest:-none}, has this push: $released" >> "$GITHUB_STEP_SUMMARY"
+
   check:
     name: Look for new commits
+    needs: pushed
+    if: needs.pushed.outputs.released == 'false'
     runs-on: ubuntu-24.04
     environment:
       name: ${{ github.event_name == 'push' && 'release-delay' || 'release-now' }}
