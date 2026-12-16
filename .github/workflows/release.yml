@@ -134,7 +134,7 @@ jobs:
 
       # The app links the project's own ONNX Runtime. It takes long to build and rarely changes,
       # so it is kept until one of the files that define it changes (or GitHub drops it, after
-      # a week without a build). Saved right away, so that a failure further down does not
+      # 90 days without a build: "Cache retention" in the repository's settings). Saved right away, so that a failure further down does not
       # lose it.
       - name: Fetch the ONNX Runtime of an earlier run
         id: runtime
