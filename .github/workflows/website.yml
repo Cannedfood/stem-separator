@@ -1,0 +1,82 @@
+# Builds the website and publishes it to https://aze.band/stems/ after a push that changes it.
+#
+# The screenshots are published as they are checked in: taking them needs a desktop and a
+# graphics card, so run tools/screenshots.sh and commit what it changed when the app looks
+# different.
+#
+# The secrets belong to the environment `website` (Settings > Environments on GitHub), which
+# only runs on main may use:
+#   BUNNY_ZONE_PASSWORD   what ~/.bunny-cdn/zone-password holds. It opens the whole storage
+#                         zone, the band's website included; tools/publish.mjs keeps to stems/.
+#   BUNNY_PURGE_API_KEY   what ~/.bunny-cdn/purge-api-key holds
+# The website is built in a job of its own, so that no npm package ever runs next to them.
+#
+# By hand: "Run workflow" on the Actions tab, or `gh workflow run website.yml`.
+name: Website
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'website/**'
+      - tools/publish.mjs
+      - .github/workflows/website.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: website
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: website
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: npm ci
+      - run: npm run build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: website
+          path: website/dist
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    name: Publish
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: website
+      url: https://aze.band/stems/
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: website
+          path: website/dist
+      - name: Publish
+        env:
+          ZONE_PASSWORD: ${{ secrets.BUNNY_ZONE_PASSWORD }}
+          PURGE_API_KEY: ${{ secrets.BUNNY_PURGE_API_KEY }}
+        run: |
+          if [[ -z $ZONE_PASSWORD || -z $PURGE_API_KEY ]]; then
+            echo "::error::the secrets are missing, see the top of .github/workflows/website.yml"
+            exit 1
+          fi
+          mkdir -m 700 ~/.bunny-cdn
+          (umask 077
+            printf '%s' "$ZONE_PASSWORD" > ~/.bunny-cdn/zone-password
+            printf '%s' "$PURGE_API_KEY" > ~/.bunny-cdn/purge-api-key)
+          node tools/publish.mjs --skip-build

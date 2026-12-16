@@ -34,6 +34,8 @@ cargo run --release -p stem-app
 
 - `node tools/publish.mjs` builds and publishes the website, uploading only what changed
   (`--models` also publishes the models, `--dry-run` only shows what would happen).
+  GitHub does the same after a push that changes the website (`.github/workflows/website.yml`),
+  with the screenshots that are checked in.
 - `.github/workflows/release.yml` builds the app for Linux, Windows and macOS on GitHub and
   publishes it as a release, six hours after a push that changes the app.
 - `tools/screenshots.sh` takes the website's screenshots anew (Linux only); `tools/publish.mjs` runs it.
