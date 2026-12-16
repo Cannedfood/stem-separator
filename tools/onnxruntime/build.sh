@@ -89,7 +89,10 @@ uv run --no-project --python 3.12 --with flatbuffers --with numpy --with packagi
   --cmake_extra_defines onnxruntime_BUILD_UNIT_TESTS=OFF FETCHCONTENT_TRY_FIND_PACKAGE_MODE=NEVER \
   ${defines[@]+"${defines[@]}"}
 # ONNX Runtime uses RE2, but a build of static libraries alone does not build it.
-cmake --build "$build/Release" --config Release --target re2
+# With Visual Studio, CMake finds its project only in the folder that holds it.
+re2=$build/Release
+[[ $system != windows ]] || re2=$re2/_deps/re2-build
+cmake --build "$re2" --config Release --target re2
 
 # All static libraries in one, which is what `ort-sys` links without knowing the build's
 # folders. Left out: what only the build itself runs (the protobuf compiler and the full
